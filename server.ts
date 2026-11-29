@@ -1662,14 +1662,13 @@ async function startServer() {
   let viteServerInstance: { close: () => Promise<void> } | null = null;
   if (!isProdMode) {
     let viteInitError: unknown = null;
-    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const viteReady = import('vite')
       .then(({ createServer: createViteServer }) =>
         createViteServer({
           server: {
             middlewareMode: true,
             allowedHosts: true,
-            ws: hmrDisabled ? false : { server },
+            ws: { server },
           },
           appType: 'spa',
         })

@@ -13,10 +13,12 @@ export interface FirebaseVerifiedUser {
 interface MongoPartitionCacheGlobal {
   clientPromise?: Promise<MongoClient | null> | null;
   clientUri?: string;
+  resolvedUri?: string;
   indexesReady?: boolean;
   connectBackoffUntil?: number;
   backoffUri?: string;
   lastConnectError?: string;
+  authFailed?: boolean;
   tokenCache?: Map<string, { uid: string; email: string; expiresAt: number }>;
   scopeCache?: Map<string, { scope: MongoCallerScope; expiresAt: number }>;
   deletedOrderTombstones?: Map<string, number>;
@@ -100,14 +102,61 @@ function getFirebaseClientCfg(): FirebaseClientCfg {
   return cachedFbCfg;
 }
 
+function stripWrappingQuotes(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function buildEncodedCredentialFallbackUri(uri: string): string | null {
+  const schemeMatch = uri.match(/^(mongodb(?:\+srv)?:\/\/)/i);
+  if (!schemeMatch) return null;
+  const scheme = schemeMatch[1];
+  const rest = uri.slice(scheme.length);
+  const slashIdx = rest.indexOf('/');
+  const queryIdx = rest.indexOf('?');
+  let authorityEnd = rest.length;
+  if (slashIdx >= 0) authorityEnd = Math.min(authorityEnd, slashIdx);
+  if (queryIdx >= 0) authorityEnd = Math.min(authorityEnd, queryIdx);
+  const authority = rest.slice(0, authorityEnd);
+  const tail = rest.slice(authorityEnd);
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx <= 0) return null;
+  const userInfo = authority.slice(0, atIdx);
+  const hostPart = authority.slice(atIdx + 1);
+  if (!hostPart) return null;
+  const colonIdx = userInfo.indexOf(':');
+  if (colonIdx <= 0) return null;
+  const rawUser = userInfo.slice(0, colonIdx);
+  const rawPass = userInfo.slice(colonIdx + 1);
+  const decodeSafe = (val: string): string => {
+    try {
+      return decodeURIComponent(val);
+    } catch {
+      return val;
+    }
+  };
+  const encodedUser = encodeURIComponent(decodeSafe(rawUser));
+  const encodedPass = encodeURIComponent(decodeSafe(rawPass));
+  const candidate = `${scheme}${encodedUser}:${encodedPass}@${hostPart}${tail}`;
+  return candidate !== uri ? candidate : null;
+}
+
 export function getMongoUri(): string {
-  return String(
-    process.env.MONGODB_URI || process.env.MONGO_URL || process.env.DATABASE_URL_MONGODB || ''
-  ).trim();
+  return stripWrappingQuotes(
+    String(
+      process.env.MONGODB_URI || process.env.MONGO_URL || process.env.DATABASE_URL_MONGODB || ''
+    )
+  );
 }
 
 export function getMongoDbName(): string {
-  return String(process.env.MONGODB_DB_NAME || 'drpos_enterprise').trim() || 'drpos_enterprise';
+  return stripWrappingQuotes(String(process.env.MONGODB_DB_NAME || 'drpos_enterprise')) || 'drpos_enterprise';
 }
 
 export function isMongoConfigured(): boolean {
@@ -209,6 +258,28 @@ export function getLastMongoConnectError(): string {
   return String(g.__drposMongo?.lastConnectError || '');
 }
 
+async function connectSingleMongoUri(targetUri: string): Promise<MongoClient> {
+  const client = new MongoClient(targetUri, {
+    maxPoolSize: 3,
+    minPoolSize: 0,
+    maxIdleTimeMS: 30000,
+    serverSelectionTimeoutMS: 9000,
+    connectTimeoutMS: 9000,
+    socketTimeoutMS: 18000,
+  });
+  client.on('error', (err) => {
+    if (g.__drposMongo) {
+      g.__drposMongo.lastConnectError = err instanceof Error ? err.message : String(err);
+    }
+  });
+  try {
+    return await client.connect();
+  } catch (err) {
+    client.close().catch(() => {});
+    throw err;
+  }
+}
+
 export async function getMongoDb(forceRetry = false): Promise<Db | null> {
   if (!isMongoConfigured()) return null;
   const uri = getMongoUri();
@@ -226,37 +297,42 @@ export async function getMongoDb(forceRetry = false): Promise<Db | null> {
   if (!state.clientPromise || state.clientUri !== uri) {
     state.indexesReady = false;
     state.clientUri = uri;
-    const client = new MongoClient(uri, {
-      maxPoolSize: 3,
-      minPoolSize: 0,
-      maxIdleTimeMS: 30000,
-      serverSelectionTimeoutMS: 9000,
-      connectTimeoutMS: 9000,
-      socketTimeoutMS: 18000,
-    });
-    // Prevent driver background error events from crashing the process
-    client.on('error', (err) => {
-      state.lastConnectError = err instanceof Error ? err.message : String(err);
-    });
-    state.clientPromise = client
-      .connect()
-      .then((connected) => {
+    const activeUri = state.resolvedUri && state.clientUri === uri ? state.resolvedUri : uri;
+    state.clientPromise = (async () => {
+      try {
+        const connected = await connectSingleMongoUri(activeUri);
+        state.resolvedUri = activeUri;
         state.lastConnectError = '';
+        state.authFailed = false;
         state.connectBackoffUntil = 0;
         state.backoffUri = '';
         return connected;
-      })
-      .catch((err) => {
+      } catch (err) {
+        const encodedFallback = buildEncodedCredentialFallbackUri(uri);
+        if (encodedFallback && encodedFallback !== activeUri) {
+          try {
+            const connectedFallback = await connectSingleMongoUri(encodedFallback);
+            state.resolvedUri = encodedFallback;
+            state.lastConnectError = '';
+            state.authFailed = false;
+            state.connectBackoffUntil = 0;
+            state.backoffUri = '';
+            return connectedFallback;
+          } catch (fallbackErr) {
+            err = fallbackErr;
+          }
+        }
         const msg = err instanceof Error ? err.message : 'MongoDB connection failed';
         const authFailed = isMongoAuthFailure(err);
         state.clientPromise = null;
+        state.resolvedUri = undefined;
         state.lastConnectError = msg;
+        state.authFailed = authFailed;
         state.backoffUri = uri;
         state.connectBackoffUntil = Date.now() + (authFailed ? 5 * 60 * 1000 : 15 * 1000);
-        console.warn(`[DR-POS MongoDB] Connection unavailable (fallback active): ${msg}`);
-        client.close().catch(() => {});
         return null;
-      });
+      }
+    })();
   }
 
   let connectedClient: MongoClient | null = null;
@@ -625,6 +701,7 @@ export async function runMongoStatus(): Promise<ApiResult> {
           configured: true,
           connected: false,
           mode: 'firebase-fallback',
+          authFailed: Boolean(g.__drposMongo?.authFailed),
           error: getLastMongoConnectError() || 'MongoDB connection unavailable',
         },
       };

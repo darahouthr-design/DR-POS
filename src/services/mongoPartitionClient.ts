@@ -412,6 +412,7 @@ export async function ensureMongoAvailable(forceRefresh = false): Promise<boolea
       const data = (await res.json().catch(() => ({}))) as {
         configured?: boolean;
         connected?: boolean;
+        authFailed?: boolean;
         error?: string;
       };
       if (data.configured === false) {
@@ -422,8 +423,8 @@ export async function ensureMongoAvailable(forceRefresh = false): Promise<boolea
       const isReady = Boolean(data.configured && data.connected);
       const errText = String(data.error || '').toLowerCase();
       transientCooldownMs =
-        errText.includes('bad auth') || errText.includes('authentication failed')
-          ? AUTH_COOLDOWN_MS
+        data.authFailed || errText.includes('bad auth') || errText.includes('authentication failed')
+          ? RECHECK_INTERVAL_MS
           : TRANSIENT_COOLDOWN_MS;
       mongoState = isReady ? 'active' : 'transient-unavailable';
       lastCheckedAt = Date.now();
