@@ -19,6 +19,7 @@ import {
   writeBatch,
   type DocumentData,
   type Firestore,
+  type Query,
   type QueryDocumentSnapshot,
   type Unsubscribe,
 } from 'firebase/firestore';
@@ -31,6 +32,7 @@ import {
   deleteStockLogsFromMongoBackground,
   deleteStockLogsFromMongoSync,
   deleteWorkspaceFromMongoSync,
+  ensureMongoAvailable,
   getLastMongoErrorDetail,
   fetchMongoChanges,
   flushAllPendingMongoOps,
@@ -38,10 +40,10 @@ import {
   purgeExpiredStockLogsFromMongoSync,
   queryMoreOrdersFromMongo,
   queryMoreStockLogsFromMongo,
-  reconcileWorkspaceOrdersWithMongo,
-  reconcileWorkspaceStockLogsWithMongo,
+  queryOrdersByPeriodFromMongo,
   subscribeToLocalSyncBroadcast,
   syncOrdersToMongoBackground,
+  syncOrdersToMongoSync,
   syncStockLogsToMongoBackground,
   type MongoOrderDeleteScope,
 } from './mongoPartitionClient';
@@ -287,10 +289,22 @@ export function isTimestampExpired(
   return Number.isFinite(parsed) && parsed > 0 && parsed < cutoffMs;
 }
 
+export interface LoadPeriodOrdersParams {
+  datePrefix?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  unpaidOnly?: boolean;
+  paymentStatus?: 'paid' | 'unpaid' | '';
+  operatorEmail?: string;
+  staffName?: string;
+  limit?: number;
+}
+
 export interface WorkspaceSubscription {
   unsubscribe: () => void;
   loadMoreOrders: () => Promise<boolean>;
   loadMoreStockLogs: () => Promise<boolean>;
+  loadPeriodOrders: (params: LoadPeriodOrdersParams) => Promise<Order[]>;
   searchOrdersFromMongo: (params: {
     search: string;
     operatorEmail?: string;
@@ -769,6 +783,75 @@ export function subscribeToWorkspace(
   let backfillTimerId: number | null = null;
   let initialDeltaTimerId: number | null = null;
 
+  const runFullHistoricalArchiveToMongo = async () => {
+    if (isWarehouseViewer || disposed || typeof window === 'undefined') return;
+    const backfillKey = `drpos_mongo_full_backfill_v2_${uid}`;
+    try {
+      if (window.localStorage.getItem(backfillKey) === '1') return;
+    } catch {
+      // Ignore storage error
+    }
+
+    const available = await ensureMongoAvailable();
+    if (!available || disposed) return;
+
+    if (!liveOrdersTailDoc || liveOrders.length < ORDERS_PAGE_SIZE) {
+      try {
+        window.localStorage.setItem(backfillKey, '1');
+      } catch {
+        // Ignore storage error
+      }
+      return;
+    }
+
+    let cursor: QueryDocumentSnapshot<DocumentData> | null = liveOrdersTailDoc;
+    const ordersCol = collection(db, 'workspaces', uid, 'orders');
+    let completedAll = false;
+
+    for (let page = 0; page < 50 && cursor && !disposed; page++) {
+      try {
+        const nextQuery: Query<DocumentData> = ordersOrderedQuerySupported
+          ? query(
+              ordersCol,
+              where('ownerUid', '==', uid),
+              orderBy('createdAt', 'desc'),
+              startAfter(cursor),
+              limit(100)
+            )
+          : query(ordersCol, where('ownerUid', '==', uid), startAfter(cursor), limit(100));
+        const snap = await getDocs(nextQuery);
+        if (disposed) return;
+        if (snap.empty) {
+          completedAll = true;
+          break;
+        }
+        const chunk = snap.docs
+          .map((d) => stripOrder(d.data()))
+          .filter((o) => o.id && !deletedOrderIds.has(o.id));
+        if (chunk.length > 0) {
+          const ok = await syncOrdersToMongoSync(chunk);
+          if (!ok) break;
+        }
+        if (snap.docs.length < 100) {
+          completedAll = true;
+          break;
+        }
+        cursor = snap.docs[snap.docs.length - 1];
+        await new Promise((r) => setTimeout(r, 150));
+      } catch {
+        break;
+      }
+    }
+
+    if (completedAll) {
+      try {
+        window.localStorage.setItem(backfillKey, '1');
+      } catch {
+        // Ignore storage error
+      }
+    }
+  };
+
   const triggerMongoBackfillIfReady = () => {
     if (isWarehouseViewer || didTriggerMongoBackfill || disposed) return;
     if (liveOrders.length === 0 && liveStockLogs.length === 0) return;
@@ -779,6 +862,7 @@ export function subscribeToWorkspace(
         backfillTimerId = null;
         if (!disposed) {
           backfillWorkspaceToMongoOnce(uid, liveOrders, liveStockLogs);
+          void runFullHistoricalArchiveToMongo();
         }
       }, 2800);
     } else {
@@ -1093,6 +1177,7 @@ export function subscribeToWorkspace(
       },
       loadMoreOrders: async () => false,
       loadMoreStockLogs: async () => false,
+      loadPeriodOrders: async () => [],
       searchOrdersFromMongo: async () => [],
       evictOrders: () => {},
       evictStockLogs: () => {},
@@ -1313,12 +1398,6 @@ export function subscribeToWorkspace(
           if (removedIds.length > 0) {
             deleteOrdersFromMongoBackground(removedIds);
           }
-          if (!snap.metadata.fromCache && snap.docs.length < ORDERS_PAGE_SIZE) {
-            reconcileWorkspaceOrdersWithMongo(
-              uid,
-              nextOrders.map((o) => o.id)
-            );
-          }
         }
         emit(newlyArrived);
       },
@@ -1454,12 +1533,6 @@ export function subscribeToWorkspace(
         }
         if (removedLogIds.length > 0) {
           deleteStockLogsFromMongoBackground(removedLogIds);
-        }
-        if (!snap.metadata.fromCache && snap.docs.length < STOCK_LOGS_PAGE_SIZE) {
-          reconcileWorkspaceStockLogsWithMongo(
-            uid,
-            nextLogs.map((l) => l.id)
-          );
         }
         emit();
       },
@@ -1691,6 +1764,112 @@ export function subscribeToWorkspace(
     } finally {
       loadingStockLogsPage = false;
     }
+  };
+
+  const loadPeriodOrders = async (params: LoadPeriodOrdersParams): Promise<Order[]> => {
+    if (disposed || isWarehouseViewer) return [];
+    const limitNum = Math.min(1000, Math.max(20, params.limit || 1000));
+
+    const mongoRes = await queryOrdersByPeriodFromMongo({
+      operatorEmail: params.operatorEmail || '',
+      staffName: params.staffName || '',
+      datePrefix: params.datePrefix || '',
+      dateFrom: params.dateFrom || '',
+      dateTo: params.dateTo || '',
+      paymentStatus: params.paymentStatus || '',
+      unpaidOnly: Boolean(params.unpaidOnly),
+      limit: limitNum,
+    });
+
+    if (disposed) return [];
+
+    let fetched: Order[] = [];
+    if (mongoRes.usedMongo) {
+      fetched = mongoRes.orders;
+    } else {
+      // Firebase-only fallback: query matching date/status range directly from Firestore
+      try {
+        const ordersCol = collection(db, 'workspaces', uid, 'orders');
+        let rangeStart = params.dateFrom || '';
+        let rangeEnd = params.dateTo || '';
+        if (!rangeStart && !rangeEnd && params.datePrefix) {
+          const p = params.datePrefix.trim();
+          if (/^\d{4}-\d{2}-\d{2}$/.test(p)) {
+            rangeStart = p;
+            rangeEnd = p;
+          } else if (/^\d{4}-\d{2}$/.test(p)) {
+            rangeStart = `${p}-01`;
+            rangeEnd = `${p}-31`;
+          } else if (/^\d{4}-?$/.test(p)) {
+            const yr = p.slice(0, 4);
+            rangeStart = `${yr}-01-01`;
+            rangeEnd = `${yr}-12-31`;
+          }
+        }
+
+        if (params.unpaidOnly || params.paymentStatus === 'unpaid') {
+          const snap = await getDocs(
+            query(
+              ordersCol,
+              where('ownerUid', '==', uid),
+              where('paymentStatus', '==', 'unpaid'),
+              limit(limitNum)
+            )
+          );
+          fetched = snap.docs.map((d) => stripOrder(d.data()));
+        } else if (rangeStart || rangeEnd) {
+          const clauses = [where('ownerUid', '==', uid)];
+          if (rangeStart) clauses.push(where('date', '>=', rangeStart));
+          if (rangeEnd) clauses.push(where('date', '<=', rangeEnd));
+          const snap = await getDocs(query(ordersCol, ...clauses, limit(limitNum)));
+          fetched = snap.docs.map((d) => stripOrder(d.data()));
+        } else {
+          const snap = await getDocs(query(ordersCol, where('ownerUid', '==', uid), limit(limitNum)));
+          fetched = snap.docs.map((d) => stripOrder(d.data()));
+        }
+      } catch {
+        // Fallback: drain remaining paginated pages from Firestore if compound query lacks index
+        const collected: Order[] = [];
+        let cursor = olderOrdersTailDoc || liveOrdersTailDoc;
+        const ordersCol = collection(db, 'workspaces', uid, 'orders');
+        for (let p = 0; p < 10 && cursor && !disposed; p++) {
+          const q = ordersOrderedQuerySupported
+            ? query(
+                ordersCol,
+                where('ownerUid', '==', uid),
+                orderBy('createdAt', 'desc'),
+                startAfter(cursor),
+                limit(100)
+              )
+            : query(ordersCol, where('ownerUid', '==', uid), startAfter(cursor), limit(100));
+          const snap = await getDocs(q).catch(() => null);
+          if (!snap || snap.empty) break;
+          collected.push(...snap.docs.map((d) => stripOrder(d.data())));
+          if (snap.docs.length < 100) {
+            hasMoreOrders = false;
+            break;
+          }
+          cursor = snap.docs[snap.docs.length - 1];
+        }
+        fetched = collected;
+      }
+    }
+
+    if (disposed) return [];
+    const existingSet = new Set([
+      ...liveOrders.map((o) => o.id),
+      ...olderOrders.map((o) => o.id),
+    ]);
+    const fresh = fetched.filter(
+      (o) => o?.id && !existingSet.has(o.id) && !deletedOrderIds.has(o.id)
+    );
+    if (fresh.length > 0) {
+      for (const o of fresh) knownOrderIds.add(o.id);
+      olderOrders = [...olderOrders, ...fresh];
+      ordersDirty = true;
+      emit();
+    }
+    return fetched.filter((o) => o?.id && !deletedOrderIds.has(o.id));
   };
 
   const searchOrdersFromMongo = async (params: {
@@ -1979,6 +2158,7 @@ export function subscribeToWorkspace(
     },
     loadMoreOrders,
     loadMoreStockLogs,
+    loadPeriodOrders,
     searchOrdersFromMongo,
     evictOrders,
     evictStockLogs,

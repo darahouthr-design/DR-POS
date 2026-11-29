@@ -6,10 +6,12 @@ type MongoAvailability = 'unknown' | 'active' | 'transient-unavailable' | 'not-c
 let mongoState: MongoAvailability = 'unknown';
 let inFlightCheck: Promise<boolean> | null = null;
 let lastCheckedAt = 0;
+let transientCooldownMs = 4 * 1000;
 
 const RECHECK_INTERVAL_MS = 5 * 60 * 1000;
 const NOT_CONFIGURED_TTL_MS = 5 * 60 * 1000;
 const TRANSIENT_COOLDOWN_MS = 4 * 1000;
+const AUTH_COOLDOWN_MS = 60 * 1000;
 const DELETE_TOMBSTONE_TTL_MS = 30 * 60 * 1000;
 
 const PENDING_ORDERS_DEL_KEY = 'drpos_mongo_pending_del_orders';
@@ -144,7 +146,7 @@ function writeStorageRecord<T>(key: string, record: Record<string, T>): void {
     if (entries.length === 0) {
       window.localStorage.removeItem(key);
     } else {
-      const capped = entries.slice(-400);
+      const capped = entries.slice(-1000);
       window.localStorage.setItem(key, JSON.stringify(Object.fromEntries(capped)));
     }
   } catch {
@@ -388,7 +390,7 @@ export async function ensureMongoAvailable(forceRefresh = false): Promise<boolea
   if (
     mongoState === 'transient-unavailable' &&
     !forceRefresh &&
-    now - lastCheckedAt < TRANSIENT_COOLDOWN_MS
+    now - lastCheckedAt < transientCooldownMs
   ) {
     return false;
   }
@@ -403,12 +405,14 @@ export async function ensureMongoAvailable(forceRefresh = false): Promise<boolea
       });
       if (!res.ok) {
         mongoState = 'transient-unavailable';
+        transientCooldownMs = TRANSIENT_COOLDOWN_MS;
         lastCheckedAt = Date.now();
         return false;
       }
       const data = (await res.json().catch(() => ({}))) as {
         configured?: boolean;
         connected?: boolean;
+        error?: string;
       };
       if (data.configured === false) {
         mongoState = 'not-configured';
@@ -416,11 +420,17 @@ export async function ensureMongoAvailable(forceRefresh = false): Promise<boolea
         return false;
       }
       const isReady = Boolean(data.configured && data.connected);
+      const errText = String(data.error || '').toLowerCase();
+      transientCooldownMs =
+        errText.includes('bad auth') || errText.includes('authentication failed')
+          ? AUTH_COOLDOWN_MS
+          : TRANSIENT_COOLDOWN_MS;
       mongoState = isReady ? 'active' : 'transient-unavailable';
       lastCheckedAt = Date.now();
       return isReady;
     } catch {
       mongoState = 'transient-unavailable';
+      transientCooldownMs = TRANSIENT_COOLDOWN_MS;
       lastCheckedAt = Date.now();
       return false;
     } finally {
@@ -429,6 +439,10 @@ export async function ensureMongoAvailable(forceRefresh = false): Promise<boolea
   })();
 
   return inFlightCheck;
+}
+
+export function isMongoHybridActive(): boolean {
+  return mongoState === 'active';
 }
 
 let lastMongoErrorDetail = '';
@@ -1060,89 +1074,18 @@ export async function fetchMongoChanges(since: string): Promise<{
 }
 
 export function reconcileWorkspaceOrdersWithMongo(
-  uid: string,
-  activeOrderIds: string[]
+  _uid: string,
+  _activeOrderIds: string[]
 ): void {
-  if (!uid) return;
-  bindOnlineFlushListener();
-  const cleanActiveIds = Array.from(
-    new Set(activeOrderIds.map((id) => String(id || '').trim()).filter(Boolean))
-  ).sort();
-  const sig = cleanActiveIds.join(',');
-  if (lastReconciledOrdersSigByUid.get(uid) === sig) return;
-  lastReconciledOrdersSigByUid.set(uid, sig);
-
-  void (async () => {
-    const available = await ensureMongoAvailable();
-    if (!available) {
-      if (lastReconciledOrdersSigByUid.get(uid) === sig) {
-        lastReconciledOrdersSigByUid.delete(uid);
-      }
-      return;
-    }
-    await flushPendingMongoDeletes();
-    const res = await postMongoAction<{
-      configured?: boolean;
-      ok?: boolean;
-      deletedOrders?: number;
-    }>(
-      'sync',
-      { reconcileActiveOrderIds: cleanActiveIds },
-      { maxAttempts: 2, forceRefreshIfDisabled: true, timeoutMs: 20000 }
-    );
-    if (!res || (!res.ok && res.configured !== false)) {
-      if (lastReconciledOrdersSigByUid.get(uid) === sig) {
-        lastReconciledOrdersSigByUid.delete(uid);
-      }
-      return;
-    }
-    if (res.ok && Number(res.deletedOrders || 0) > 0) {
-      broadcastLocalSyncEvent({ type: 'mongo:deleted', kind: 'order' });
-    }
-  })();
+  // Intentionally a no-op: MongoDB holds the permanent multi-year cold archive while Firestore
+  // streams only a 40-order live window. Never purge MongoDB records based on Firestore's window.
 }
 
 export function reconcileWorkspaceStockLogsWithMongo(
-  uid: string,
-  activeStockLogIds: string[]
+  _uid: string,
+  _activeStockLogIds: string[]
 ): void {
-  if (!uid) return;
-  bindOnlineFlushListener();
-  const cleanActiveIds = Array.from(
-    new Set(activeStockLogIds.map((id) => String(id || '').trim()).filter(Boolean))
-  ).sort();
-  const sig = cleanActiveIds.join(',');
-  if (lastReconciledStockLogsSigByUid.get(uid) === sig) return;
-  lastReconciledStockLogsSigByUid.set(uid, sig);
-
-  void (async () => {
-    const available = await ensureMongoAvailable();
-    if (!available) {
-      if (lastReconciledStockLogsSigByUid.get(uid) === sig) {
-        lastReconciledStockLogsSigByUid.delete(uid);
-      }
-      return;
-    }
-    await flushPendingMongoDeletes();
-    const res = await postMongoAction<{
-      configured?: boolean;
-      ok?: boolean;
-      deletedStockLogs?: number;
-    }>(
-      'sync',
-      { reconcileActiveStockLogIds: cleanActiveIds },
-      { maxAttempts: 2, forceRefreshIfDisabled: true, timeoutMs: 20000 }
-    );
-    if (!res || (!res.ok && res.configured !== false)) {
-      if (lastReconciledStockLogsSigByUid.get(uid) === sig) {
-        lastReconciledStockLogsSigByUid.delete(uid);
-      }
-      return;
-    }
-    if (res.ok && Number(res.deletedStockLogs || 0) > 0) {
-      broadcastLocalSyncEvent({ type: 'mongo:deleted', kind: 'stock_log' });
-    }
-  })();
+  // Intentionally a no-op: Stock log pruning is driven explicitly by deleteStockLogIds or 30-day cutoff.
 }
 
 export function backfillWorkspaceToMongoOnce(
@@ -1196,13 +1139,17 @@ export async function queryMoreOrdersFromMongo(params: {
   staffName?: string;
   paymentStatus?: 'paid' | 'unpaid' | '';
   search?: string;
+  datePrefix?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  unpaidOnly?: boolean;
 }): Promise<{
   usedMongo: boolean;
   orders: Order[];
   hasMore: boolean;
   nextCursor: string;
 }> {
-  await flushPendingMongoDeletes();
+  await flushAllPendingMongoOps();
   const data = await postMongoAction<{
     configured?: boolean;
     ok?: boolean;
@@ -1217,6 +1164,10 @@ export async function queryMoreOrdersFromMongo(params: {
     staffName: params.staffName || '',
     paymentStatus: params.paymentStatus || '',
     search: params.search || '',
+    ...(params.datePrefix ? { datePrefix: params.datePrefix } : {}),
+    ...(params.dateFrom ? { dateFrom: params.dateFrom } : {}),
+    ...(params.dateTo ? { dateTo: params.dateTo } : {}),
+    ...(params.unpaidOnly ? { unpaidOnly: true } : {}),
   });
 
   if (!data || !data.configured || !data.ok) {
@@ -1233,6 +1184,52 @@ export async function queryMoreOrdersFromMongo(params: {
   };
 }
 
+export async function queryOrdersByPeriodFromMongo(params: {
+  operatorEmail?: string;
+  staffName?: string;
+  datePrefix?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  paymentStatus?: 'paid' | 'unpaid' | '';
+  unpaidOnly?: boolean;
+  limit?: number;
+}): Promise<{
+  usedMongo: boolean;
+  orders: Order[];
+  hasMore: boolean;
+}> {
+  await flushAllPendingMongoOps();
+  const data = await postMongoAction<{
+    configured?: boolean;
+    ok?: boolean;
+    orders?: Order[];
+    hasMore?: boolean;
+  }>('orders', {
+    cursorCreatedAt: '',
+    excludeIds: [],
+    limit: params.limit || 1000,
+    operatorEmail: params.operatorEmail || '',
+    staffName: params.staffName || '',
+    paymentStatus: params.paymentStatus || '',
+    ...(params.datePrefix ? { datePrefix: params.datePrefix } : {}),
+    ...(params.dateFrom ? { dateFrom: params.dateFrom } : {}),
+    ...(params.dateTo ? { dateTo: params.dateTo } : {}),
+    ...(params.unpaidOnly ? { unpaidOnly: true } : {}),
+  });
+
+  if (!data || !data.configured || !data.ok) {
+    return { usedMongo: false, orders: [], hasMore: false };
+  }
+
+  return {
+    usedMongo: true,
+    orders: (Array.isArray(data.orders) ? data.orders : []).filter(
+      (o) => o?.id && !isLocallyDeleted(recentDeletedOrderExpiry, PENDING_ORDERS_DEL_KEY, o.id)
+    ),
+    hasMore: Boolean(data.hasMore),
+  };
+}
+
 export async function queryMoreStockLogsFromMongo(params: {
   cursorCreatedAt: string;
   excludeIds: string[];
@@ -1244,7 +1241,7 @@ export async function queryMoreStockLogsFromMongo(params: {
   hasMore: boolean;
   nextCursor: string;
 }> {
-  await flushPendingMongoDeletes();
+  await flushAllPendingMongoOps();
   const data = await postMongoAction<{
     configured?: boolean;
     ok?: boolean;
@@ -1272,11 +1269,16 @@ export async function queryMoreStockLogsFromMongo(params: {
   };
 }
 
-export async function fetchMongoAnalyticsSummary(params: {
-  operatorEmail?: string;
-  staffName?: string;
-}): Promise<{
+export interface MongoAnalyticsPeriodBucket {
+  count: number;
+  revenue: number;
+  profit: number;
+  itemsSold: number;
+}
+
+export interface MongoAnalyticsReport {
   usedMongo: boolean;
+  availableYears?: string[];
   summary?: {
     totalOrders: number;
     totalRevenue: number;
@@ -1284,27 +1286,55 @@ export async function fetchMongoAnalyticsSummary(params: {
     netProfit: number;
     paidCount: number;
     unpaidCount: number;
+    paidAmount: number;
     unpaidAmount: number;
   };
+  todaySummary?: MongoAnalyticsPeriodBucket;
+  monthlySummary?: MongoAnalyticsPeriodBucket;
+  yearlySummary?: MongoAnalyticsPeriodBucket;
+  dailySeries?: Array<{ date: string; total: number; count: number }>;
+  staffMonthlySeries?: Array<{
+    staffKey: string;
+    staffName: string;
+    monthIdx: number;
+    units: number;
+    orders: number;
+    revenue: number;
+  }>;
+  topStaff?: Array<{ name: string; orders: number; revenue: number; profit: number }>;
   topProducts?: Array<{ name: string; quantity: number; revenue: number }>;
-}> {
-  await flushPendingMongoDeletes();
+}
+
+export async function fetchMongoAnalyticsSummary(params: {
+  operatorEmail?: string;
+  staffName?: string;
+  year?: string;
+  yearMonth?: string;
+  todayDate?: string;
+  chartSinceDate?: string;
+  periodPrefix?: string;
+}): Promise<MongoAnalyticsReport> {
+  await flushAllPendingMongoOps();
   const data = await postMongoAction<{
     configured?: boolean;
     ok?: boolean;
-    summary?: {
-      totalOrders: number;
-      totalRevenue: number;
-      totalCost: number;
-      netProfit: number;
-      paidCount: number;
-      unpaidCount: number;
-      unpaidAmount: number;
-    };
-    topProducts?: Array<{ name: string; quantity: number; revenue: number }>;
+    availableYears?: string[];
+    summary?: MongoAnalyticsReport['summary'];
+    todaySummary?: MongoAnalyticsPeriodBucket;
+    monthlySummary?: MongoAnalyticsPeriodBucket;
+    yearlySummary?: MongoAnalyticsPeriodBucket;
+    dailySeries?: MongoAnalyticsReport['dailySeries'];
+    staffMonthlySeries?: MongoAnalyticsReport['staffMonthlySeries'];
+    topStaff?: MongoAnalyticsReport['topStaff'];
+    topProducts?: MongoAnalyticsReport['topProducts'];
   }>('analytics', {
     operatorEmail: params.operatorEmail || '',
     staffName: params.staffName || '',
+    ...(params.year ? { year: params.year } : {}),
+    ...(params.yearMonth ? { yearMonth: params.yearMonth } : {}),
+    ...(params.todayDate ? { todayDate: params.todayDate } : {}),
+    ...(params.chartSinceDate ? { chartSinceDate: params.chartSinceDate } : {}),
+    ...(params.periodPrefix ? { periodPrefix: params.periodPrefix } : {}),
   });
 
   if (!data || !data.configured || !data.ok || !data.summary) {
@@ -1313,7 +1343,14 @@ export async function fetchMongoAnalyticsSummary(params: {
 
   return {
     usedMongo: true,
+    availableYears: Array.isArray(data.availableYears) ? data.availableYears : [],
     summary: data.summary,
+    todaySummary: data.todaySummary,
+    monthlySummary: data.monthlySummary,
+    yearlySummary: data.yearlySummary,
+    dailySeries: Array.isArray(data.dailySeries) ? data.dailySeries : [],
+    staffMonthlySeries: Array.isArray(data.staffMonthlySeries) ? data.staffMonthlySeries : [],
+    topStaff: Array.isArray(data.topStaff) ? data.topStaff : [],
     topProducts: Array.isArray(data.topProducts) ? data.topProducts : [],
   };
 }

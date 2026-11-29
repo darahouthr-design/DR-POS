@@ -14,6 +14,10 @@ import {
   usdToInputAmount,
 } from '../utils/helpers';
 import { useI18n } from '../utils/i18nContext';
+import {
+  fetchMongoAnalyticsSummary,
+  type MongoAnalyticsReport,
+} from '../services/mongoPartitionClient';
 import type {
   CurrencyCode,
   Order,
@@ -32,16 +36,45 @@ export const TrackStaffView: React.FC<{
   orders: Order[];
   staff: StaffMember[];
   currency: CurrencyCode;
-}> = ({ orders, staff, currency }) => {
+  operatorEmail?: string;
+  onLoadPeriodOrders?: (params: {
+    datePrefix?: string;
+    staffName?: string;
+  }) => Promise<Order[]>;
+}> = ({ orders, staff, currency, onLoadPeriodOrders }) => {
   const { t } = useI18n();
   const [period, setPeriod] = useState<'day' | 'month' | 'year'>('day');
   const [targetDate, setTargetDate] = useState(todayLocalISO());
   const [selectedStaff, setSelectedStaff] = useState('ALL');
   const [visibleDetailsCount, setVisibleDetailsCount] = useState(60);
+  const [loadingPeriod, setLoadingPeriod] = useState(false);
 
   useEffect(() => {
     setVisibleDetailsCount(60);
   }, [period, targetDate, selectedStaff]);
+
+  useEffect(() => {
+    if (!onLoadPeriodOrders) return;
+    const [yyyy, mm] = targetDate.split('-');
+    if (!yyyy) return;
+    const datePrefix =
+      period === 'day'
+        ? targetDate
+        : period === 'month' && mm
+        ? `${yyyy}-${mm}`
+        : `${yyyy}-`;
+    let cancelled = false;
+    setLoadingPeriod(true);
+    void onLoadPeriodOrders({
+      datePrefix,
+      staffName: selectedStaff !== 'ALL' ? selectedStaff : '',
+    }).finally(() => {
+      if (!cancelled) setLoadingPeriod(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [period, targetDate, selectedStaff, onLoadPeriodOrders]);
 
   const filteredOrders = useMemo(() => {
     const [yyyy, mm] = targetDate.split('-');
@@ -89,17 +122,22 @@ export const TrackStaffView: React.FC<{
             </div>
           </div>
 
-          <div className="grid grid-cols-3 sm:flex gap-2">
-            {(['day', 'month', 'year'] as const).map((p) => (
-              <Button
-                key={p}
-                tone={period === p ? 'primary' : 'quiet'}
-                onClick={() => setPeriod(p)}
-                className="min-h-11 sm:min-h-9 px-2.5 sm:px-3 text-xs"
-              >
-                {p === 'day' ? t.trackStaff.daily : p === 'month' ? t.trackStaff.monthly : t.trackStaff.yearly}
-              </Button>
-            ))}
+          <div className="flex items-center gap-2">
+            {loadingPeriod && (
+              <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" aria-label="Loading" />
+            )}
+            <div className="grid grid-cols-3 sm:flex gap-2">
+              {(['day', 'month', 'year'] as const).map((p) => (
+                <Button
+                  key={p}
+                  tone={period === p ? 'primary' : 'quiet'}
+                  onClick={() => setPeriod(p)}
+                  className="min-h-11 sm:min-h-9 px-2.5 sm:px-3 text-xs"
+                >
+                  {p === 'day' ? t.trackStaff.daily : p === 'month' ? t.trackStaff.monthly : t.trackStaff.yearly}
+                </Button>
+              ))}
+            </div>
           </div>
         </div>
 
@@ -246,23 +284,104 @@ export const TrackStaffView: React.FC<{
 export const AnalyticsView: React.FC<{
   orders: Order[];
   currency: CurrencyCode;
-}> = ({ orders, currency }) => {
+  operatorEmail?: string;
+}> = ({ orders, currency, operatorEmail }) => {
   const { t } = useI18n();
+  const today = todayLocalISO();
+  const currentYear = today.slice(0, 4);
+  const currentMonth = today.slice(5, 7);
+
+  const [scopeMode, setScopeMode] = useState<'all' | 'year' | 'month'>('all');
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
+  const [mongoReport, setMongoReport] = useState<MongoAnalyticsReport | null>(null);
+  const [loadingAnalytics, setLoadingAnalytics] = useState(false);
+
+  const availableYears = useMemo(() => {
+    const set = new Set<string>([currentYear]);
+    for (const yr of mongoReport?.availableYears || []) {
+      if (/^\d{4}$/.test(yr)) set.add(yr);
+    }
+    for (const o of orders) {
+      const yr = String(o.date || '').slice(0, 4);
+      if (/^\d{4}$/.test(yr)) set.add(yr);
+    }
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [orders, mongoReport?.availableYears, currentYear]);
+
+  const effectiveYear = availableYears.includes(selectedYear) ? selectedYear : currentYear;
+  const periodPrefix =
+    scopeMode === 'month'
+      ? `${effectiveYear}-${selectedMonth}`
+      : scopeMode === 'year'
+      ? `${effectiveYear}-`
+      : '';
+
+  const ordersSyncSig = useMemo(() => {
+    const head = orders[0];
+    const totalSum = orders.reduce((s, o) => s + o.totalAmount, 0);
+    return `${orders.length}|${head?.id || ''}|${totalSum.toFixed(2)}`;
+  }, [orders]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingAnalytics(true);
+    const timer = window.setTimeout(() => {
+      void fetchMongoAnalyticsSummary({
+        operatorEmail: operatorEmail || '',
+        year: effectiveYear,
+        yearMonth: `${effectiveYear}-${selectedMonth}`,
+        todayDate: today,
+        periodPrefix,
+      })
+        .then((res) => {
+          if (cancelled) return;
+          setMongoReport(res.usedMongo ? res : null);
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingAnalytics(false);
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [operatorEmail, effectiveYear, selectedMonth, today, periodPrefix, ordersSyncSig]);
+
   const stats = useMemo(() => {
-    const totalRevenue = orders.reduce((s, o) => s + o.totalAmount, 0);
-    const totalCost = orders.reduce((s, o) => s + o.totalCost, 0);
+    if (mongoReport?.usedMongo && mongoReport.summary) {
+      return {
+        totalRevenue: mongoReport.summary.totalRevenue,
+        totalCost: mongoReport.summary.totalCost,
+        netProfit: mongoReport.summary.netProfit,
+        paidTotal: mongoReport.summary.paidAmount,
+        unpaidTotal: mongoReport.summary.unpaidAmount,
+        topStaff: mongoReport.topStaff || [],
+        topProducts: (mongoReport.topProducts || []).map((p) => ({
+          name: p.name,
+          qty: p.quantity,
+          revenue: p.revenue,
+        })),
+      };
+    }
+
+    const scopedOrders = periodPrefix
+      ? orders.filter((o) => String(o.date || '').startsWith(periodPrefix))
+      : orders;
+    const totalRevenue = scopedOrders.reduce((s, o) => s + o.totalAmount, 0);
+    const totalCost = scopedOrders.reduce((s, o) => s + o.totalCost, 0);
     const netProfit = totalRevenue - totalCost;
-    const paidTotal = orders
+    const paidTotal = scopedOrders
       .filter((o) => o.paymentStatus === 'paid')
       .reduce((s, o) => s + o.totalAmount, 0);
-    const unpaidTotal = orders
+    const unpaidTotal = scopedOrders
       .filter((o) => o.paymentStatus === 'unpaid')
       .reduce((s, o) => s + o.totalAmount, 0);
 
     const byStaff = new Map<string, { name: string; revenue: number; profit: number; orders: number }>();
     const byProduct = new Map<string, { name: string; qty: number; revenue: number }>();
 
-    for (const o of orders) {
+    for (const o of scopedOrders) {
       const st = byStaff.get(o.staffName) || { name: o.staffName, revenue: 0, profit: 0, orders: 0 };
       st.revenue += o.totalAmount;
       st.profit += o.totalAmount - o.totalCost;
@@ -286,18 +405,74 @@ export const AnalyticsView: React.FC<{
       topStaff: Array.from(byStaff.values()).sort((a, b) => b.revenue - a.revenue),
       topProducts: Array.from(byProduct.values()).sort((a, b) => b.qty - a.qty),
     };
-  }, [orders]);
+  }, [orders, periodPrefix, mongoReport]);
 
   return (
     <div className="space-y-4 sm:space-y-6">
       <Surface className="p-4 sm:p-6">
-        <div className="flex items-center gap-3 border-b border-border/50 pb-4">
-          <Icon3D name="analytics" size={36} />
-          <div className="min-w-0">
-            <h2 className="text-sm sm:text-base font-semibold text-foreground">
-              {t.analytics.title}
-            </h2>
-            <p className="text-xs text-muted leading-snug">{t.analytics.subtitle}</p>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border/50 pb-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <Icon3D name="analytics" size={36} />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm sm:text-base font-semibold text-foreground">
+                  {t.analytics.title}
+                </h2>
+                {loadingAnalytics && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
+                )}
+              </div>
+              <p className="text-xs text-muted leading-snug">{t.analytics.subtitle}</p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1 rounded-control border border-border/75 bg-background/85 p-1">
+              {(['all', 'year', 'month'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setScopeMode(m)}
+                  className={`min-h-8 rounded-control px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                    scopeMode === m
+                      ? 'bg-primary text-primary-foreground shadow-xs'
+                      : 'text-muted hover:text-foreground'
+                  }`}
+                >
+                  {m === 'all' ? t.dashboard.recentFilterAll : m === 'year' ? t.trackStaff.yearly : t.trackStaff.monthly}
+                </button>
+              ))}
+            </div>
+
+            {scopeMode !== 'all' && (
+              <select
+                value={effectiveYear}
+                onChange={(e) => setSelectedYear(e.target.value)}
+                aria-label={t.dashboard.selectYearLabel}
+                className="min-h-10 rounded-control border border-border bg-surface px-2.5 py-1.5 text-xs font-semibold tabular-nums text-foreground"
+              >
+                {availableYears.map((yr) => (
+                  <option key={yr} value={yr}>
+                    {yr}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {scopeMode === 'month' && (
+              <select
+                value={selectedMonth}
+                onChange={(e) => setSelectedMonth(e.target.value)}
+                aria-label={t.dashboard.selectMonthLabel}
+                className="min-h-10 rounded-control border border-border bg-surface px-2.5 py-1.5 text-xs font-semibold tabular-nums text-foreground"
+              >
+                {Array.from({ length: 12 }, (_, idx) => String(idx + 1).padStart(2, '0')).map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
         </div>
 
@@ -724,12 +899,26 @@ export const DuePaymentsView: React.FC<{
   orders: Order[];
   currency: CurrencyCode;
   readOnly?: boolean;
+  onLoadDueOrders?: () => Promise<Order[]>;
   onUpdateOrder: (id: string, payload: Partial<Order>) => Promise<boolean>;
-}> = ({ orders, currency, readOnly = false, onUpdateOrder }) => {
+}> = ({ orders, currency, readOnly = false, onLoadDueOrders, onUpdateOrder }) => {
   const { t } = useI18n();
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
   const [nextDueDate, setNextDueDate] = useState('');
   const [busy, setBusy] = useState(false);
+  const [loadingDue, setLoadingDue] = useState(false);
+
+  useEffect(() => {
+    if (!onLoadDueOrders) return;
+    let cancelled = false;
+    setLoadingDue(true);
+    void onLoadDueOrders().finally(() => {
+      if (!cancelled) setLoadingDue(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [onLoadDueOrders]);
 
   const dueOrders = useMemo(
     () =>
@@ -742,16 +931,19 @@ export const DuePaymentsView: React.FC<{
   return (
     <div className="space-y-4 sm:space-y-5">
       <Surface className="p-4 sm:p-6">
-        <div className="flex items-center gap-3 border-b border-border/50 pb-4">
-          <Icon3D name="due-payments" size={36} />
-          <div className="min-w-0">
-            <h2 className="text-sm sm:text-base font-semibold text-foreground">
-              {t.duePayments.title}
-            </h2>
-            <p className="text-xs text-muted leading-snug">
-              {t.duePayments.subtitle}
-            </p>
+        <div className="flex items-center justify-between gap-3 border-b border-border/50 pb-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <Icon3D name="due-payments" size={36} />
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-semibold text-foreground">
+                {t.duePayments.title}
+              </h2>
+              <p className="text-xs text-muted leading-snug">
+                {t.duePayments.subtitle}
+              </p>
+            </div>
           </div>
+          {loadingDue && <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />}
         </div>
 
         {dueOrders.length === 0 ? (

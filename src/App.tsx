@@ -78,50 +78,69 @@ import { APP_LOGO_URL, DrPosLogo, Icon3D, type Icon3DName } from './components/I
 import { NetworkSpeedSignal } from './components/NetworkSpeedSignal';
 import { LicenseCountdown } from './components/LicenseCountdown';
 
-const AuthGate = React.lazy(() =>
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return React.lazy(async () => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await importer();
+      } catch (err) {
+        lastError = err;
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastError;
+  });
+}
+
+const AuthGate = lazyWithRetry(() =>
   import('./components/AuthGate').then((m) => ({ default: m.AuthGate }))
 );
 
-const DashboardView = React.lazy(() =>
+const DashboardView = lazyWithRetry(() =>
   import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
 );
-const PosView = React.lazy(() =>
+const PosView = lazyWithRetry(() =>
   import('./components/PosView').then((m) => ({ default: m.PosView }))
 );
-const OrdersView = React.lazy(() =>
+const OrdersView = lazyWithRetry(() =>
   import('./components/OrdersView').then((m) => ({ default: m.OrdersView }))
 );
-const ProductsView = React.lazy(() =>
+const ProductsView = lazyWithRetry(() =>
   import('./components/ProductsView').then((m) => ({ default: m.ProductsView }))
 );
-const AnalyticsView = React.lazy(() =>
+const AnalyticsView = lazyWithRetry(() =>
   import('./components/OperationsViews').then((m) => ({ default: m.AnalyticsView }))
 );
-const DuePaymentsView = React.lazy(() =>
+const DuePaymentsView = lazyWithRetry(() =>
   import('./components/OperationsViews').then((m) => ({ default: m.DuePaymentsView }))
 );
-const PriceRecordView = React.lazy(() =>
+const PriceRecordView = lazyWithRetry(() =>
   import('./components/OperationsViews').then((m) => ({ default: m.PriceRecordView }))
 );
-const ProblemCustomersView = React.lazy(() =>
+const ProblemCustomersView = lazyWithRetry(() =>
   import('./components/OperationsViews').then((m) => ({ default: m.ProblemCustomersView }))
 );
-const StaffInfoView = React.lazy(() =>
+const StaffInfoView = lazyWithRetry(() =>
   import('./components/OperationsViews').then((m) => ({ default: m.StaffInfoView }))
 );
-const StockLogView = React.lazy(() =>
+const StockLogView = lazyWithRetry(() =>
   import('./components/OperationsViews').then((m) => ({ default: m.StockLogView }))
 );
-const TrackStaffView = React.lazy(() =>
+const TrackStaffView = lazyWithRetry(() =>
   import('./components/OperationsViews').then((m) => ({ default: m.TrackStaffView }))
 );
-const AboutView = React.lazy(() =>
+const AboutView = lazyWithRetry(() =>
   import('./components/SettingsAndAboutViews').then((m) => ({ default: m.AboutView }))
 );
-const PrivacyPolicyView = React.lazy(() =>
+const PrivacyPolicyView = lazyWithRetry(() =>
   import('./components/SettingsAndAboutViews').then((m) => ({ default: m.PrivacyPolicyView }))
 );
-const SettingsView = React.lazy(() =>
+const SettingsView = lazyWithRetry(() =>
   import('./components/SettingsAndAboutViews').then((m) => ({ default: m.SettingsView }))
 );
 import { Button, ImageZoomModal, Surface } from './components/ui';
@@ -1560,6 +1579,61 @@ export function App() {
     [firebaseUser, workspace, session?.role, effectiveAdminEmail, masterEmailLowerComputed]
   );
 
+  const handleLoadPeriodOrders = useCallback(
+    async (params: {
+      datePrefix?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      paymentStatus?: 'paid' | 'unpaid' | '';
+      unpaidOnly?: boolean;
+      staffName?: string;
+      limit?: number;
+    }) => {
+      if (!wsSubRef.current || session?.role === 'warehouse') return [];
+      return wsSubRef.current.loadPeriodOrders({
+        ...params,
+        operatorEmail: effectiveAdminEmail || session?.operatorEmail || '',
+        staffName:
+          session?.role === 'sale' && session?.saleName
+            ? session.saleName.trim()
+            : params.staffName,
+      });
+    },
+    [effectiveAdminEmail, session?.operatorEmail, session?.role, session?.saleName]
+  );
+
+  const handleLoadDueOrders = useCallback(
+    () => handleLoadPeriodOrders({ unpaidOnly: true, limit: 1000 }),
+    [handleLoadPeriodOrders]
+  );
+
+  const preloadedDueScopeRef = useRef('');
+  useEffect(() => {
+    if (
+      !firebaseUser?.uid ||
+      !hasWorkspace ||
+      session?.role === 'warehouse' ||
+      !pagination.hasMoreOrders
+    ) {
+      return;
+    }
+    const scopeSig = `${firebaseUser.uid}|${effectiveAdminEmail}|${session?.role || ''}|${session?.saleName || ''}`;
+    if (preloadedDueScopeRef.current === scopeSig) return;
+    preloadedDueScopeRef.current = scopeSig;
+    const timer = window.setTimeout(() => {
+      void handleLoadPeriodOrders({ unpaidOnly: true, limit: 500 });
+    }, 3200);
+    return () => window.clearTimeout(timer);
+  }, [
+    firebaseUser?.uid,
+    hasWorkspace,
+    session?.role,
+    session?.saleName,
+    effectiveAdminEmail,
+    pagination.hasMoreOrders,
+    handleLoadPeriodOrders,
+  ]);
+
   // Live Sale Web App Presence Heartbeat (tracks when a Sale signs in / navigates / closes tab)
   useEffect(() => {
     if (
@@ -1613,7 +1687,8 @@ export function App() {
 
     pingOnline();
 
-    const heartbeat = window.setInterval(pingOnline, 15_000);
+    // 60s heartbeat reduces Firestore Free Tier writes by 75% while tab focus/navigation/unload sync instantly
+    const heartbeat = window.setInterval(pingOnline, 60_000);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         pingOnline();
@@ -2768,6 +2843,7 @@ export function App() {
                 orders={visibleOrders}
                 products={visibleProducts}
                 currency={currency}
+                operatorEmail={effectiveAdminEmail}
                 saleName={isSaleRole ? session.saleName : undefined}
                 isMasterAdmin={isMasterAdmin}
                 salePresenceList={isMasterAdmin ? salePresenceList : undefined}
@@ -2875,6 +2951,7 @@ export function App() {
                         });
                       }
                 }
+                onLoadPeriodOrders={isWarehouseRole ? undefined : handleLoadPeriodOrders}
                 onZoomImage={(url, title) => setZoomState({ url, title })}
                 onUpdateOrder={async (id, payload) => {
                   if (isWarehouseRole) return false;
@@ -3010,11 +3087,17 @@ export function App() {
                 orders={visibleOrders}
                 staff={visibleStaff}
                 currency={currency}
+                operatorEmail={effectiveAdminEmail}
+                onLoadPeriodOrders={handleLoadPeriodOrders}
               />
             )}
 
             {!isSaleRole && !isWarehouseRole && activePage === 'analytics' && (
-              <AnalyticsView orders={visibleOrders} currency={currency} />
+              <AnalyticsView
+                orders={visibleOrders}
+                currency={currency}
+                operatorEmail={effectiveAdminEmail}
+              />
             )}
 
             {!isSaleRole && !isWarehouseRole && activePage === 'problem-customers' && (
@@ -3036,6 +3119,7 @@ export function App() {
                 orders={visibleOrders}
                 currency={currency}
                 readOnly={isExpired}
+                onLoadDueOrders={handleLoadDueOrders}
                 onUpdateOrder={async (id, payload) => {
                   const targetOrder = visibleOrders.find((o) => o.id === id);
                   const ok = await runFsMutation(() => updateOrderFs(firebaseUser.uid, id, payload));

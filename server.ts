@@ -377,12 +377,15 @@ function broadcastProblemCustomers(eventType: string, payload?: unknown) {
 }
 
 async function startServer() {
-  // Enable TypeScript / .js-mapped ESM resolution when launched directly via `node server.ts`
-  try {
-    const { register } = await import('tsx/esm/api');
-    register();
-  } catch {
-    // Already running under tsx CLI
+  // Enable TypeScript / .js-mapped ESM resolution only when launched directly via `node server.ts`
+  const isRunningUnderTsx = process.execArgv.some((arg) => arg.includes('tsx'));
+  if (!isRunningUnderTsx) {
+    try {
+      const { register } = await import('tsx/esm/api');
+      register();
+    } catch {
+      // Native loader or pre-registered ESM hooks
+    }
   }
 
   const [
@@ -442,102 +445,154 @@ async function startServer() {
   const server = http.createServer(app);
   app.use(express.json({ limit: '15mb' }));
 
+  const safeAsync =
+    (handler: (req: express.Request, res: express.Response) => Promise<void>): express.RequestHandler =>
+    (req, res) => {
+      Promise.resolve(handler(req, res)).catch((err) => {
+        console.error(`[DR-POS API Error] ${req.method} ${req.path}:`, err);
+        if (!res.headersSent) {
+          res.status(500).json({
+            error: err instanceof Error ? err.message : 'Internal server error',
+          });
+        }
+      });
+    };
+
   // --- DEVELOPER KEY, LICENSE EXPIRATION & MASTER/SUB-ADMIN REGISTRY ---
 
   // Check whether an email is a Settings Sub-Admin (blocked from external AuthGate) or already a Master Admin
-  app.post('/api/auth/gate-check', async (req, res) => {
-    const result = await runAuthGateCheck(req.body || {}, mirrorVaultToLocalDb);
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/auth/gate-check',
+    safeAsync(async (req, res) => {
+      const result = await runAuthGateCheck(req.body || {}, mirrorVaultToLocalDb);
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // Request OTP for creating a new Master Admin account
-  app.post('/api/auth/request-master-otp', async (req, res) => {
-    const result = await runRequestMasterOtp(req.body || {}, mirrorVaultToLocalDb);
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/auth/request-master-otp',
+    safeAsync(async (req, res) => {
+      const result = await runRequestMasterOtp(req.body || {}, mirrorVaultToLocalDb);
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // Verify 6-digit OTP for creating a new Master Admin account
-  app.post('/api/auth/verify-master-otp', async (req, res) => {
-    const result = await runVerifyMasterOtp(req.body || {}, mirrorVaultToLocalDb);
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/auth/verify-master-otp',
+    safeAsync(async (req, res) => {
+      const result = await runVerifyMasterOtp(req.body || {}, mirrorVaultToLocalDb);
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // Authenticated Developer: Issue 6-digit OTP for a new Master Admin Gmail
-  app.post('/api/developer/master-otp', async (req, res) => {
-    const result = await runDeveloperIssueMasterOtp(
-      req.headers as Record<string, string | string[] | undefined>,
-      req.body || {},
-      mirrorVaultToLocalDb
-    );
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/developer/master-otp',
+    safeAsync(async (req, res) => {
+      const result = await runDeveloperIssueMasterOtp(
+        req.headers as Record<string, string | string[] | undefined>,
+        req.body || {},
+        mirrorVaultToLocalDb
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // Authenticated Developer: Read/Configure Email OTP Delivery (Gmail App Password / SMTP / Resend)
-  app.get('/api/developer/email-config', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const result = await runGetDeveloperEmailConfig(
-      req.headers as Record<string, string | string[] | undefined>,
-      mirrorVaultToLocalDb
-    );
-    res.status(result.status).json(result.body);
-  });
+  app.get(
+    '/api/developer/email-config',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runGetDeveloperEmailConfig(
+        req.headers as Record<string, string | string[] | undefined>,
+        mirrorVaultToLocalDb
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
 
-  app.post('/api/developer/email-config', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const result = await runSaveDeveloperEmailConfig(
-      req.headers as Record<string, string | string[] | undefined>,
-      req.body || {},
-      mirrorVaultToLocalDb
-    );
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/developer/email-config',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runSaveDeveloperEmailConfig(
+        req.headers as Record<string, string | string[] | undefined>,
+        req.body || {},
+        mirrorVaultToLocalDb
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // Register Master Admin immediately upon creation (1-month Free Trial default)
-  app.post('/api/developer/register-master', async (req, res) => {
-    const result = await runRegisterMaster(req.body || {}, mirrorVaultToLocalDb);
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/developer/register-master',
+    safeAsync(async (req, res) => {
+      const result = await runRegisterMaster(req.body || {}, mirrorVaultToLocalDb);
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // Unregister Master Admin + all Sub-Admin Gmails from developerVault on Delete Account
-  app.post('/api/developer/delete-account', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const result = await runUnregisterWorkspaceAccount(
-      req.headers as Record<string, string | string[] | undefined>,
-      req.body || {},
-      mirrorVaultToLocalDb
-    );
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/developer/delete-account',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runUnregisterWorkspaceAccount(
+        req.headers as Record<string, string | string[] | undefined>,
+        req.body || {},
+        mirrorVaultToLocalDb
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // Synchronize Master Admin workspace license & Settings Sub-Admins with server registry
-  app.post('/api/developer/sync-workspace', async (req, res) => {
-    const result = await runSyncWorkspace(req.body || {}, mirrorVaultToLocalDb);
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/developer/sync-workspace',
+    safeAsync(async (req, res) => {
+      const result = await runSyncWorkspace(req.body || {}, mirrorVaultToLocalDb);
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // Verify Key Developer
-  app.post('/api/developer/verify', async (req, res) => {
-    const result = await runVerifyDeveloper(req.body || {}, mirrorVaultToLocalDb);
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/developer/verify',
+    safeAsync(async (req, res) => {
+      const result = await runVerifyDeveloper(req.body || {}, mirrorVaultToLocalDb);
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // Get Developer Console overview
-  app.get('/api/developer/overview', async (req, res) => {
-    const result = await runDeveloperOverview(req.headers, mirrorVaultToLocalDb);
-    res.status(result.status).json(result.body);
-  });
+  app.get(
+    '/api/developer/overview',
+    safeAsync(async (req, res) => {
+      const result = await runDeveloperOverview(req.headers, mirrorVaultToLocalDb);
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // Set / Extend Master Admin Expiration Date (by Months, Years, Exact Date, or Expire Now)
-  app.post('/api/developer/master-admins/expire', async (req, res) => {
-    const result = await runUpdateMasterAdminExpire(req.headers, req.body || {}, mirrorVaultToLocalDb);
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/developer/master-admins/expire',
+    safeAsync(async (req, res) => {
+      const result = await runUpdateMasterAdminExpire(req.headers, req.body || {}, mirrorVaultToLocalDb);
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // Update Developer Telegram Link
-  app.post('/api/developer/telegram', async (req, res) => {
-    const result = await runUpdateDeveloperTelegram(req.headers, req.body || {}, mirrorVaultToLocalDb);
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/developer/telegram',
+    safeAsync(async (req, res) => {
+      const result = await runUpdateDeveloperTelegram(req.headers, req.body || {}, mirrorVaultToLocalDb);
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // --- ACCURATE LIVE INTERNET SPEED PROBE ---
   app.head('/api/speed-probe', (_req, res) => {
@@ -565,59 +620,77 @@ async function startServer() {
   });
 
   // --- MASTER ADMIN PASSWORD VAULT & DEVELOPER PASSWORD MANAGEMENT ---
-  app.post('/api/auth/sync-master-password', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const result = await runSyncMasterPassword(
-      req.headers as Record<string, string | string[] | undefined>,
-      req.body || {}
-    );
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/auth/sync-master-password',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runSyncMasterPassword(
+        req.headers as Record<string, string | string[] | undefined>,
+        req.body || {}
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
 
-  app.post('/api/auth/resolve-dev-password', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const result = await runResolveDeveloperPasswordLogin(req.body || {});
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/auth/resolve-dev-password',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runResolveDeveloperPasswordLogin(req.body || {});
+      res.status(result.status).json(result.body);
+    })
+  );
 
-  app.get('/api/auth/pending-password-sync', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const result = await runPendingMasterPasswordSync(
-      req.headers as Record<string, string | string[] | undefined>
-    );
-    res.status(result.status).json(result.body);
-  });
+  app.get(
+    '/api/auth/pending-password-sync',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runPendingMasterPasswordSync(
+        req.headers as Record<string, string | string[] | undefined>
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
 
-  app.post('/api/developer/master-admins/password', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const result = await runDeveloperUpdateMasterPassword(
-      req.headers as Record<string, string | string[] | undefined>,
-      req.body || {}
-    );
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/developer/master-admins/password',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runDeveloperUpdateMasterPassword(
+        req.headers as Record<string, string | string[] | undefined>,
+        req.body || {}
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // --- WAREHOUSE MANAGER ISOLATED FEED & MASTER MIRROR SYNC ---
-  app.get('/api/warehouse/feed', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const result = await runWarehouseFeed(
-      req.headers as Record<string, string | string[] | undefined>,
-      {
-        sinceVersion: typeof req.query?.sinceVersion === 'string' ? req.query.sinceVersion : undefined,
-        force: typeof req.query?.force === 'string' ? req.query.force : undefined,
-      }
-    );
-    res.status(result.status).json(result.body);
-  });
+  app.get(
+    '/api/warehouse/feed',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runWarehouseFeed(
+        req.headers as Record<string, string | string[] | undefined>,
+        {
+          sinceVersion: typeof req.query?.sinceVersion === 'string' ? req.query.sinceVersion : undefined,
+          force: typeof req.query?.force === 'string' ? req.query.force : undefined,
+        }
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
 
-  app.post('/api/warehouse/sync', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const result = await runWarehouseSync(
-      req.headers as Record<string, string | string[] | undefined>,
-      req.body || {}
-    );
-    res.status(result.status).json(result.body);
-  });
+  app.post(
+    '/api/warehouse/sync',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runWarehouseSync(
+        req.headers as Record<string, string | string[] | undefined>,
+        req.body || {}
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
 
   // --- HYBRID FIREBASE + MONGODB PARTITION ROUTES ---
   app.all('/api/mongodb', async (req, res) => {
@@ -1556,19 +1629,70 @@ async function startServer() {
     });
   });
 
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({ ok: true, status: 'ready' });
+  });
+
+  // Resolve host & port cleanly from CLI args (--port / --host) first, avoiding NGINX_PORT conflicts
+  const readCliArg = (flag: string): string => {
+    const argv = process.argv.slice(2);
+    for (let i = 0; i < argv.length; i++) {
+      const arg = argv[i];
+      if (arg === flag && argv[i + 1]) return argv[i + 1];
+      if (arg.startsWith(`${flag}=`)) return arg.slice(flag.length + 1);
+    }
+    return '';
+  };
+
+  const cliPortRaw = readCliArg('--port');
+  const cliHostRaw = readCliArg('--host');
+  const envPortRaw = String(process.env.PORT || '').trim();
+  const nginxPortRaw = String(process.env.NGINX_PORT || '').trim();
+  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT) || 3000;
+
+  const PORT =
+    Number(cliPortRaw) ||
+    (envPortRaw && envPortRaw !== nginxPortRaw ? Number(envPortRaw) : defaultAppPort) ||
+    3000;
+  const HOST = cliHostRaw || process.env.HOST || '0.0.0.0';
+
   // --- VITE MIDDLEWARE OR STATIC PROD ASSETS ---
-  const isProd = process.env.NODE_ENV === 'production' || fs.existsSync(path.join(__dirname, 'dist', 'index.html'));
-  if (!isProd || process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        allowedHosts: true,
-        ws: { server },
-      },
-      appType: 'spa',
+  const isProdMode = process.env.NODE_ENV === 'production';
+  let viteServerInstance: { close: () => Promise<void> } | null = null;
+  if (!isProdMode) {
+    let viteInitError: unknown = null;
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const viteReady = import('vite')
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: {
+            middlewareMode: true,
+            allowedHosts: true,
+            ws: hmrDisabled ? false : { server },
+          },
+          appType: 'spa',
+        })
+      )
+      .then((vite) => {
+        viteServerInstance = vite;
+        return vite;
+      })
+      .catch((err) => {
+        viteInitError = err;
+        console.error('Vite middleware initialization failed:', err);
+        return null;
+      });
+
+    app.use((req, res, next) => {
+      void viteReady.then((vite) => {
+        if (vite) {
+          vite.middlewares(req, res, next);
+        } else {
+          next(viteInitError instanceof Error ? viteInitError : new Error('Vite unavailable'));
+        }
+      });
     });
-    app.use(vite.middlewares);
   } else {
     const distPath = path.join(__dirname, 'dist');
     app.use(
@@ -1589,10 +1713,71 @@ async function startServer() {
     });
   }
 
-  const PORT = Number(process.env.PORT) || 3000;
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`DR-POS Realtime Server listening on http://0.0.0.0:${PORT}`);
+  let listenRetries = 0;
+  const maxListenRetries = 8;
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE' && listenRetries < maxListenRetries) {
+      listenRetries += 1;
+      console.warn(`Port ${HOST}:${PORT} is busy, retrying (${listenRetries}/${maxListenRetries})...`);
+      setTimeout(() => {
+        try {
+          server.close();
+        } catch {
+          // ignore
+        }
+        server.listen(PORT, HOST);
+      }, 300);
+      return;
+    }
+    console.error(`DR-POS Server failed to listen on ${HOST}:${PORT}:`, err);
+    process.exit(1);
   });
+
+  server.listen(PORT, HOST, () => {
+    console.log(`DR-POS Realtime Server listening on http://${HOST}:${PORT}`);
+  });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down DR-POS server...`);
+    for (const c of clients) {
+      try {
+        c.ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    clients.clear();
+    try {
+      wss.close();
+    } catch {
+      // ignore
+    }
+    try {
+      server.closeAllConnections?.();
+      server.close();
+    } catch {
+      // ignore
+    }
+    void Promise.resolve(viteServerInstance?.close()).finally(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 1000).unref();
+  };
+
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGHUP', () => shutdown('SIGHUP'));
 }
 
-startServer();
+process.on('unhandledRejection', (reason) => {
+  console.error('[DR-POS] Handled background promise rejection:', reason);
+});
+
+startServer().catch((err) => {
+  console.error('Fatal error during DR-POS server startup:', err);
+  process.exit(1);
+});

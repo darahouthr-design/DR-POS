@@ -93,7 +93,8 @@ function resolveAndBumpPosVersion(rootDir: string): PosVersionManifest {
 
 export default defineConfig(({ command }) => {
   const isBuild = command === 'build';
-  const posMeta = isBuild ? resolveAndBumpPosVersion(__dirname) : null;
+  const rootDir = import.meta.dirname;
+  const posMeta = isBuild ? resolveAndBumpPosVersion(rootDir) : null;
   return {
     plugins: [react(), tailwindcss()],
     ...(isBuild && posMeta
@@ -107,7 +108,7 @@ export default defineConfig(({ command }) => {
     resolve: {
       dedupe: ['react', 'react-dom', 'motion'],
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(rootDir, '.'),
       },
     },
     optimizeDeps: {

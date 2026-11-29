@@ -456,6 +456,14 @@ interface OrdersViewProps {
   loadingMoreOrders?: boolean;
   onLoadMoreOrders?: () => Promise<void>;
   onSearchOrdersServer?: (query: string) => Promise<void>;
+  onLoadPeriodOrders?: (params: {
+    dateFrom?: string;
+    dateTo?: string;
+    paymentStatus?: 'paid' | 'unpaid' | '';
+    unpaidOnly?: boolean;
+    staffName?: string;
+    limit?: number;
+  }) => Promise<Order[]>;
   onZoomImage?: (url: string, title: string) => void;
   onUpdateOrder: (id: string, payload: Partial<Order>) => Promise<boolean>;
   onDeleteOrder: (id: string) => Promise<boolean>;
@@ -479,6 +487,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   loadingMoreOrders = false,
   onLoadMoreOrders,
   onSearchOrdersServer,
+  onLoadPeriodOrders,
   onZoomImage,
   onUpdateOrder,
   onDeleteOrder,
@@ -539,7 +548,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     [products]
   );
 
-  const filteredOrders = useMemo(() => {
+  const matchesActiveFilters = (o: Order, filters: typeof deferredFilters): boolean => {
     const {
       dateFrom: df,
       dateTo: dt,
@@ -551,32 +560,58 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       warehouseFilter: wf,
       paymentStatusFilter: psf,
       searchQuery: sq,
-    } = deferredFilters;
+    } = filters;
     const q = sq.trim().toLowerCase();
     const qDigits = q.replace(/[^0-9]/g, '');
 
-    return orders.filter((o) => {
-      if (df && o.date < df) return false;
-      if (dt && o.date > dt) return false;
-      if (tf && o.time < tf) return false;
-      if (tt && o.time > tt) return false;
-      if (sf !== 'ALL' && o.staffName !== sf) return false;
-      if (stf !== 'ALL' && o.storeName !== stf) return false;
-      if (gf !== 'ALL' && o.groupName !== gf) return false;
-      if (!hideWarehouse && wf !== 'ALL' && o.warehouse !== wf) return false;
-      if (psf !== 'ALL' && o.paymentStatus !== psf) return false;
-      if (q) {
-        const nameMatch = (o.customerName || '').toLowerCase().includes(q);
-        const orderNoMatch = (o.orderNumber || '').toLowerCase().includes(q);
-        const rawPhone = (o.customerPhone || '').toLowerCase();
-        const phoneMatch =
-          rawPhone.includes(q) ||
-          (qDigits.length >= 2 && rawPhone.replace(/[^0-9]/g, '').includes(qDigits));
-        if (!nameMatch && !orderNoMatch && !phoneMatch) return false;
-      }
-      return true;
-    });
-  }, [orders, deferredFilters, hideWarehouse]);
+    if (df && o.date < df) return false;
+    if (dt && o.date > dt) return false;
+    if (tf && o.time < tf) return false;
+    if (tt && o.time > tt) return false;
+    if (sf !== 'ALL' && o.staffName !== sf) return false;
+    if (stf !== 'ALL' && o.storeName !== stf) return false;
+    if (gf !== 'ALL' && o.groupName !== gf) return false;
+    if (!hideWarehouse && wf !== 'ALL' && o.warehouse !== wf) return false;
+    if (psf !== 'ALL' && o.paymentStatus !== psf) return false;
+    if (q) {
+      const nameMatch = (o.customerName || '').toLowerCase().includes(q);
+      const orderNoMatch = (o.orderNumber || '').toLowerCase().includes(q);
+      const rawPhone = (o.customerPhone || '').toLowerCase();
+      const phoneMatch =
+        rawPhone.includes(q) ||
+        (qDigits.length >= 2 && rawPhone.replace(/[^0-9]/g, '').includes(qDigits));
+      if (!nameMatch && !orderNoMatch && !phoneMatch) return false;
+    }
+    return true;
+  };
+
+  const filteredOrders = useMemo(
+    () => orders.filter((o) => matchesActiveFilters(o, deferredFilters)),
+    [orders, deferredFilters, hideWarehouse]
+  );
+
+  // Hydrate full matching historical orders whenever date range or unpaid filter is selected
+  useEffect(() => {
+    if (!onLoadPeriodOrders) return;
+    if (!dateFrom && !dateTo && paymentStatusFilter !== 'unpaid') return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void onLoadPeriodOrders({
+        dateFrom: dateFrom || undefined,
+        dateTo: dateTo || undefined,
+        paymentStatus: paymentStatusFilter !== 'ALL' ? paymentStatusFilter : '',
+        unpaidOnly: paymentStatusFilter === 'unpaid',
+        staffName: lockedSaleName || (staffFilter !== 'ALL' ? staffFilter : undefined),
+        limit: 1000,
+      }).then(() => {
+        if (cancelled) return;
+      });
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [dateFrom, dateTo, paymentStatusFilter, lockedSaleName, staffFilter, onLoadPeriodOrders]);
 
   const filteredOrdersTotal = useMemo(
     () => filteredOrders.reduce((s, o) => s + o.totalAmount, 0),
@@ -2822,20 +2857,65 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           if (exportingFormat) return;
                           setExportingFormat(opt.format);
                           try {
+                            let exportList = filteredOrders;
+                            if (
+                              onLoadPeriodOrders &&
+                              (hasMoreOrders ||
+                                Boolean(dateFrom) ||
+                                Boolean(dateTo) ||
+                                paymentStatusFilter !== 'ALL')
+                            ) {
+                              const serverOrders = await onLoadPeriodOrders({
+                                dateFrom: dateFrom || undefined,
+                                dateTo: dateTo || undefined,
+                                paymentStatus:
+                                  paymentStatusFilter !== 'ALL' ? paymentStatusFilter : '',
+                                unpaidOnly: paymentStatusFilter === 'unpaid',
+                                staffName:
+                                  lockedSaleName ||
+                                  (staffFilter !== 'ALL' ? staffFilter : undefined),
+                                limit: 1000,
+                              }).catch(() => [] as Order[]);
+
+                              if (serverOrders.length > 0) {
+                                const mergedMap = new Map<string, Order>();
+                                for (const o of orders) mergedMap.set(o.id, o);
+                                for (const o of serverOrders) {
+                                  if (!mergedMap.has(o.id)) mergedMap.set(o.id, o);
+                                }
+                                exportList = Array.from(mergedMap.values())
+                                  .filter((o) =>
+                                    matchesActiveFilters(o, {
+                                      dateFrom,
+                                      dateTo,
+                                      timeFrom,
+                                      timeTo,
+                                      staffFilter,
+                                      storeFilter,
+                                      groupFilter,
+                                      warehouseFilter,
+                                      paymentStatusFilter,
+                                      searchQuery,
+                                    })
+                                  )
+                                  .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+                              }
+                            }
+
                             if (opt.format === 'excel') {
-                              await exportOrdersToExcel(filteredOrders, currency, { hidePrices });
+                              await exportOrdersToExcel(exportList, currency, { hidePrices });
                             } else if (opt.format === 'csv') {
-                              await exportOrdersToCsv(filteredOrders, currency, { hidePrices });
+                              await exportOrdersToCsv(exportList, currency, { hidePrices });
                             } else {
-                              await exportOrdersToPdf(filteredOrders, currency, { hidePrices });
+                              await exportOrdersToPdf(exportList, currency, { hidePrices });
                             }
                             setExportModalOpen(false);
                             setStatusMessage(
                               lang === 'kh'
-                                ? `បានទាញយករបាយការណ៍ ${opt.title} (${filteredOrders.length} Orders) ជោគជ័យ!`
+                                ? `បានទាញយករបាយការណ៍ ${opt.title} (${exportList.length} Orders) ជោគជ័យ!`
                                 : lang === 'kr'
-                                ? `${opt.title} 보고서 (${filteredOrders.length}건) 내보내기 완료!`
-                                : `Exported ${opt.title} (${filteredOrders.length} orders) successfully!`
+                                ? `${opt.title} 보고서 (${exportList.length}건) 내보내기 완료!`
+                                : `Exported ${opt.title} (${exportList.length} orders) successfully!`
                             );
                           } finally {
                             setExportingFormat(null);

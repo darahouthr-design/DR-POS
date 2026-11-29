@@ -11,10 +11,14 @@ export interface FirebaseVerifiedUser {
 }
 
 interface MongoPartitionCacheGlobal {
-  clientPromise?: Promise<MongoClient> | null;
+  clientPromise?: Promise<MongoClient | null> | null;
   clientUri?: string;
   indexesReady?: boolean;
+  connectBackoffUntil?: number;
+  backoffUri?: string;
+  lastConnectError?: string;
   tokenCache?: Map<string, { uid: string; email: string; expiresAt: number }>;
+  scopeCache?: Map<string, { scope: MongoCallerScope; expiresAt: number }>;
   deletedOrderTombstones?: Map<string, number>;
   deletedStockLogTombstones?: Map<string, number>;
 }
@@ -26,12 +30,16 @@ const g = globalThis as typeof globalThis & {
 if (!g.__drposMongo) {
   g.__drposMongo = {
     tokenCache: new Map(),
+    scopeCache: new Map(),
     deletedOrderTombstones: new Map(),
     deletedStockLogTombstones: new Map(),
   };
 }
 if (!g.__drposMongo.tokenCache) {
   g.__drposMongo.tokenCache = new Map();
+}
+if (!g.__drposMongo.scopeCache) {
+  g.__drposMongo.scopeCache = new Map();
 }
 if (!g.__drposMongo.deletedOrderTombstones) {
   g.__drposMongo.deletedOrderTombstones = new Map();
@@ -41,9 +49,9 @@ if (!g.__drposMongo.deletedStockLogTombstones) {
 }
 
 const TOKEN_CACHE_TTL_MS = 60 * 1000;
+const SCOPE_CACHE_TTL_MS = 60 * 1000;
 const MAX_CACHE_ENTRIES = 500;
-const DELETE_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
-const RECONCILE_GRACE_WINDOW_MS = 15 * 1000;
+const DELETE_TOMBSTONE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface FirebaseClientCfg {
   apiKey: string;
@@ -183,28 +191,84 @@ export async function verifyFirebaseIdToken(
   return null;
 }
 
-export async function getMongoDb(): Promise<Db | null> {
+function isMongoAuthFailure(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
+  const codeName =
+    err && typeof err === 'object' && 'codeName' in err
+      ? String((err as { codeName?: unknown }).codeName || '').toLowerCase()
+      : '';
+  return (
+    msg.includes('bad auth') ||
+    msg.includes('authentication failed') ||
+    codeName === 'atlaserror' ||
+    codeName === 'authenticationfailed'
+  );
+}
+
+export function getLastMongoConnectError(): string {
+  return String(g.__drposMongo?.lastConnectError || '');
+}
+
+export async function getMongoDb(forceRetry = false): Promise<Db | null> {
   if (!isMongoConfigured()) return null;
   const uri = getMongoUri();
   const state = g.__drposMongo!;
+
+  if (
+    !forceRetry &&
+    state.backoffUri === uri &&
+    state.connectBackoffUntil &&
+    state.connectBackoffUntil > Date.now()
+  ) {
+    return null;
+  }
 
   if (!state.clientPromise || state.clientUri !== uri) {
     state.indexesReady = false;
     state.clientUri = uri;
     const client = new MongoClient(uri, {
-      maxPoolSize: 5,
+      maxPoolSize: 3,
       minPoolSize: 0,
+      maxIdleTimeMS: 30000,
       serverSelectionTimeoutMS: 9000,
       connectTimeoutMS: 9000,
-      socketTimeoutMS: 15000,
+      socketTimeoutMS: 18000,
     });
-    state.clientPromise = client.connect().catch((err) => {
-      state.clientPromise = null;
-      throw err;
+    // Prevent driver background error events from crashing the process
+    client.on('error', (err) => {
+      state.lastConnectError = err instanceof Error ? err.message : String(err);
     });
+    state.clientPromise = client
+      .connect()
+      .then((connected) => {
+        state.lastConnectError = '';
+        state.connectBackoffUntil = 0;
+        state.backoffUri = '';
+        return connected;
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : 'MongoDB connection failed';
+        const authFailed = isMongoAuthFailure(err);
+        state.clientPromise = null;
+        state.lastConnectError = msg;
+        state.backoffUri = uri;
+        state.connectBackoffUntil = Date.now() + (authFailed ? 5 * 60 * 1000 : 15 * 1000);
+        console.warn(`[DR-POS MongoDB] Connection unavailable (fallback active): ${msg}`);
+        client.close().catch(() => {});
+        return null;
+      });
   }
 
-  const connectedClient = await state.clientPromise;
+  let connectedClient: MongoClient | null = null;
+  try {
+    connectedClient = await state.clientPromise;
+  } catch (err) {
+    state.clientPromise = null;
+    state.lastConnectError = err instanceof Error ? err.message : 'MongoDB connection failed';
+    return null;
+  }
+  if (!connectedClient) return null;
+
   const db = connectedClient.db(getMongoDbName());
 
   if (!state.indexesReady) {
@@ -226,25 +290,17 @@ async function ensureIndexes(db: Db): Promise<void> {
     ordersCol.createIndex({ ownerUid: 1, id: 1 }, { unique: true, background: true }),
     ordersCol.createIndex({ ownerUid: 1, createdAt: -1 }, { background: true }),
     ordersCol.createIndex({ ownerUid: 1, syncedAt: -1 }, { background: true }),
-    ordersCol.createIndex({ ownerUid: 1, operatorEmail: 1, createdAt: -1 }, { background: true }),
     ordersCol.createIndex(
-      { ownerUid: 1, operatorEmail: 1, paymentStatus: 1, createdAt: -1 },
+      { ownerUid: 1, operatorEmail: 1, date: -1, createdAt: -1 },
       { background: true }
     ),
     ordersCol.createIndex(
       { ownerUid: 1, staffNameLower: 1, createdAt: -1 },
       { background: true }
     ),
-    ordersCol.createIndex({ ownerUid: 1, customerPhone: 1 }, { background: true }),
-    ordersCol.createIndex({ ownerUid: 1, orderNumber: 1 }, { background: true }),
     stockLogsCol.createIndex({ ownerUid: 1, id: 1 }, { unique: true, background: true }),
     stockLogsCol.createIndex({ ownerUid: 1, createdAt: -1 }, { background: true }),
     stockLogsCol.createIndex({ ownerUid: 1, syncedAt: -1 }, { background: true }),
-    stockLogsCol.createIndex(
-      { ownerUid: 1, operatorEmail: 1, createdAt: -1 },
-      { background: true }
-    ),
-    stockLogsCol.createIndex({ ownerUid: 1, productId: 1, createdAt: -1 }, { background: true }),
     tombstonesCol.createIndex({ ownerUid: 1, kind: 1, docId: 1 }, { unique: true, background: true }),
     tombstonesCol.createIndex({ ownerUid: 1, kind: 1, deletedAt: -1 }, { background: true }),
     tombstonesCol.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0, background: true }),
@@ -336,7 +392,7 @@ async function listPersistentTombstones(
     .collection('drpos_tombstones')
     .find(filter, { projection: { docId: 1 } })
     .sort({ deletedAt: -1 })
-    .limit(600)
+    .limit(2000)
     .toArray()
     .catch(() => []);
   return docs.map((d) => String(d.docId || '').trim()).filter(Boolean);
@@ -455,6 +511,20 @@ interface MongoCallerScope {
 async function resolveMongoCallerScope(
   user: FirebaseVerifiedUser
 ): Promise<MongoCallerScope> {
+  const scopeCache = g.__drposMongo!.scopeCache!;
+  const cached = scopeCache.get(user.uid);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.scope;
+  }
+
+  let resolved: MongoCallerScope = {
+    isWarehouse: false,
+    forbidden: false,
+    targetUid: user.uid,
+    forcedOperatorEmail: '',
+    masterEmail: normalizeEmail(user.email),
+  };
+
   try {
     const vault = await readVaultState();
     const whMap = vault.warehouseEmails || {};
@@ -468,7 +538,7 @@ async function resolveMongoCallerScope(
     if (whRec) {
       const masterEm = normalizeEmail(whRec.masterEmail);
       const forcedOp = normalizeEmail(whRec.assignedAdminEmail || masterEm) || masterEm;
-      return {
+      resolved = {
         isWarehouse: true,
         forbidden: whRec.active === false || !whRec.masterUid,
         targetUid: String(whRec.masterUid || '').trim(),
@@ -479,13 +549,13 @@ async function resolveMongoCallerScope(
   } catch {
     // Fallback to direct user scope when vault is unreachable
   }
-  return {
-    isWarehouse: false,
-    forbidden: false,
-    targetUid: user.uid,
-    forcedOperatorEmail: '',
-    masterEmail: normalizeEmail(user.email),
-  };
+
+  scopeCache.set(user.uid, {
+    scope: resolved,
+    expiresAt: Date.now() + SCOPE_CACHE_TTL_MS,
+  });
+  pruneMapIfNeeded(scopeCache);
+  return resolved;
 }
 
 function buildOperatorMongoFilter(opEmail: string, masterEmail: string): Record<string, unknown> {
@@ -551,7 +621,12 @@ export async function runMongoStatus(): Promise<ApiResult> {
     if (!db) {
       return {
         status: 200,
-        body: { configured: false, connected: false, mode: 'firebase-only' },
+        body: {
+          configured: true,
+          connected: false,
+          mode: 'firebase-fallback',
+          error: getLastMongoConnectError() || 'MongoDB connection unavailable',
+        },
       };
     }
     await db.command({ ping: 1 });
@@ -610,7 +685,15 @@ export async function runMongoSync(
     };
   }
   if (!db) {
-    return { status: 200, body: { configured: false, ok: false, skipped: true } };
+    return {
+      status: 503,
+      body: {
+        configured: true,
+        connected: false,
+        ok: false,
+        error: getLastMongoConnectError() || 'MongoDB connection unavailable',
+      },
+    };
   }
 
   const ordersCol: Collection<Document> = db.collection('drpos_orders');
@@ -682,30 +765,6 @@ export async function runMongoSync(
     Boolean(user.email) &&
     scopeOperatorEmail === user.email;
   const hasValidDeleteOrderScope = Boolean(scopeOperatorEmail || scopeStaffName);
-
-  const hasReconcileOrders = Array.isArray(payload.reconcileActiveOrderIds);
-  const reconcileActiveOrderIds = hasReconcileOrders
-    ? Array.from(
-        new Set(
-          (payload.reconcileActiveOrderIds as unknown[])
-            .filter((v): v is string => typeof v === 'string')
-            .map((v) => v.trim().slice(0, 160))
-            .filter(Boolean)
-        )
-      ).slice(0, 1000)
-    : [];
-
-  const hasReconcileStockLogs = Array.isArray(payload.reconcileActiveStockLogIds);
-  const reconcileActiveStockLogIds = hasReconcileStockLogs
-    ? Array.from(
-        new Set(
-          (payload.reconcileActiveStockLogIds as unknown[])
-            .filter((v): v is string => typeof v === 'string')
-            .map((v) => v.trim().slice(0, 160))
-            .filter(Boolean)
-        )
-      ).slice(0, 1000)
-    : [];
 
   let syncedOrders = 0;
   let deletedOrders = 0;
@@ -800,31 +859,11 @@ export async function runMongoSync(
     deletedOrders += scopeRes.deletedCount || 0;
   }
 
-  // Authoritative Firestore -> MongoDB orphan reconciliation:
-  // When client sends the complete list of active Firestore order IDs (including empty []),
-  // remove any stale/deleted reports still left in MongoDB older than the 15s grace window.
-  if (hasReconcileOrders && !deleteWorkspaceAll) {
-    const graceCutoffIso = new Date(Date.now() - RECONCILE_GRACE_WINDOW_MS).toISOString();
-    const orphanFilter: Record<string, unknown> = {
-      ownerUid: user.uid,
-      syncedAt: { $lt: graceCutoffIso },
-    };
-    if (reconcileActiveOrderIds.length > 0) {
-      orphanFilter.id = { $nin: reconcileActiveOrderIds };
-    }
-    const orphanDocs = await ordersCol
-      .find(orphanFilter, { projection: { id: 1 } })
-      .limit(2000)
-      .toArray()
-      .catch(() => []);
-    const orphanIds = orphanDocs.map((d) => String(d.id || '').trim()).filter(Boolean);
-    if (orphanIds.length > 0) {
-      recordTombstones(orderTombstones, user.uid, orphanIds);
-      await recordPersistentTombstones(db, user.uid, 'order', orphanIds, nowIso);
-      const orphanRes = await ordersCol.deleteMany(orphanFilter);
-      deletedOrders += orphanRes.deletedCount || 0;
-    }
-  }
+  // Note: MongoDB serves as the permanent multi-year cold/historical archive while Firestore
+  // streams a bounded live window (e.g., 40 orders). Therefore, we NEVER purge MongoDB records
+  // just because they are absent from Firestore's recent window; explicit deleteOrderIds,
+  // deleteOrderScope, deleteStockLogIds, deleteStockLogsBeforeIso, and deleteWorkspaceAll
+  // handle deletions authoritatively with persistent tombstones.
 
   if (deleteStockLogIds.length > 0) {
     recordTombstones(stockLogTombstones, user.uid, deleteStockLogIds);
@@ -836,29 +875,6 @@ export async function runMongoSync(
         id: { $in: chunk },
       });
       deletedStockLogs += res.deletedCount || 0;
-    }
-  }
-
-  if (hasReconcileStockLogs && !deleteWorkspaceAll) {
-    const graceCutoffIso = new Date(Date.now() - RECONCILE_GRACE_WINDOW_MS).toISOString();
-    const orphanLogFilter: Record<string, unknown> = {
-      ownerUid: user.uid,
-      syncedAt: { $lt: graceCutoffIso },
-    };
-    if (reconcileActiveStockLogIds.length > 0) {
-      orphanLogFilter.id = { $nin: reconcileActiveStockLogIds };
-    }
-    const orphanLogDocs = await stockLogsCol
-      .find(orphanLogFilter, { projection: { id: 1 } })
-      .limit(2000)
-      .toArray()
-      .catch(() => []);
-    const orphanLogIds = orphanLogDocs.map((d) => String(d.id || '').trim()).filter(Boolean);
-    if (orphanLogIds.length > 0) {
-      recordTombstones(stockLogTombstones, user.uid, orphanLogIds);
-      await recordPersistentTombstones(db, user.uid, 'stock_log', orphanLogIds, nowIso);
-      const orphanLogRes = await stockLogsCol.deleteMany(orphanLogFilter);
-      deletedStockLogs += orphanLogRes.deletedCount || 0;
     }
   }
 
@@ -989,7 +1005,15 @@ export async function runMongoChanges(
 
   const db = await getMongoDb();
   if (!db) {
-    return { status: 200, body: { configured: false, ok: false } };
+    return {
+      status: 503,
+      body: {
+        configured: true,
+        connected: false,
+        ok: false,
+        error: getLastMongoConnectError() || 'MongoDB connection unavailable',
+      },
+    };
   }
 
   const targetUid = scope.targetUid;
@@ -1093,7 +1117,17 @@ export async function runMongoQueryOrders(
 
   const db = await getMongoDb();
   if (!db) {
-    return { status: 200, body: { configured: false, ok: false, orders: [], hasMore: false } };
+    return {
+      status: 503,
+      body: {
+        configured: true,
+        connected: false,
+        ok: false,
+        orders: [],
+        hasMore: false,
+        error: getLastMongoConnectError() || 'MongoDB connection unavailable',
+      },
+    };
   }
 
   const targetUid = scope.targetUid;
@@ -1106,11 +1140,17 @@ export async function runMongoQueryOrders(
       ? payload.paymentStatus
       : '';
   const searchText = String(payload.search || '').trim();
+  const datePrefix = String(payload.datePrefix || '').trim().slice(0, 16);
+  const dateFrom = String(payload.dateFrom || '').trim().slice(0, 16);
+  const dateTo = String(payload.dateTo || '').trim().slice(0, 16);
+  const unpaidOnly = payload.unpaidOnly === true;
   const cursorCreatedAt = String(payload.cursorCreatedAt || '').trim();
   const excludeIds = Array.isArray(payload.excludeIds)
     ? (payload.excludeIds as unknown[]).map((x) => String(x || '')).filter(Boolean).slice(0, 300)
     : [];
-  const limitNum = Math.min(200, Math.max(10, Math.floor(Number(payload.limit) || 60)));
+  const hasBoundedQuery = Boolean(datePrefix || dateFrom || dateTo || unpaidOnly);
+  const maxLimit = hasBoundedQuery ? 1000 : 200;
+  const limitNum = Math.min(maxLimit, Math.max(10, Math.floor(Number(payload.limit) || 60)));
 
   const localTombstones = listActiveTombstonesForUid(
     g.__drposMongo!.deletedOrderTombstones!,
@@ -1121,28 +1161,48 @@ export async function runMongoQueryOrders(
     new Set([...excludeIds, ...localTombstones, ...persistentTombstones])
   );
 
-  const filter: Record<string, unknown> = { ownerUid: targetUid };
-  if (scope.isWarehouse) {
-    Object.assign(filter, buildOperatorMongoFilter(operatorEmail, scope.masterEmail));
-  } else if (operatorEmail) {
-    filter.operatorEmail = operatorEmail;
+  const andClauses: Record<string, unknown>[] = [{ ownerUid: targetUid }];
+  if (operatorEmail) {
+    andClauses.push(buildOperatorMongoFilter(operatorEmail, scope.masterEmail));
   }
   if (staffName) {
-    filter.staffNameLower = staffName;
+    andClauses.push({ staffNameLower: staffName });
   }
   if (paymentStatus) {
-    filter.paymentStatus = paymentStatus;
+    andClauses.push({ paymentStatus });
+  } else if (unpaidOnly) {
+    andClauses.push({
+      $or: [
+        { paymentStatus: 'unpaid' },
+        { dueDate: { $nin: ['', null], $exists: true } },
+      ],
+    });
+  }
+  if (datePrefix) {
+    andClauses.push({ date: { $regex: `^${escapeRegex(datePrefix)}` } });
+  }
+  if (dateFrom && dateTo) {
+    andClauses.push({ date: { $gte: dateFrom, $lte: dateTo } });
+  } else if (dateFrom) {
+    andClauses.push({ date: { $gte: dateFrom } });
+  } else if (dateTo) {
+    andClauses.push({ date: { $lte: dateTo } });
   }
   if (cursorCreatedAt) {
-    filter.createdAt = { $lt: cursorCreatedAt };
+    andClauses.push({ createdAt: { $lt: cursorCreatedAt } });
   }
   if (combinedExcludeIds.length > 0) {
-    filter.id = { $nin: combinedExcludeIds };
+    andClauses.push({ id: { $nin: combinedExcludeIds } });
   }
   if (searchText) {
     const rx = new RegExp(escapeRegex(searchText.slice(0, 80)), 'i');
-    filter.$or = [{ orderNumber: rx }, { customerName: rx }, { customerPhone: rx }];
+    andClauses.push({
+      $or: [{ orderNumber: rx }, { customerName: rx }, { customerPhone: rx }],
+    });
   }
+
+  const filter: Record<string, unknown> =
+    andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
 
   const started = Date.now();
   const docs = await db
@@ -1191,7 +1251,17 @@ export async function runMongoQueryStockLogs(
 
   const db = await getMongoDb();
   if (!db) {
-    return { status: 200, body: { configured: false, ok: false, stockLogs: [], hasMore: false } };
+    return {
+      status: 503,
+      body: {
+        configured: true,
+        connected: false,
+        ok: false,
+        stockLogs: [],
+        hasMore: false,
+        error: getLastMongoConnectError() || 'MongoDB connection unavailable',
+      },
+    };
   }
 
   const operatorEmail = String(payload.operatorEmail || '').trim().toLowerCase();
@@ -1267,11 +1337,34 @@ export async function runMongoAnalytics(
 
   const db = await getMongoDb();
   if (!db) {
-    return { status: 200, body: { configured: false, ok: false } };
+    return {
+      status: 503,
+      body: {
+        configured: true,
+        connected: false,
+        ok: false,
+        error: getLastMongoConnectError() || 'MongoDB connection unavailable',
+      },
+    };
   }
 
   const operatorEmail = String(payload.operatorEmail || '').trim().toLowerCase();
   const staffName = String(payload.staffName || '').trim().toLowerCase();
+  const rawToday = String(payload.todayDate || '').trim().slice(0, 10);
+  const todayDate = /^\d{4}-\d{2}-\d{2}$/.test(rawToday)
+    ? rawToday
+    : new Date().toISOString().slice(0, 10);
+  const rawYear = String(payload.year || '').trim().slice(0, 4);
+  const targetYear = /^\d{4}$/.test(rawYear) ? rawYear : todayDate.slice(0, 4);
+  const rawYearMonth = String(payload.yearMonth || '').trim().slice(0, 7);
+  const targetYearMonth = /^\d{4}-\d{2}$/.test(rawYearMonth)
+    ? rawYearMonth
+    : todayDate.slice(0, 7);
+  const rawChartSince = String(payload.chartSinceDate || '').trim().slice(0, 10);
+  const chartSinceDate = /^\d{4}-\d{2}-\d{2}$/.test(rawChartSince)
+    ? rawChartSince
+    : new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const periodPrefix = String(payload.periodPrefix || '').trim().slice(0, 10);
 
   const localTombstones = listActiveTombstonesForUid(
     g.__drposMongo!.deletedOrderTombstones!,
@@ -1280,21 +1373,58 @@ export async function runMongoAnalytics(
   const persistentTombstones = await listPersistentTombstones(db, user.uid, 'order');
   const combinedExcludeIds = Array.from(new Set([...localTombstones, ...persistentTombstones]));
 
-  const match: Record<string, unknown> = { ownerUid: user.uid };
-  if (operatorEmail) match.operatorEmail = operatorEmail;
-  if (staffName) match.staffNameLower = staffName;
-  if (combinedExcludeIds.length > 0) {
-    match.id = { $nin: combinedExcludeIds };
+  const baseClauses: Record<string, unknown>[] = [{ ownerUid: user.uid }];
+  if (operatorEmail) {
+    baseClauses.push(buildOperatorMongoFilter(operatorEmail, scope.masterEmail));
   }
+  if (staffName) {
+    baseClauses.push({ staffNameLower: staffName });
+  }
+  if (combinedExcludeIds.length > 0) {
+    baseClauses.push({ id: { $nin: combinedExcludeIds } });
+  }
+  const baseMatch: Record<string, unknown> =
+    baseClauses.length === 1 ? baseClauses[0] : { $and: baseClauses };
+
+  const summaryFilterClauses: Record<string, unknown>[] = periodPrefix
+    ? [{ date: { $regex: `^${escapeRegex(periodPrefix)}` } }]
+    : [];
+
+  const summaryStagePrefix =
+    summaryFilterClauses.length > 0 ? [{ $match: summaryFilterClauses[0] }] : [];
+
+  const yearPrefixRx = new RegExp(`^${escapeRegex(targetYear)}-`);
+  const monthPrefixRx = new RegExp(`^${escapeRegex(targetYearMonth)}`);
 
   const started = Date.now();
   const agg = await db
     .collection('drpos_orders')
     .aggregate([
-      { $match: match },
+      { $match: baseMatch },
+      {
+        $addFields: {
+          orderUnits: {
+            $sum: {
+              $map: {
+                input: { $ifNull: ['$items', []] },
+                as: 'it',
+                in: { $ifNull: ['$$it.quantity', 0] },
+              },
+            },
+          },
+          orderYear: { $substrCP: [{ $ifNull: ['$date', ''] }, 0, 4] },
+          orderMonthNum: { $substrCP: [{ $ifNull: ['$date', ''] }, 5, 2] },
+        },
+      },
       {
         $facet: {
+          availableYears: [
+            { $match: { orderYear: { $regex: '^\\d{4}$' } } },
+            { $group: { _id: '$orderYear' } },
+            { $sort: { _id: -1 } },
+          ],
           totals: [
+            ...summaryStagePrefix,
             {
               $group: {
                 _id: null,
@@ -1306,6 +1436,15 @@ export async function runMongoAnalytics(
                 },
                 unpaidCount: {
                   $sum: { $cond: [{ $eq: ['$paymentStatus', 'unpaid'] }, 1, 0] },
+                },
+                paidAmount: {
+                  $sum: {
+                    $cond: [
+                      { $eq: ['$paymentStatus', 'paid'] },
+                      { $ifNull: ['$totalAmount', 0] },
+                      0,
+                    ],
+                  },
                 },
                 unpaidAmount: {
                   $sum: {
@@ -1319,35 +1458,184 @@ export async function runMongoAnalytics(
               },
             },
           ],
+          todaySummary: [
+            { $match: { date: todayDate } },
+            {
+              $group: {
+                _id: null,
+                count: { $sum: 1 },
+                revenue: { $sum: { $ifNull: ['$totalAmount', 0] } },
+                cost: { $sum: { $ifNull: ['$totalCost', 0] } },
+                itemsSold: { $sum: '$orderUnits' },
+              },
+            },
+          ],
+          monthlySummary: [
+            { $match: { date: monthPrefixRx } },
+            {
+              $group: {
+                _id: null,
+                count: { $sum: 1 },
+                revenue: { $sum: { $ifNull: ['$totalAmount', 0] } },
+                cost: { $sum: { $ifNull: ['$totalCost', 0] } },
+                itemsSold: { $sum: '$orderUnits' },
+              },
+            },
+          ],
+          yearlySummary: [
+            { $match: { date: yearPrefixRx } },
+            {
+              $group: {
+                _id: null,
+                count: { $sum: 1 },
+                revenue: { $sum: { $ifNull: ['$totalAmount', 0] } },
+                cost: { $sum: { $ifNull: ['$totalCost', 0] } },
+                itemsSold: { $sum: '$orderUnits' },
+              },
+            },
+          ],
+          dailySeries: [
+            { $match: { date: { $gte: chartSinceDate } } },
+            {
+              $group: {
+                _id: '$date',
+                total: { $sum: { $ifNull: ['$totalAmount', 0] } },
+                count: { $sum: 1 },
+              },
+            },
+            { $sort: { _id: 1 } },
+          ],
+          staffMonthlySeries: [
+            { $match: { date: yearPrefixRx } },
+            {
+              $group: {
+                _id: {
+                  staffKey: {
+                    $cond: [
+                      { $gt: [{ $strLenCP: { $ifNull: ['$staffNameLower', ''] } }, 0] },
+                      '$staffNameLower',
+                      'unknown',
+                    ],
+                  },
+                  monthNum: '$orderMonthNum',
+                },
+                staffName: { $first: '$staffName' },
+                units: { $sum: '$orderUnits' },
+                orders: { $sum: 1 },
+                revenue: { $sum: { $ifNull: ['$totalAmount', 0] } },
+              },
+            },
+          ],
+          topStaff: [
+            ...summaryStagePrefix,
+            {
+              $group: {
+                _id: {
+                  $cond: [
+                    { $gt: [{ $strLenCP: { $ifNull: ['$staffNameLower', ''] } }, 0] },
+                    '$staffNameLower',
+                    'unknown',
+                  ],
+                },
+                name: { $first: '$staffName' },
+                orders: { $sum: 1 },
+                revenue: { $sum: { $ifNull: ['$totalAmount', 0] } },
+                cost: { $sum: { $ifNull: ['$totalCost', 0] } },
+              },
+            },
+            { $sort: { revenue: -1 } },
+            { $limit: 20 },
+          ],
           topProducts: [
+            ...summaryStagePrefix,
             { $unwind: '$items' },
             {
               $group: {
                 _id: '$items.productName',
-                quantity: { $sum: '$items.quantity' },
+                quantity: { $sum: { $ifNull: ['$items.quantity', 0] } },
                 revenue: {
-                  $sum: { $multiply: ['$items.quantity', '$items.unitPrice'] },
+                  $sum: {
+                    $multiply: [
+                      { $ifNull: ['$items.quantity', 0] },
+                      { $ifNull: ['$items.unitPrice', 0] },
+                    ],
+                  },
                 },
               },
             },
             { $sort: { quantity: -1 } },
-            { $limit: 8 },
+            { $limit: 20 },
           ],
         },
       },
     ])
     .toArray();
 
-  const rawTotals = agg[0]?.totals?.[0] || {
+  const facetRes = agg[0] || {};
+  const rawTotals = facetRes.totals?.[0] || {
     totalOrders: 0,
     totalRevenue: 0,
     totalCost: 0,
     paidCount: 0,
     unpaidCount: 0,
+    paidAmount: 0,
     unpaidAmount: 0,
   };
-  const topProducts = (agg[0]?.topProducts || []).map(
-    (p: { _id: string; quantity: number; revenue: number }) => ({
+  const mapPeriodBucket = (row: Record<string, unknown> | undefined) => {
+    const rev = Number(row?.revenue || 0);
+    const cost = Number(row?.cost || 0);
+    return {
+      count: Number(row?.count || 0),
+      revenue: rev,
+      profit: rev - cost,
+      itemsSold: Number(row?.itemsSold || 0),
+    };
+  };
+
+  const availableYears = (facetRes.availableYears || [])
+    .map((y: { _id?: string }) => String(y?._id || '').trim())
+    .filter((y: string) => /^\d{4}$/.test(y));
+
+  const dailySeries = (facetRes.dailySeries || []).map(
+    (d: { _id?: string; total?: number; count?: number }) => ({
+      date: String(d._id || ''),
+      total: Number(d.total || 0),
+      count: Number(d.count || 0),
+    })
+  );
+
+  const staffMonthlySeries = (facetRes.staffMonthlySeries || []).map(
+    (s: {
+      _id?: { staffKey?: string; monthNum?: string };
+      staffName?: string;
+      units?: number;
+      orders?: number;
+      revenue?: number;
+    }) => ({
+      staffKey: String(s._id?.staffKey || 'unknown'),
+      staffName: String(s.staffName || '-'),
+      monthIdx: Math.max(0, Math.min(11, Number(s._id?.monthNum || '1') - 1)),
+      units: Number(s.units || 0),
+      orders: Number(s.orders || 0),
+      revenue: Number(s.revenue || 0),
+    })
+  );
+
+  const topStaff = (facetRes.topStaff || []).map(
+    (s: { _id?: string; name?: string; orders?: number; revenue?: number; cost?: number }) => {
+      const rev = Number(s.revenue || 0);
+      const cost = Number(s.cost || 0);
+      return {
+        name: String(s.name || s._id || '-'),
+        orders: Number(s.orders || 0),
+        revenue: rev,
+        profit: rev - cost,
+      };
+    }
+  );
+
+  const topProducts = (facetRes.topProducts || []).map(
+    (p: { _id?: string; quantity?: number; revenue?: number }) => ({
       name: String(p._id || ''),
       quantity: Number(p.quantity || 0),
       revenue: Number(p.revenue || 0),
@@ -1359,6 +1647,7 @@ export async function runMongoAnalytics(
     body: {
       configured: true,
       ok: true,
+      availableYears,
       summary: {
         totalOrders: Number(rawTotals.totalOrders || 0),
         totalRevenue: Number(rawTotals.totalRevenue || 0),
@@ -1366,8 +1655,15 @@ export async function runMongoAnalytics(
         netProfit: Number(rawTotals.totalRevenue || 0) - Number(rawTotals.totalCost || 0),
         paidCount: Number(rawTotals.paidCount || 0),
         unpaidCount: Number(rawTotals.unpaidCount || 0),
+        paidAmount: Number(rawTotals.paidAmount || 0),
         unpaidAmount: Number(rawTotals.unpaidAmount || 0),
       },
+      todaySummary: mapPeriodBucket(facetRes.todaySummary?.[0]),
+      monthlySummary: mapPeriodBucket(facetRes.monthlySummary?.[0]),
+      yearlySummary: mapPeriodBucket(facetRes.yearlySummary?.[0]),
+      dailySeries,
+      staffMonthlySeries,
+      topStaff,
       topProducts,
       queryMs: Date.now() - started,
     },

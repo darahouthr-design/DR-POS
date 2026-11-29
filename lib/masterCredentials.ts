@@ -127,14 +127,18 @@ function writeLocalFileStore(map: Record<string, StoredMasterCredentialDoc>): vo
 }
 
 async function getCredCollection(): Promise<Collection<StoredMasterCredentialDoc> | null> {
-  const db = await getMongoDb();
-  if (!db) return null;
-  const col = db.collection<StoredMasterCredentialDoc>(COLLECTION_NAME);
-  if (!mongoIndexReady) {
-    mongoIndexReady = true;
-    col.createIndex({ email: 1 }, { unique: true }).catch(() => {});
+  try {
+    const db = await getMongoDb();
+    if (!db) return null;
+    const col = db.collection<StoredMasterCredentialDoc>(COLLECTION_NAME);
+    if (!mongoIndexReady) {
+      mongoIndexReady = true;
+      col.createIndex({ email: 1 }, { unique: true }).catch(() => {});
+    }
+    return col;
+  } catch {
+    return null;
   }
-  return col;
 }
 
 async function getCredentialDoc(email: string): Promise<StoredMasterCredentialDoc | null> {

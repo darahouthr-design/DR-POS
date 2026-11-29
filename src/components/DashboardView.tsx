@@ -21,6 +21,10 @@ import {
   todayLocalISO,
 } from '../utils/helpers';
 import { useI18n } from '../utils/i18nContext';
+import {
+  fetchMongoAnalyticsSummary,
+  type MongoAnalyticsReport,
+} from '../services/mongoPartitionClient';
 import type {
   CurrencyCode,
   LanguageCode,
@@ -36,6 +40,7 @@ interface DashboardViewProps {
   orders: Order[];
   products: Product[];
   currency: CurrencyCode;
+  operatorEmail?: string;
   saleName?: string;
   isMasterAdmin?: boolean;
   salePresenceList?: SalePresence[];
@@ -145,6 +150,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   orders,
   products,
   currency,
+  operatorEmail,
   saleName,
   isMasterAdmin = false,
   salePresenceList,
@@ -171,6 +177,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [recentStatusFilter, setRecentStatusFilter] = useState<'all' | 'paid' | 'unpaid'>('all');
   const [presenceFilter, setPresenceFilter] = useState<'all' | 'online'>('all');
   const [presenceNowMs, setPresenceNowMs] = useState<number>(() => Date.now());
+  const [mongoReport, setMongoReport] = useState<MongoAnalyticsReport | null>(null);
 
   useEffect(() => {
     if (!isMasterAdmin) return;
@@ -181,8 +188,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const monthNames = MONTH_NAMES[lang] || MONTH_NAMES.kh;
 
+  const chartSinceDate = useMemo(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 30);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }, [today]);
+
   const availableYears = useMemo(() => {
     const yearSet = new Set<string>([currentYear]);
+    for (const yr of mongoReport?.availableYears || []) {
+      if (/^\d{4}$/.test(yr)) {
+        yearSet.add(yr);
+      }
+    }
     for (const o of orders) {
       const yr = String(o.date || '').slice(0, 4);
       if (/^\d{4}$/.test(yr)) {
@@ -190,22 +211,49 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       }
     }
     return Array.from(yearSet).sort((a, b) => b.localeCompare(a));
-  }, [orders, currentYear]);
+  }, [orders, mongoReport?.availableYears, currentYear]);
 
   const effectiveYear = availableYears.includes(selectedYear) ? selectedYear : currentYear;
   const selectedYearMonth = `${effectiveYear}-${selectedMonthNum}`;
 
-  // Today metrics
+  const ordersSyncSig = useMemo(() => {
+    const head = orders[0];
+    const totalSum = orders.reduce((s, o) => s + o.totalAmount, 0);
+    return `${orders.length}|${head?.id || ''}|${totalSum.toFixed(2)}`;
+  }, [orders]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void fetchMongoAnalyticsSummary({
+        operatorEmail: operatorEmail || '',
+        staffName: saleName || '',
+        year: effectiveYear,
+        yearMonth: selectedYearMonth,
+        todayDate: today,
+        chartSinceDate,
+      }).then((res) => {
+        if (cancelled) return;
+        setMongoReport(res.usedMongo ? res : null);
+      });
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [operatorEmail, saleName, effectiveYear, selectedYearMonth, today, chartSinceDate, ordersSyncSig]);
+
+  // Today metrics (MongoDB full archive when active, seamless local fallback)
   const todayOrders = useMemo(() => orders.filter((o) => o.date === today), [orders, today]);
-  const todayRevenue = useMemo(
+  const localTodayRevenue = useMemo(
     () => todayOrders.reduce((sum, o) => sum + o.totalAmount, 0),
     [todayOrders]
   );
-  const todayProfit = useMemo(
+  const localTodayProfit = useMemo(
     () => todayOrders.reduce((sum, o) => sum + (o.totalAmount - o.totalCost), 0),
     [todayOrders]
   );
-  const todayItemsSold = useMemo(
+  const localTodayItemsSold = useMemo(
     () =>
       todayOrders.reduce(
         (sum, o) => sum + o.items.reduce((itemSum, it) => itemSum + (it.quantity || 0), 0),
@@ -214,8 +262,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     [todayOrders]
   );
 
+  const useMongoToday = Boolean(mongoReport?.usedMongo && mongoReport.todaySummary);
+  const todayOrdersCount = useMongoToday ? mongoReport!.todaySummary!.count : todayOrders.length;
+  const todayRevenue = useMongoToday ? mongoReport!.todaySummary!.revenue : localTodayRevenue;
+  const todayProfit = useMongoToday ? mongoReport!.todaySummary!.profit : localTodayProfit;
+  const todayItemsSold = useMongoToday ? mongoReport!.todaySummary!.itemsSold : localTodayItemsSold;
+
   // Monthly & Yearly metrics
   const monthlyStats = useMemo(() => {
+    if (mongoReport?.usedMongo && mongoReport.monthlySummary) {
+      const { count, revenue, profit, itemsSold } = mongoReport.monthlySummary;
+      const marginPct = revenue > 0 ? Math.round((profit / revenue) * 1000) / 10 : 0;
+      return { count, revenue, profit, itemsSold, marginPct };
+    }
     const list = orders.filter((o) => String(o.date || '').startsWith(selectedYearMonth));
     const revenue = list.reduce((s, o) => s + o.totalAmount, 0);
     const profit = list.reduce((s, o) => s + (o.totalAmount - o.totalCost), 0);
@@ -225,9 +284,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
     const marginPct = revenue > 0 ? Math.round((profit / revenue) * 1000) / 10 : 0;
     return { count: list.length, revenue, profit, itemsSold, marginPct };
-  }, [orders, selectedYearMonth]);
+  }, [orders, selectedYearMonth, mongoReport]);
 
   const yearlyStats = useMemo(() => {
+    if (mongoReport?.usedMongo && mongoReport.yearlySummary) {
+      const { count, revenue, profit, itemsSold } = mongoReport.yearlySummary;
+      const marginPct = revenue > 0 ? Math.round((profit / revenue) * 1000) / 10 : 0;
+      return { count, revenue, profit, itemsSold, marginPct };
+    }
     const prefix = `${effectiveYear}-`;
     const list = orders.filter((o) => String(o.date || '').startsWith(prefix));
     const revenue = list.reduce((s, o) => s + o.totalAmount, 0);
@@ -238,7 +302,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
     const marginPct = revenue > 0 ? Math.round((profit / revenue) * 1000) / 10 : 0;
     return { count: list.length, revenue, profit, itemsSold, marginPct };
-  }, [orders, effectiveYear]);
+  }, [orders, effectiveYear, mongoReport]);
 
   // Low stock & due payments
   const lowStockProducts = useMemo(
@@ -254,14 +318,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     [orders]
   );
 
-  const duePaymentTotal = useMemo(
+  const localDuePaymentTotal = useMemo(
     () => duePaymentOrders.reduce((s, o) => s + o.totalAmount, 0),
     [duePaymentOrders]
   );
 
+  const duePaymentCount =
+    mongoReport?.usedMongo && mongoReport.summary
+      ? Math.max(duePaymentOrders.length, mongoReport.summary.unpaidCount)
+      : duePaymentOrders.length;
+
+  const duePaymentTotal =
+    mongoReport?.usedMongo && mongoReport.summary
+      ? Math.max(localDuePaymentTotal, mongoReport.summary.unpaidAmount)
+      : localDuePaymentTotal;
+
   // Daily Bar Chart Data
   const ordersByDate = useMemo(() => {
     const map = new Map<string, { total: number; count: number }>();
+    if (mongoReport?.usedMongo && Array.isArray(mongoReport.dailySeries)) {
+      for (const row of mongoReport.dailySeries) {
+        if (row.date) {
+          map.set(row.date, { total: row.total, count: row.count });
+        }
+      }
+      return map;
+    }
     for (const o of orders) {
       const cur = map.get(o.date);
       if (cur) {
@@ -272,7 +354,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       }
     }
     return map;
-  }, [orders]);
+  }, [orders, mongoReport]);
 
   const chartPoints = useMemo(() => {
     const count = chartRange === '7d' ? 7 : chartRange === '14d' ? 14 : 30;
@@ -335,7 +417,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   // Monthly Staff Comparison Line Graphic Data (12 months of selectedYear)
   const staffMonthlySeries = useMemo(() => {
-    const prefix = `${effectiveYear}-`;
     const map = new Map<
       string,
       {
@@ -348,35 +429,62 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       }
     >();
 
-    for (const o of orders) {
-      const dateStr = String(o.date || '');
-      if (!dateStr.startsWith(prefix)) continue;
-      const monthIdx = Number(dateStr.slice(5, 7)) - 1;
-      if (!Number.isInteger(monthIdx) || monthIdx < 0 || monthIdx > 11) continue;
-
-      const rawName = cleanSaleNameDisplay(o.staffName || '');
-      const displayName = rawName || '-';
-      const staffKey = normalizeSaleKey(displayName) || 'unknown';
-      const orderUnits = o.items.reduce((sum, it) => sum + (it.quantity || 0), 0);
-
-      let entry = map.get(staffKey);
-      if (!entry) {
-        entry = {
-          key: staffKey,
-          name: displayName,
-          months: Array.from({ length: 12 }, () => ({ units: 0, orders: 0, revenue: 0 })),
-          totalUnits: 0,
-          totalOrders: 0,
-          totalRevenue: 0,
-        };
-        map.set(staffKey, entry);
+    if (mongoReport?.usedMongo && Array.isArray(mongoReport.staffMonthlySeries)) {
+      for (const row of mongoReport.staffMonthlySeries) {
+        const displayName = cleanSaleNameDisplay(row.staffName || '') || '-';
+        const staffKey = normalizeSaleKey(displayName) || row.staffKey || 'unknown';
+        const monthIdx = Math.max(0, Math.min(11, Number(row.monthIdx) || 0));
+        let entry = map.get(staffKey);
+        if (!entry) {
+          entry = {
+            key: staffKey,
+            name: displayName,
+            months: Array.from({ length: 12 }, () => ({ units: 0, orders: 0, revenue: 0 })),
+            totalUnits: 0,
+            totalOrders: 0,
+            totalRevenue: 0,
+          };
+          map.set(staffKey, entry);
+        }
+        entry.months[monthIdx].units += row.units;
+        entry.months[monthIdx].orders += row.orders;
+        entry.months[monthIdx].revenue += row.revenue;
+        entry.totalUnits += row.units;
+        entry.totalOrders += row.orders;
+        entry.totalRevenue += row.revenue;
       }
-      entry.months[monthIdx].units += orderUnits;
-      entry.months[monthIdx].orders += 1;
-      entry.months[monthIdx].revenue += o.totalAmount;
-      entry.totalUnits += orderUnits;
-      entry.totalOrders += 1;
-      entry.totalRevenue += o.totalAmount;
+    } else {
+      const prefix = `${effectiveYear}-`;
+      for (const o of orders) {
+        const dateStr = String(o.date || '');
+        if (!dateStr.startsWith(prefix)) continue;
+        const monthIdx = Number(dateStr.slice(5, 7)) - 1;
+        if (!Number.isInteger(monthIdx) || monthIdx < 0 || monthIdx > 11) continue;
+
+        const rawName = cleanSaleNameDisplay(o.staffName || '');
+        const displayName = rawName || '-';
+        const staffKey = normalizeSaleKey(displayName) || 'unknown';
+        const orderUnits = o.items.reduce((sum, it) => sum + (it.quantity || 0), 0);
+
+        let entry = map.get(staffKey);
+        if (!entry) {
+          entry = {
+            key: staffKey,
+            name: displayName,
+            months: Array.from({ length: 12 }, () => ({ units: 0, orders: 0, revenue: 0 })),
+            totalUnits: 0,
+            totalOrders: 0,
+            totalRevenue: 0,
+          };
+          map.set(staffKey, entry);
+        }
+        entry.months[monthIdx].units += orderUnits;
+        entry.months[monthIdx].orders += 1;
+        entry.months[monthIdx].revenue += o.totalAmount;
+        entry.totalUnits += orderUnits;
+        entry.totalOrders += 1;
+        entry.totalRevenue += o.totalAmount;
+      }
     }
 
     const sorted = Array.from(map.values()).sort((a, b) => {
@@ -389,7 +497,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       ...s,
       color: STAFF_LINE_PALETTE[idx % STAFF_LINE_PALETTE.length],
     }));
-  }, [orders, effectiveYear, lineMetric]);
+  }, [orders, effectiveYear, lineMetric, mongoReport]);
 
   const activeLineStaffSeries = useMemo(() => {
     if (!focusedStaffKey) return staffMonthlySeries;
@@ -649,7 +757,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   {formatCompactMoney(todayRevenue, currency)}
                 </p>
                 <p className="text-[11px] sm:text-xs text-muted mt-0.5 tabular-nums">
-                  {formatCompactCount(todayOrders.length)} {t.dashboard.invoicesUnit}
+                  {formatCompactCount(todayOrdersCount)} {t.dashboard.invoicesUnit}
                 </p>
               </div>
             </div>
@@ -683,7 +791,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <div className="min-w-0">
                 <p className="text-[11px] sm:text-xs text-muted leading-snug">{t.dashboard.totalDueCustomers}</p>
                 <p className="text-lg sm:text-2xl font-bold tabular-nums text-foreground mt-0.5">
-                  {formatCompactCount(duePaymentOrders.length)}
+                  {formatCompactCount(duePaymentCount)}
                 </p>
                 <p
                   title={formatMoney(duePaymentTotal, currency)}
