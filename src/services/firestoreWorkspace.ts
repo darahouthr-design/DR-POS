@@ -166,6 +166,8 @@ function unpackSettingsFromFirestore(
     }
   }
 
+  let extractedInvoiceLang: unknown = src.invoiceLanguage;
+
   for (const item of rawAccess) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
@@ -183,14 +185,24 @@ function unpackSettingsFromFirestore(
         createdAt: String(obj.createdAt || ''),
         ...(obj.updatedAt ? { updatedAt: String(obj.updatedAt) } : {}),
       });
+    } else if (obj.__invoicePrefs === true) {
+      if (obj.invoiceLanguage !== undefined) {
+        extractedInvoiceLang = obj.invoiceLanguage;
+      }
     } else {
       cleanAccessRules.push(item as UserAccessRule);
     }
   }
 
+  const normalizedInvoiceLang: WorkspaceSettings['invoiceLanguage'] =
+    extractedInvoiceLang === 'en' || extractedInvoiceLang === 'kh' || extractedInvoiceLang === 'kr'
+      ? extractedInvoiceLang
+      : 'kr';
+
   return {
     ...base,
     ...(src as Partial<WorkspaceSettings>),
+    invoiceLanguage: normalizedInvoiceLang,
     saleProfiles: Array.isArray(src.saleProfiles) ? (src.saleProfiles as SaleProfile[]) : [],
     adminProfiles: Array.isArray(src.adminProfiles) ? (src.adminProfiles as AdminProfile[]) : [],
     accessRules: cleanAccessRules,
@@ -200,8 +212,12 @@ function unpackSettingsFromFirestore(
 
 function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, unknown> {
   const cleanAccess = (Array.isArray(settings.accessRules) ? settings.accessRules : [])
-    .filter((r) => Boolean(r && typeof r === 'object' && !(r as unknown as Record<string, unknown>).__whProfile))
-    .slice(0, 60);
+    .filter((r) => {
+      if (!r || typeof r !== 'object') return false;
+      const obj = r as unknown as Record<string, unknown>;
+      return !obj.__whProfile && !obj.__invoicePrefs;
+    })
+    .slice(0, 59);
 
   const packedWh = (Array.isArray(settings.warehouseProfiles) ? settings.warehouseProfiles : [])
     .filter((wp) => Boolean(wp && wp.uid && wp.email))
@@ -220,6 +236,17 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
       createdAt: String(wp.createdAt || ''),
       ...(wp.updatedAt ? { updatedAt: String(wp.updatedAt).slice(0, 64) } : {}),
     }));
+
+  const normalizedInvoiceLang =
+    settings.invoiceLanguage === 'en' || settings.invoiceLanguage === 'kh'
+      ? settings.invoiceLanguage
+      : 'kr';
+  const packedInvoicePrefs = [
+    {
+      __invoicePrefs: true,
+      invoiceLanguage: normalizedInvoiceLang,
+    },
+  ];
 
   return {
     personalName: String(settings.personalName || '').slice(0, 200),
@@ -241,7 +268,7 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
     categories: (Array.isArray(settings.categories) ? settings.categories : [])
       .map((x) => String(x || ''))
       .slice(0, 100),
-    accessRules: [...cleanAccess, ...packedWh],
+    accessRules: [...cleanAccess, ...packedWh, ...packedInvoicePrefs],
     saleProfiles: (Array.isArray(settings.saleProfiles) ? settings.saleProfiles : []).slice(0, 100),
     adminProfiles: (Array.isArray(settings.adminProfiles) ? settings.adminProfiles : []).slice(
       0,
@@ -388,6 +415,7 @@ function defaultSettings(email: string, displayName: string): WorkspaceSettings 
     businessName: 'DR-POS',
     darkMode: false,
     language: 'kh',
+    invoiceLanguage: 'kr',
     currency: 'en',
     soundEnabled: true,
     warehouses: [],
@@ -3142,6 +3170,10 @@ export async function updateSettingsFs(
     darkMode: Boolean(rawMerged.darkMode),
     language:
       rawMerged.language === 'en' || rawMerged.language === 'kr' ? rawMerged.language : 'kh',
+    invoiceLanguage:
+      rawMerged.invoiceLanguage === 'en' || rawMerged.invoiceLanguage === 'kh'
+        ? rawMerged.invoiceLanguage
+        : 'kr',
     currency:
       rawMerged.currency === 'kh' || rawMerged.currency === 'kr' ? rawMerged.currency : 'en',
     soundEnabled: Boolean(rawMerged.soundEnabled),

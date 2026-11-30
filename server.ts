@@ -138,6 +138,7 @@ function createSeedWorkspace(email: string, displayName: string): WorkspaceData 
     businessName: 'DR-POS',
     darkMode: false,
     language: 'kh',
+    invoiceLanguage: 'kr',
     currency: 'en',
     soundEnabled: true,
     warehouses: [],

@@ -1,4 +1,5 @@
 import type { CurrencyCode, LanguageCode, Order } from '../types';
+import { getInvoiceCopy } from './invoiceI18n';
 
 export function resolveImageUrl(rawUrl?: string): string {
   if (!rawUrl || rawUrl.startsWith('asset:')) return '';
@@ -538,8 +539,9 @@ export async function tryBluetoothPrintKoreanReceipt(
   paperWidth: '58mm' | '70mm' | '80mm',
   currency: CurrencyCode,
   language: LanguageCode = 'kh',
-  options?: { hidePrices?: boolean }
+  options?: { hidePrices?: boolean; invoiceLanguage?: LanguageCode }
 ): Promise<{ sentViaBluetooth: boolean; message: string }> {
+  const invoiceCopy = getInvoiceCopy(options?.invoiceLanguage || 'kr');
   const btMsgs: Record<
     LanguageCode,
     {
@@ -617,19 +619,19 @@ export async function tryBluetoothPrintKoreanReceipt(
     }
     const services = await server.getPrimaryServices();
     const lines = [
-      `=== DR-POS 영수증 (${paperWidth}) ===`,
-      `주문번호: ${order.orderNumber}`,
-      `주문일시: ${order.date} ${order.time}`,
-      `고객성명: ${order.customerName}`,
-      `전화번호: ${order.customerPhone || '-'}`,
-      `배송주소: ${order.customerAddress || '-'}`,
-      `매장 / 그룹: ${order.storeName || '-'} / ${order.groupName || '-'}`,
-      `담당직원: ${order.staffName || '-'}`,
+      `=== ${invoiceCopy.headerTitle} (${paperWidth}) ===`,
+      `${invoiceCopy.orderNumberLabel} ${order.orderNumber}`,
+      `${invoiceCopy.dateTimeLabel} ${order.date} ${order.time}`,
+      `${invoiceCopy.customerNameLabel} ${order.customerName}`,
+      `${invoiceCopy.phoneLabel} ${order.customerPhone || '-'}`,
+      `${invoiceCopy.addressLabel} ${order.customerAddress || '-'}`,
+      `${invoiceCopy.storeGroupLabel} ${order.storeName || '-'} / ${order.groupName || '-'}`,
+      `${invoiceCopy.staffLabel} ${order.staffName || '-'}`,
       `--------------------------------`,
-      ...(options?.hidePrices ? [] : [`총 합계금액: ${formatMoney(order.totalAmount, currency)}`]),
-      `결제상태: ${order.paymentStatus === 'paid' ? '결제완료' : '미결제'}`,
+      ...(options?.hidePrices ? [] : [`${invoiceCopy.totalAmountLabel} ${formatMoney(order.totalAmount, currency)}`]),
+      `${invoiceCopy.paymentStatusLabel} ${order.paymentStatus === 'paid' ? invoiceCopy.paidLabel : invoiceCopy.unpaidLabel}`,
       `--------------------------------`,
-      `이용해 주셔서 감사합니다 · DR-POS`,
+      invoiceCopy.footerText,
       `\n\n\n`,
     ].join('\n');
 
@@ -708,17 +710,18 @@ function wrapCanvasText(
 }
 
 /**
- * Renders the exact DR-POS Korean Bluetooth Receipt (영수증) to a crisp high-DPI HTML5 canvas
- * matching the selected thermal width ('58mm' | '70mm' | '80mm') and triggers PNG download.
+ * Renders the DR-POS Receipt / Invoice to a crisp high-DPI HTML5 canvas
+ * matching the selected thermal width ('58mm' | '70mm' | '80mm') and Master-Admin invoiceLanguage ('en' | 'kr' | 'kh').
  */
 export async function downloadOrderInvoiceAsPng(
   order: Order,
   currency: CurrencyCode,
   paperWidth: '58mm' | '70mm' | '80mm' = '80mm',
   bluetoothOnly = false,
-  options?: { hidePrices?: boolean }
+  options?: { hidePrices?: boolean; invoiceLanguage?: LanguageCode }
 ): Promise<void> {
   const hidePrices = Boolean(options?.hidePrices);
+  const copy = getInvoiceCopy(options?.invoiceLanguage || 'kr');
   if (typeof document !== 'undefined' && 'fonts' in document) {
     try {
       await document.fonts.ready;
@@ -730,7 +733,13 @@ export async function downloadOrderInvoiceAsPng(
   const width = paperWidth === '58mm' ? 300 : paperWidth === '70mm' ? 344 : 384;
   const padding = 20;
   const contentWidth = width - padding * 2;
-  const fontFamily = '"Noto Sans KR", "Kantumruy Pro", "Figtree", sans-serif';
+  const fontFamily =
+    copy.lang === 'kh'
+      ? '"Kantumruy Pro", "Figtree", "Noto Sans KR", sans-serif'
+      : copy.lang === 'en'
+      ? '"Figtree", "Noto Sans KR", "Kantumruy Pro", sans-serif'
+      : '"Noto Sans KR", "Kantumruy Pro", "Figtree", sans-serif';
+  const lineStep = copy.lang === 'kh' ? 18 : 16;
 
   const renderReceipt = (
     ctx: CanvasRenderingContext2D,
@@ -761,27 +770,27 @@ export async function downloadOrderInvoiceAsPng(
       ctx.restore();
     };
 
-    // Header (exact match to Bluetooth Korean Receipt preview)
+    // Header
     if (draw) {
       ctx.fillStyle = '#000000';
       ctx.font = `700 18px ${fontFamily}`;
       ctx.textAlign = 'center';
-      ctx.fillText('DR-POS 영수증', width / 2, y);
+      ctx.fillText(copy.headerTitle, width / 2, y);
     }
-    y += 18;
+    y += 19;
 
     if (draw) {
       ctx.fillStyle = '#525252';
       ctx.font = `400 11px ${fontFamily}`;
       ctx.textAlign = 'center';
-      ctx.fillText('주문 확인서 / 거래명세표', width / 2, y);
+      ctx.fillText(copy.headerSubtitle, width / 2, y);
     }
-    y += 12;
+    y += 13;
 
     drawDashedDivider(y);
     y += 18;
 
-    // Order Metadata Rows (exact labels & right-wrapped values)
+    // Order Metadata Rows
     const drawInfoRow = (label: string, value: string, valueFontWeight = 400) => {
       ctx.font = `600 11px ${fontFamily}`;
       const labelW = ctx.measureText(label).width;
@@ -799,39 +808,39 @@ export async function downloadOrderInvoiceAsPng(
         ctx.font = `${valueFontWeight} 11px ${fontFamily}`;
         ctx.textAlign = 'right';
         valLines.forEach((line, idx) => {
-          ctx.fillText(line, width - padding, y + idx * 16);
+          ctx.fillText(line, width - padding, y + idx * lineStep);
         });
       }
-      y += valLines.length * 16 + 2;
+      y += valLines.length * lineStep + 2;
     };
 
-    drawInfoRow('주문번호:', order.orderNumber, 500);
-    drawInfoRow('주문일시:', `${order.date} ${order.time}`);
-    drawInfoRow('고객성명:', order.customerName);
-    drawInfoRow('전화번호:', order.customerPhone || '-');
-    drawInfoRow('배송주소:', order.customerAddress || '-');
-    drawInfoRow('매장 / 그룹:', `${order.storeName || '-'} / ${order.groupName || '-'}`);
-    drawInfoRow('담당직원:', order.staffName || '-');
+    drawInfoRow(copy.orderNumberLabel, order.orderNumber, 500);
+    drawInfoRow(copy.dateTimeLabel, `${order.date} ${order.time}`);
+    drawInfoRow(copy.customerNameLabel, order.customerName);
+    drawInfoRow(copy.phoneLabel, order.customerPhone || '-');
+    drawInfoRow(copy.addressLabel, order.customerAddress || '-');
+    drawInfoRow(copy.storeGroupLabel, `${order.storeName || '-'} / ${order.groupName || '-'}`);
+    drawInfoRow(copy.staffLabel, order.staffName || '-');
 
     if (!bluetoothOnly) {
       // Items Section Divider & Table Header
       y += 4;
       drawDashedDivider(y);
-      y += 17;
+      y += 18;
 
       if (draw) {
         ctx.fillStyle = '#000000';
         ctx.font = `700 11px ${fontFamily}`;
         ctx.textAlign = 'left';
-        ctx.fillText('품목명 / 수량', padding, y);
+        ctx.fillText(copy.itemQtyHeader, padding, y);
         if (!hidePrices) {
           ctx.textAlign = 'right';
-          ctx.fillText('금액', width - padding, y);
+          ctx.fillText(copy.amountHeader, width - padding, y);
         }
       }
-      y += 18;
+      y += 19;
 
-      // Items List (wraps long product names cleanly across lines)
+      // Items List
       for (const item of order.items) {
         const priceText = hidePrices ? '' : formatMoney(item.unitPrice * item.quantity, currency);
         ctx.font = `500 11px ${fontFamily}`;
@@ -850,7 +859,7 @@ export async function downloadOrderInvoiceAsPng(
           ctx.font = `400 11px ${fontFamily}`;
           ctx.textAlign = 'left';
           titleLines.forEach((line, idx) => {
-            ctx.fillText(line, padding, y + idx * 16);
+            ctx.fillText(line, padding, y + idx * lineStep);
           });
 
           if (!hidePrices) {
@@ -859,7 +868,7 @@ export async function downloadOrderInvoiceAsPng(
             ctx.fillText(priceText, width - padding, y);
           }
         }
-        y += titleLines.length * 16 + 3;
+        y += titleLines.length * lineStep + 3;
       }
     }
 
@@ -867,7 +876,7 @@ export async function downloadOrderInvoiceAsPng(
     drawDashedDivider(y);
     y += 18;
 
-    // Totals & Payment Status (exact match to Bluetooth Korean Receipt)
+    // Totals & Payment Status
     if (!hidePrices && !bluetoothOnly && (order.discountAmount || 0) > 0) {
       const subtotal =
         order.subtotalAmount ??
@@ -877,16 +886,17 @@ export async function downloadOrderInvoiceAsPng(
         ctx.fillStyle = '#525252';
         ctx.font = `400 11px ${fontFamily}`;
         ctx.textAlign = 'left';
-        ctx.fillText('소계금액:', padding, y);
+        ctx.fillText(copy.subtotalLabel, padding, y);
         ctx.textAlign = 'right';
         ctx.fillText(formatMoney(subtotal, currency), width - padding, y);
       }
-      y += 18;
+      y += lineStep + 2;
 
+      const colonSuffix = copy.lang === 'kh' ? '៖' : ':';
       const discountLabel =
         order.discountType === 'percent' && order.discountValue
-          ? `할인금액 (${order.discountValue}%):`
-          : '할인금액:';
+          ? `${copy.discountLabel} (${order.discountValue}%)${colonSuffix}`
+          : `${copy.discountLabel}${colonSuffix}`;
       if (draw) {
         ctx.fillStyle = '#b91c1c';
         ctx.font = `600 11px ${fontFamily}`;
@@ -895,7 +905,7 @@ export async function downloadOrderInvoiceAsPng(
         ctx.textAlign = 'right';
         ctx.fillText(`-${formatMoney(order.discountAmount || 0, currency)}`, width - padding, y);
       }
-      y += 19;
+      y += lineStep + 3;
     }
 
     if (!hidePrices) {
@@ -903,69 +913,73 @@ export async function downloadOrderInvoiceAsPng(
         ctx.fillStyle = '#000000';
         ctx.font = `700 14px ${fontFamily}`;
         ctx.textAlign = 'left';
-        ctx.fillText('총 합계금액:', padding, y);
+        ctx.fillText(copy.totalAmountLabel, padding, y);
         ctx.textAlign = 'right';
         ctx.fillText(formatMoney(order.totalAmount, currency), width - padding, y);
       }
-      y += 20;
+      y += 21;
     }
 
     if (draw) {
       ctx.fillStyle = '#000000';
       ctx.font = `600 11px ${fontFamily}`;
       ctx.textAlign = 'left';
-      ctx.fillText('결제상태:', padding, y);
+      ctx.fillText(copy.paymentStatusLabel, padding, y);
       ctx.font = `700 11px ${fontFamily}`;
       ctx.textAlign = 'right';
-      ctx.fillText(order.paymentStatus === 'paid' ? '결제완료' : '미결제', width - padding, y);
+      ctx.fillText(
+        order.paymentStatus === 'paid' ? copy.paidLabel : copy.unpaidLabel,
+        width - padding,
+        y
+      );
     }
-    y += 17;
+    y += lineStep + 2;
 
     if (!bluetoothOnly && order.dueDate) {
       if (draw) {
         ctx.fillStyle = '#000000';
         ctx.font = `600 11px ${fontFamily}`;
         ctx.textAlign = 'left';
-        ctx.fillText('결제예정일:', padding, y);
+        ctx.fillText(copy.dueDateLabel, padding, y);
         ctx.font = `400 11px ${fontFamily}`;
         ctx.textAlign = 'right';
         ctx.fillText(order.dueDate, width - padding, y);
       }
-      y += 17;
+      y += lineStep + 2;
     }
 
     if (!bluetoothOnly && order.note) {
       ctx.font = `400 11px ${fontFamily}`;
-      const noteLines = wrapCanvasText(ctx, `비고: ${order.note}`, contentWidth);
+      const noteLines = wrapCanvasText(ctx, `${copy.notePrefix}${order.note}`, contentWidth);
       if (draw) {
         ctx.fillStyle = '#000000';
         ctx.textAlign = 'left';
         noteLines.forEach((line, idx) => {
-          if (idx === 0 && line.startsWith('비고: ')) {
+          if (idx === 0 && line.startsWith(copy.notePrefix)) {
             ctx.font = `600 11px ${fontFamily}`;
-            const prefixW = ctx.measureText('비고: ').width;
-            ctx.fillText('비고: ', padding, y);
+            const prefixW = ctx.measureText(copy.notePrefix).width;
+            ctx.fillText(copy.notePrefix, padding, y);
             ctx.font = `400 11px ${fontFamily}`;
-            ctx.fillText(line.slice(4), padding + prefixW, y);
+            ctx.fillText(line.slice(copy.notePrefix.length), padding + prefixW, y);
           } else {
             ctx.font = `400 11px ${fontFamily}`;
-            ctx.fillText(line, padding, y + idx * 16);
+            ctx.fillText(line, padding, y + idx * lineStep);
           }
         });
       }
-      y += noteLines.length * 16 + 2;
+      y += noteLines.length * lineStep + 2;
     }
 
     // Footer
     y += 6;
     drawDashedDivider(y);
-    y += 17;
+    y += 18;
 
     if (draw) {
       ctx.fillStyle = '#525252';
       ctx.font = `400 10px ${fontFamily}`;
       ctx.textAlign = 'center';
-      ctx.fillText('이용해 주셔서 감사합니다 · DR-POS', width / 2, y);
+      ctx.fillText(copy.footerText, width / 2, y);
     }
     y += 20;
 

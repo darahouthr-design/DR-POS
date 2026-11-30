@@ -213,11 +213,25 @@ function unpackWarehouseProfilesFromSettings(
 }
 
 function buildSanitizedSettingsInput(raw: Record<string, unknown>): Partial<WorkspaceSettings> {
+  let rawInvoiceLang: unknown = raw.invoiceLanguage;
+  if (Array.isArray(raw.accessRules)) {
+    for (const item of raw.accessRules) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        (item as Record<string, unknown>).__invoicePrefs === true
+      ) {
+        rawInvoiceLang = (item as Record<string, unknown>).invoiceLanguage;
+      }
+    }
+  }
   return {
     personalName: String(raw.personalName || ''),
     businessName: String(raw.businessName || 'DR-POS'),
     darkMode: Boolean(raw.darkMode),
     language: raw.language === 'en' || raw.language === 'kr' ? raw.language : 'kh',
+    invoiceLanguage:
+      rawInvoiceLang === 'en' || rawInvoiceLang === 'kh' ? rawInvoiceLang : 'kr',
     currency: raw.currency === 'kh' || raw.currency === 'kr' ? raw.currency : 'en',
     soundEnabled: raw.soundEnabled !== false,
     warehouses: Array.isArray(raw.warehouses) ? raw.warehouses.map((x) => String(x || '')) : [],
@@ -945,6 +959,7 @@ export async function runWarehouseFeed(
           businessName: 'DR-POS',
           darkMode: false,
           language: 'kh',
+          invoiceLanguage: 'kr',
           currency: 'en',
           soundEnabled: true,
           warehouses: [],
@@ -1031,6 +1046,10 @@ export async function runWarehouseFeed(
         businessName: String(mirror.settings.businessName || 'DR-POS'),
         darkMode: Boolean(mirror.settings.darkMode),
         language: mirror.settings.language || 'kh',
+        invoiceLanguage:
+          mirror.settings.invoiceLanguage === 'en' || mirror.settings.invoiceLanguage === 'kh'
+            ? mirror.settings.invoiceLanguage
+            : 'kr',
         currency: mirror.settings.currency || 'en',
         soundEnabled: mirror.settings.soundEnabled !== false,
         warehouses: Array.isArray(mirror.settings.warehouses) ? mirror.settings.warehouses : [],

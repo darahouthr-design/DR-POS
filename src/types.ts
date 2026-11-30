@@ -181,6 +181,7 @@ export interface WorkspaceSettings {
   businessName: string;
   darkMode: boolean;
   language: LanguageCode;
+  invoiceLanguage?: LanguageCode;
   currency: CurrencyCode;
   soundEnabled: boolean;
   warehouses: string[];

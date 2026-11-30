@@ -223,6 +223,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     | 'staff';
   const [activeModal, setActiveModal] = useState<SettingsModalId | null>(null);
   const [personalSavedFeedback, setPersonalSavedFeedback] = useState(false);
+  const [invoiceLangSavedFeedback, setInvoiceLangSavedFeedback] = useState(false);
 
   useEffect(() => {
     if (!activeModal || confirmDeleteOpen) return;
@@ -1104,7 +1105,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               title: t.settings.personalInfoTitle,
               summary: `${settings.language.toUpperCase()} · ${settings.currency.toUpperCase()} · ${
                 settings.darkMode ? t.settings.darkModeText : t.settings.lightModeText
-              }`,
+              } · Invoice ${(settings.invoiceLanguage || 'kr').toUpperCase()}`,
             },
             {
               id: 'access-control' as SettingsModalId,
@@ -1153,6 +1154,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 transition={{ type: 'spring', stiffness: 420, damping: 28 }}
                 onClick={() => {
                   setPersonalSavedFeedback(false);
+                  setInvoiceLangSavedFeedback(false);
                   setActiveModal(item.id);
                 }}
                 className={`group flex w-full items-center justify-between gap-3 rounded-control border border-border/80 bg-background/60 p-3.5 sm:p-4 text-left shadow-xs hover:border-primary/65 hover:bg-primary/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary transition-colors cursor-pointer ${
@@ -2261,6 +2263,78 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <option value="kr">원화 KRW (₩)</option>
                           </select>
                         </Field>
+                      </div>
+
+                      {/* Workspace Invoice Print & Invoice (PNG) Language (Master Admin Only -> Auto-syncs to all Sales) */}
+                      <div className="rounded-control border border-border/80 bg-background/60 p-4 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[13px] sm:text-sm font-semibold text-foreground leading-snug">
+                                {t.settings.invoiceLanguageLabel}
+                              </span>
+                              <span className="inline-flex items-center gap-1 rounded border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary">
+                                <Shield className="h-3 w-3 shrink-0" />
+                                <span>{t.settings.invoiceLanguageMasterOnly}</span>
+                              </span>
+                            </div>
+                            <p className="text-xs text-muted leading-relaxed">
+                              {t.settings.invoiceLanguageHint}
+                            </p>
+                          </div>
+                          {invoiceLangSavedFeedback && isMasterAdmin && (
+                            <p role="status" className="text-xs font-medium text-primary flex items-center gap-1.5 shrink-0">
+                              <CheckCircle2 className="h-4 w-4 shrink-0" />
+                              <span>{t.settings.invoiceLanguageSaved}</span>
+                            </p>
+                          )}
+                        </div>
+
+                        {isMasterAdmin ? (
+                          <div className="grid grid-cols-3 gap-2.5">
+                            {(
+                              [
+                                { code: 'en' as LanguageCode, badge: 'EN', label: 'English (EN)' },
+                                { code: 'kr' as LanguageCode, badge: 'KR', label: '한국어 (KR)' },
+                                { code: 'kh' as LanguageCode, badge: 'KH', label: 'ខ្មែរ (KH)' },
+                              ] as const
+                            ).map((opt) => {
+                              const currentInvLang =
+                                settings.invoiceLanguage === 'en' ||
+                                settings.invoiceLanguage === 'kh' ||
+                                settings.invoiceLanguage === 'kr'
+                                  ? settings.invoiceLanguage
+                                  : 'kr';
+                              const active = currentInvLang === opt.code;
+                              return (
+                                <Button
+                                  key={opt.code}
+                                  type="button"
+                                  tone={active ? 'primary' : 'quiet'}
+                                  aria-pressed={active}
+                                  disabled={isExpired}
+                                  onClick={async () => {
+                                    setInvoiceLangSavedFeedback(false);
+                                    const res = await onSaveSettings({ invoiceLanguage: opt.code });
+                                    if (res !== false) {
+                                      setInvoiceLangSavedFeedback(true);
+                                    }
+                                  }}
+                                  className="w-full min-h-11 px-2.5 text-xs sm:text-sm justify-center whitespace-nowrap"
+                                >
+                                  <span className="truncate">{opt.label}</span>
+                                </Button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-between rounded-control border border-border/70 bg-surface px-3.5 py-2.5 text-xs text-muted">
+                            <span>{t.settings.invoiceLanguageHint}</span>
+                            <strong className="text-foreground font-bold uppercase shrink-0 ml-2">
+                              {(settings.invoiceLanguage || 'kr').toUpperCase()}
+                            </strong>
+                          </div>
+                        )}
                       </div>
                     </>
                   )}

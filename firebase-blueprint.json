@@ -19,7 +19,14 @@
         },
         "settings": {
           "type": "object",
-          "description": "Workspace preferences, warehouses, stores, groups, categories, access rules, adminProfiles, saleProfiles, and warehouseProfiles."
+          "description": "Workspace preferences (including Master-Admin-controlled invoiceLanguage: kh | en | kr), warehouses, stores, groups, categories, access rules, adminProfiles, saleProfiles, and warehouseProfiles.",
+          "properties": {
+            "invoiceLanguage": {
+              "type": "string",
+              "enum": ["kh", "en", "kr"],
+              "description": "Workspace-wide language (EN, KR, KH) for Invoice Print and Invoice (PNG), configurable only by Master Admin."
+            }
+          }
         },
         "license": {
           "type": "object",

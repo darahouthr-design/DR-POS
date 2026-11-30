@@ -686,6 +686,10 @@ export interface TranslationDict {
     soundOff: string;
     languageLabel: string;
     currencyLabel: string;
+    invoiceLanguageLabel: string;
+    invoiceLanguageHint: string;
+    invoiceLanguageMasterOnly: string;
+    invoiceLanguageSaved: string;
     accessControlTitle: string;
     currentOperatorPrefix: string;
     selectAddEmailRule: string;
@@ -1176,7 +1180,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       downloadingPng: 'កំពុងទាញយក...',
       invoicePngBtn: 'Invoice (PNG)',
       standardPrintBtn: 'ព្រីនធម្មតា',
-      printPreviewTitle: 'មើលជាមុនមុនពេលព្រីន (Korean Receipt',
+      printPreviewTitle: 'មើលជាមុនមុនពេលព្រីន (Invoice',
       downloadPngBtn: 'ទាញយក PNG',
       printNowBtn: 'ព្រីនឥឡូវនេះ',
       editModalTitle: 'កែប្រែការបញ្ជាទិញ',
@@ -1496,6 +1500,10 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       soundOff: 'សម្លេង៖ បិទ',
       languageLabel: 'ភាសា',
       currencyLabel: 'ប្ដូររូបិយប័ណ្ណ',
+      invoiceLanguageLabel: 'ភាសាវិក្កយបត្រ (Invoice Print & Invoice PNG)',
+      invoiceLanguageHint: 'កំណត់បានតែ Master Admin ប៉ុណ្ណោះ — គ្រប់ Sale ទាំងអស់នឹងប្ដូរតាមដោយស្វ័យប្រវត្តិ',
+      invoiceLanguageMasterOnly: 'Master Admin ប៉ុណ្ណោះ',
+      invoiceLanguageSaved: 'បានប្ដូរភាសាវិក្កយបត្រ និងផ្សព្វផ្សាយទៅគ្រប់ Sale រួចរាល់',
       accessControlTitle: 'កំណត់សិទ្ធិចូលមើល',
       currentOperatorPrefix: 'អ៊ីមែលអ្នកបញ្ជាម៉ាស៊ីនបច្ចុប្បន្ន៖',
       selectAddEmailRule: 'ជ្រើសរើស ឬបន្ថែម Email អ្នកប្រើប្រាស់ដើម្បីកំណត់សិទ្ធិ៖',
@@ -1998,7 +2006,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       downloadingPng: 'Downloading...',
       invoicePngBtn: 'Invoice (PNG)',
       standardPrintBtn: 'Print',
-      printPreviewTitle: 'Print Preview (Korean Receipt',
+      printPreviewTitle: 'Print Preview (Invoice',
       downloadPngBtn: 'Download PNG',
       printNowBtn: 'Print Now',
       editModalTitle: 'Edit Order',
@@ -2321,6 +2329,10 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       soundOff: 'Sound: Off',
       languageLabel: '3. Language (KH / EN / KR)',
       currencyLabel: '4. Currency (USD / KHR / KRW)',
+      invoiceLanguageLabel: '5. Invoice Language — Invoice Print & Invoice (PNG)',
+      invoiceLanguageHint: 'Master Admin only — updates Invoice Print & PNG language for all Sales automatically',
+      invoiceLanguageMasterOnly: 'Master Admin Only',
+      invoiceLanguageSaved: 'Invoice language updated for all Sales',
       accessControlTitle: '5. User Access Control — Restrict Sales Visibility & Block Pages by Email',
       currentOperatorPrefix: 'Current active operator email:',
       selectAddEmailRule: 'Select or add user Email to configure permissions:',
@@ -2823,7 +2835,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       downloadingPng: '저장 중...',
       invoicePngBtn: '영수증 (PNG)',
       standardPrintBtn: '일반 인쇄',
-      printPreviewTitle: '인쇄 미리보기 (Korean Receipt',
+      printPreviewTitle: '인쇄 미리보기 (영수증',
       downloadPngBtn: 'PNG 저장',
       printNowBtn: '지금 인쇄',
       editModalTitle: '주문 수정',
@@ -3146,6 +3158,10 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       soundOff: '알림음: 꺼짐',
       languageLabel: '3. 언어 선택 (KH / EN / KR)',
       currencyLabel: '4. 통화 설정 (USD / KHR / KRW)',
+      invoiceLanguageLabel: '5. 영수증 언어 — Invoice Print & Invoice (PNG)',
+      invoiceLanguageHint: 'Master Admin 전용 설정 — 변경 시 모든 Sale 영수증 언어가 자동 동기화됩니다',
+      invoiceLanguageMasterOnly: 'Master Admin 전용',
+      invoiceLanguageSaved: '모든 Sale 영수증 언어가 업데이트되었습니다',
       accessControlTitle: '5. 사용자 접근 제어 — 이메일별 매출 조회 및 페이지 접근 제한',
       currentOperatorPrefix: '현재 기기 활성 운영자 이메일:',
       selectAddEmailRule: '권한을 설정할 사용자 이메일 선택 또는 추가:',

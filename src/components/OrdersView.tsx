@@ -18,6 +18,7 @@ import {
   usdToInputAmount,
 } from '../utils/helpers';
 import { useI18n } from '../utils/i18nContext';
+import { getInvoiceCopy, normalizeInvoiceLanguage } from '../utils/invoiceI18n';
 import type { TranslationDict } from '../utils/i18n';
 import type {
   CurrencyCode,
@@ -856,9 +857,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     }
   };
 
+  const invoiceLanguage = normalizeInvoiceLanguage(settings.invoiceLanguage, 'kr');
+  const invoiceCopy = useMemo(() => getInvoiceCopy(invoiceLanguage), [invoiceLanguage]);
+
   const handleBluetoothPrint = async (order: Order) => {
     const res = await tryBluetoothPrintKoreanReceipt(order, bluetoothSize, currency, lang, {
       hidePrices,
+      invoiceLanguage,
     });
     setPrintPreviewOrder({
       order,
@@ -878,6 +883,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       setDownloadingId(order.id);
       await downloadOrderInvoiceAsPng(order, currency, activePaperWidth, bluetoothOnly, {
         hidePrices,
+        invoiceLanguage,
       });
     } finally {
       setDownloadingId(null);
@@ -1190,12 +1196,12 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         </div>
       )}
 
-      {/* KOREAN PRINT RECEIPT PREVIEW & PRINT MODAL */}
+      {/* INVOICE PRINT PREVIEW & PRINT MODAL */}
       {printPreviewOrder && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Korean Print Receipt"
+          aria-label={invoiceCopy.headerTitle}
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-foreground/65 backdrop-blur-[2px] p-0 sm:p-4"
           onClick={() => setPrintPreviewOrder(null)}
         >
@@ -1208,9 +1214,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             </div>
 
             <div className="flex items-center justify-between border-b border-border/60 px-4 sm:px-5 py-3 shrink-0">
-              <h3 className="text-sm font-semibold truncate pr-2">
-                {t.orders.printPreviewTitle} — {printPreviewOrder.mode})
-              </h3>
+              <div className="flex items-center gap-2 min-w-0 pr-2">
+                <h3 className="text-sm font-semibold truncate">
+                  {t.orders.printPreviewTitle} — {printPreviewOrder.mode})
+                </h3>
+                <span className="inline-flex items-center rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[10px] font-bold uppercase text-primary shrink-0">
+                  {invoiceCopy.lang.toUpperCase()}
+                </span>
+              </div>
               <Button
                 tone="quiet"
                 onClick={() => setPrintPreviewOrder(null)}
@@ -1225,7 +1236,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 <p className="text-xs text-primary font-medium">{printPreviewOrder.btMessage}</p>
               )}
 
-              {/* Printable Area in 100% Korean Form */}
+              {/* Printable Area rendered in Master Admin's configured invoiceLanguage (EN / KR / KH) */}
               <div className="flex justify-center bg-background p-3 sm:p-4 rounded-control overflow-x-auto">
                 <div
                   id="drpos-print-area"
@@ -1238,45 +1249,51 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         : printPreviewOrder.mode === '80mm'
                         ? '302px'
                         : '100%',
+                    fontFamily:
+                      invoiceCopy.lang === 'kh'
+                        ? '"Kantumruy Pro", "Figtree", "Noto Sans KR", sans-serif'
+                        : invoiceCopy.lang === 'en'
+                        ? '"Figtree", "Noto Sans KR", "Kantumruy Pro", sans-serif'
+                        : '"Noto Sans KR", "Kantumruy Pro", "Figtree", sans-serif',
                   }}
                   className="bg-white text-black p-4 rounded border border-neutral-300 text-xs space-y-2.5 font-sans"
                 >
                   <div className="text-center border-b border-dashed border-neutral-400 pb-2">
-                    <p className="text-base font-bold tracking-tight">DR-POS 영수증</p>
-                    <p className="text-[11px] text-neutral-600">주문 확인서 / 거래명세표</p>
+                    <p className="text-base font-bold tracking-tight">{invoiceCopy.headerTitle}</p>
+                    <p className="text-[11px] text-neutral-600">{invoiceCopy.headerSubtitle}</p>
                   </div>
 
                   <div className="space-y-1 text-[11px]">
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">주문번호:</span>
+                      <span className="font-semibold">{invoiceCopy.orderNumberLabel}</span>
                       <span className="font-mono">{printPreviewOrder.order.orderNumber}</span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">주문일시:</span>
+                      <span className="font-semibold">{invoiceCopy.dateTimeLabel}</span>
                       <span>
                         {printPreviewOrder.order.date} {printPreviewOrder.order.time}
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">고객성명:</span>
+                      <span className="font-semibold">{invoiceCopy.customerNameLabel}</span>
                       <span>{printPreviewOrder.order.customerName}</span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">전화번호:</span>
+                      <span className="font-semibold">{invoiceCopy.phoneLabel}</span>
                       <span>{printPreviewOrder.order.customerPhone || '-'}</span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">배송주소:</span>
+                      <span className="font-semibold">{invoiceCopy.addressLabel}</span>
                       <span className="text-right">{printPreviewOrder.order.customerAddress || '-'}</span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">매장 / 그룹:</span>
+                      <span className="font-semibold">{invoiceCopy.storeGroupLabel}</span>
                       <span className="text-right">
                         {printPreviewOrder.order.storeName || '-'} / {printPreviewOrder.order.groupName || '-'}
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">담당직원:</span>
+                      <span className="font-semibold">{invoiceCopy.staffLabel}</span>
                       <span>{printPreviewOrder.order.staffName || '-'}</span>
                     </div>
                   </div>
@@ -1284,8 +1301,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   {printPreviewOrder.mode === 'standard' && (
                     <div className="border-y border-dashed border-neutral-400 py-2 space-y-1.5 text-[11px]">
                       <div className="flex justify-between font-bold">
-                        <span>품목명 / 수량</span>
-                        {!hidePrices && <span>금액</span>}
+                        <span>{invoiceCopy.itemQtyHeader}</span>
+                        {!hidePrices && <span>{invoiceCopy.amountHeader}</span>}
                       </div>
                       {printPreviewOrder.order.items.map((it, idx) => (
                         <div key={idx} className="flex justify-between gap-2">
@@ -1314,7 +1331,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       (printPreviewOrder.order.discountAmount || 0) > 0 && (
                         <>
                           <div className="flex justify-between text-neutral-600">
-                            <span>소계금액:</span>
+                            <span>{invoiceCopy.subtotalLabel}</span>
                             <span className="tabular-nums">
                               {formatMoney(
                                 printPreviewOrder.order.subtotalAmount ??
@@ -1328,12 +1345,12 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           </div>
                           <div className="flex justify-between text-red-700 font-semibold">
                             <span>
-                              할인금액
+                              {invoiceCopy.discountLabel}
                               {printPreviewOrder.order.discountType === 'percent' &&
                               printPreviewOrder.order.discountValue
                                 ? ` (${printPreviewOrder.order.discountValue}%)`
                                 : ''}
-                              :
+                              {invoiceCopy.lang === 'kh' ? '៖' : ':'}
                             </span>
                             <span className="tabular-nums">
                               -{formatMoney(printPreviewOrder.order.discountAmount || 0, currency)}
@@ -1343,34 +1360,36 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       )}
                     {!hidePrices && (
                       <div className="flex justify-between text-sm font-bold">
-                        <span>총 합계금액:</span>
+                        <span>{invoiceCopy.totalAmountLabel}</span>
                         <span className="tabular-nums">
                           {formatMoney(printPreviewOrder.order.totalAmount, currency)}
                         </span>
                       </div>
                     )}
                     <div className="flex justify-between">
-                      <span className="font-semibold">결제상태:</span>
+                      <span className="font-semibold">{invoiceCopy.paymentStatusLabel}</span>
                       <span className="font-bold">
-                        {printPreviewOrder.order.paymentStatus === 'paid' ? '결제완료' : '미결제'}
+                        {printPreviewOrder.order.paymentStatus === 'paid'
+                          ? invoiceCopy.paidLabel
+                          : invoiceCopy.unpaidLabel}
                       </span>
                     </div>
                     {printPreviewOrder.mode === 'standard' && printPreviewOrder.order.dueDate && (
                       <div className="flex justify-between">
-                        <span className="font-semibold">결제예정일:</span>
+                        <span className="font-semibold">{invoiceCopy.dueDateLabel}</span>
                         <span>{printPreviewOrder.order.dueDate}</span>
                       </div>
                     )}
                     {printPreviewOrder.mode === 'standard' && printPreviewOrder.order.note && (
                       <div className="pt-1">
-                        <span className="font-semibold">비고: </span>
+                        <span className="font-semibold">{invoiceCopy.notePrefix}</span>
                         <span>{printPreviewOrder.order.note}</span>
                       </div>
                     )}
                   </div>
 
                   <div className="border-t border-dashed border-neutral-400 pt-2 text-center text-[10px] text-neutral-600">
-                    이용해 주셔서 감사합니다 · DR-POS
+                    {invoiceCopy.footerText}
                   </div>
                 </div>
               </div>

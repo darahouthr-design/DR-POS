@@ -2066,6 +2066,11 @@ export function App() {
     );
   }, [workspace, session, effectiveAdminEmail]);
 
+  const effectiveInvoiceLanguage: LanguageCode = useMemo(() => {
+    const raw = workspace?.settings.invoiceLanguage;
+    return raw === 'en' || raw === 'kh' || raw === 'kr' ? raw : 'kr';
+  }, [workspace?.settings.invoiceLanguage]);
+
   const scopedSettings = useMemo(() => {
     if (!workspace) return null;
     return {
@@ -2073,9 +2078,17 @@ export function App() {
       darkMode: effectiveDarkMode,
       soundEnabled: effectiveSoundEnabled,
       language: effectiveLanguage,
+      invoiceLanguage: effectiveInvoiceLanguage,
       saleProfiles: visibleSaleProfiles,
     };
-  }, [workspace, effectiveDarkMode, effectiveSoundEnabled, effectiveLanguage, visibleSaleProfiles]);
+  }, [
+    workspace,
+    effectiveDarkMode,
+    effectiveSoundEnabled,
+    effectiveLanguage,
+    effectiveInvoiceLanguage,
+    visibleSaleProfiles,
+  ]);
 
   const visibleStockLogs = useMemo(() => {
     if (!workspace || !session) return [];
@@ -3227,19 +3240,23 @@ export function App() {
                 onSaveSettings={async (patch: Partial<WorkspaceSettings>) => {
                   if (isSaleRole) return false;
                   const baseSettings = latestWorkspaceRef.current?.settings || workspace.settings;
-                  let nextPatch = patch;
-                  if (Array.isArray(patch.saleProfiles)) {
+                  let nextPatch: Partial<WorkspaceSettings> = { ...patch };
+                  if (!isMasterAdmin && 'invoiceLanguage' in nextPatch) {
+                    delete nextPatch.invoiceLanguage;
+                  }
+                  if (Object.keys(nextPatch).length === 0) return false;
+                  if (Array.isArray(nextPatch.saleProfiles)) {
                     const otherAdminSales = (baseSettings.saleProfiles || []).filter(
                       (sp: SaleProfile) =>
                         (sp.ownerAdminEmail || workspace.email).trim().toLowerCase() !==
                         effectiveAdminEmail
                     );
-                    const taggedCurrentSales = patch.saleProfiles.map((sp) => ({
+                    const taggedCurrentSales = nextPatch.saleProfiles.map((sp) => ({
                       ...sp,
                       ownerAdminEmail: sp.ownerAdminEmail || effectiveAdminEmail,
                     }));
                     nextPatch = {
-                      ...patch,
+                      ...nextPatch,
                       saleProfiles: [...otherAdminSales, ...taggedCurrentSales],
                     };
                   }
@@ -3256,7 +3273,7 @@ export function App() {
                         },
                       };
                     }
-                    if (patch.adminProfiles !== undefined) {
+                    if (nextPatch.adminProfiles !== undefined) {
                       void revalidateLicenseInBackground(true);
                     }
                   }

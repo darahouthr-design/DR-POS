@@ -66,7 +66,7 @@ service cloud.firestore {
         ]) &&
         s.keys().hasOnly([
           'personalName', 'personalPhone', 'businessName', 'darkMode',
-          'language', 'currency', 'soundEnabled', 'warehouses', 'stores',
+          'language', 'invoiceLanguage', 'currency', 'soundEnabled', 'warehouses', 'stores',
           'groups', 'categories', 'accessRules',
           'saleProfiles', 'adminProfiles', 'warehouseProfiles'
         ]) &&
@@ -75,6 +75,7 @@ service cloud.firestore {
         s.businessName is string && s.businessName.size() <= 200 &&
         s.darkMode is bool &&
         s.language in ['kh', 'en', 'kr'] &&
+        (!('invoiceLanguage' in s) || s.invoiceLanguage in ['kh', 'en', 'kr']) &&
         s.currency in ['en', 'kh', 'kr'] &&
         s.soundEnabled is bool &&
         s.warehouses is list && s.warehouses.size() <= 100 &&
