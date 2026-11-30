@@ -451,10 +451,34 @@ export function primeNewOrderNotificationAudio(): void {
   }
 }
 
-function playFallbackAudioElement(): void {
+function speakNewOrderTextFallback(orderNumber?: string, lang: LanguageCode = 'kh'): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    const numPart = orderNumber ? ` ${orderNumber}` : '';
+    const msg =
+      lang === 'en'
+        ? `New order received${numPart}`
+        : lang === 'kr'
+        ? `새 주문이 들어왔습니다${numPart}`
+        : `មានការបញ្ជាទិញថ្មី${numPart}`;
+    const utter = new SpeechSynthesisUtterance(msg);
+    utter.lang = lang === 'en' ? 'en-US' : lang === 'kr' ? 'ko-KR' : 'km-KH';
+    utter.rate = 1;
+    utter.volume = 1;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utter);
+  } catch {
+    // Ignore speech synthesis errors
+  }
+}
+
+function playFallbackAudioElement(orderNumber?: string, lang: LanguageCode = 'kh'): void {
   try {
     const audio = getSharedOrderAudioElement();
-    if (!audio) return;
+    if (!audio) {
+      speakNewOrderTextFallback(orderNumber, lang);
+      return;
+    }
     audio.muted = false;
     audio.volume = 1;
     audio.pause();
@@ -462,25 +486,26 @@ function playFallbackAudioElement(): void {
     const p = audio.play();
     if (p && typeof p.catch === 'function') {
       p.catch(() => {
-        // Fallback fresh Audio instance if shared element is busy
         try {
           const fresh = new Audio(NEW_ORDER_VOICE_URL);
           fresh.volume = 1;
-          void fresh.play().catch(() => {});
+          void fresh.play().catch(() => {
+            speakNewOrderTextFallback(orderNumber, lang);
+          });
         } catch {
-          // Ignore autoplay restriction before first user gesture
+          speakNewOrderTextFallback(orderNumber, lang);
         }
       });
     }
   } catch {
-    // Ignore HTMLAudio playback errors
+    speakNewOrderTextFallback(orderNumber, lang);
   }
 }
 
 export function playNewOrderNotification(
   enabled: boolean,
-  _orderNumber?: string,
-  _lang: LanguageCode = 'kh'
+  orderNumber?: string,
+  lang: LanguageCode = 'kh'
 ): void {
   if (!enabled || typeof window === 'undefined') return;
   const now = Date.now();
@@ -520,7 +545,7 @@ export function playNewOrderNotification(
       // Fall through to HTMLAudioElement playback
     }
 
-    playFallbackAudioElement();
+    playFallbackAudioElement(orderNumber, lang);
   })();
 }
 

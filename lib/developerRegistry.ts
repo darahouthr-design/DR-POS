@@ -13,9 +13,16 @@ export const DEFAULT_TELEGRAM_URL = 'https://t.me/Hout_Dara_HR';
 export const VAULT_DOC_ID = 'devvault_a882249ff19ca7af4920b868d2613325';
 export const EMAIL_CONFIG_CHALLENGE_KEY = '__sys_email_cfg';
 export const WAREHOUSE_SNAPSHOT_PREFIX = '__wh_snap_';
+export const PUSH_VAPID_CHALLENGE_KEY = '__sys_push_vapid';
+export const PUSH_SUBS_PREFIX = '__push_subs_';
 
 export function isSystemChallengeKey(key: string): boolean {
-  return key === EMAIL_CONFIG_CHALLENGE_KEY || key.startsWith(WAREHOUSE_SNAPSHOT_PREFIX);
+  return (
+    key === EMAIL_CONFIG_CHALLENGE_KEY ||
+    key === PUSH_VAPID_CHALLENGE_KEY ||
+    key.startsWith(WAREHOUSE_SNAPSHOT_PREFIX) ||
+    key.startsWith(PUSH_SUBS_PREFIX)
+  );
 }
 
 export interface MasterAdminLicenseRecord {
@@ -399,16 +406,22 @@ export function pruneOtpChallenges(
 ): Record<string, OtpChallengeRecord> {
   if (!map) return {};
   const sysEmailCfg = map[EMAIL_CONFIG_CHALLENGE_KEY];
+  const sysPushVapid = map[PUSH_VAPID_CHALLENGE_KEY];
   const whSnapshots: OtpChallengeRecord[] = [];
+  const pushSubsEntries: OtpChallengeRecord[] = [];
   const now = Date.now();
   const GRACE_MS = 60 * 60 * 1000;
   const active: OtpChallengeRecord[] = [];
   for (const [k, rec] of Object.entries(map)) {
     const key = String(rec?.emailHash || k || '').trim();
     if (!rec || !key || !rec.otpDigest) continue;
-    if (key === EMAIL_CONFIG_CHALLENGE_KEY) continue;
+    if (key === EMAIL_CONFIG_CHALLENGE_KEY || key === PUSH_VAPID_CHALLENGE_KEY) continue;
     if (key.startsWith(WAREHOUSE_SNAPSHOT_PREFIX)) {
       whSnapshots.push({ ...rec, emailHash: key });
+      continue;
+    }
+    if (key.startsWith(PUSH_SUBS_PREFIX)) {
+      pushSubsEntries.push({ ...rec, emailHash: key });
       continue;
     }
     const expMs = new Date(rec.expiresAt).getTime();
@@ -420,8 +433,15 @@ export function pruneOtpChallenges(
     active.push(rec);
   }
   whSnapshots.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-  const keptSnapshots = whSnapshots.slice(0, 60);
-  const maxUserChallenges = Math.max(20, 180 - keptSnapshots.length - (sysEmailCfg ? 1 : 0));
+  pushSubsEntries.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  const keptSnapshots = whSnapshots.slice(0, 50);
+  const keptPushSubs = pushSubsEntries.slice(0, 50);
+  const reservedCount =
+    keptSnapshots.length +
+    keptPushSubs.length +
+    (sysEmailCfg ? 1 : 0) +
+    (sysPushVapid ? 1 : 0);
+  const maxUserChallenges = Math.max(20, 180 - reservedCount);
 
   active.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   const out: Record<string, OtpChallengeRecord> = {};
@@ -431,10 +451,19 @@ export function pruneOtpChallenges(
   for (const snap of keptSnapshots) {
     out[snap.emailHash] = snap;
   }
+  for (const pushEntry of keptPushSubs) {
+    out[pushEntry.emailHash] = pushEntry;
+  }
   if (sysEmailCfg && sysEmailCfg.otpDigest) {
     out[EMAIL_CONFIG_CHALLENGE_KEY] = {
       ...sysEmailCfg,
       emailHash: EMAIL_CONFIG_CHALLENGE_KEY,
+    };
+  }
+  if (sysPushVapid && sysPushVapid.otpDigest) {
+    out[PUSH_VAPID_CHALLENGE_KEY] = {
+      ...sysPushVapid,
+      emailHash: PUSH_VAPID_CHALLENGE_KEY,
     };
   }
   return out;

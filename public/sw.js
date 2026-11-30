@@ -1,9 +1,12 @@
-const CACHE_NAME = 'drpos-shell-v4';
+const CACHE_NAME = 'drpos-shell-v5';
 const FONT_CACHE_NAME = 'drpos-fonts-v1';
 
 const PRECACHE_ASSETS = [
   '/',
   '/manifest.webmanifest',
+  '/pwa-192x192.png',
+  '/pwa-512x512.png',
+  '/apple-touch-icon.png',
   '/assets/aistudio/Modern_DR-POS_Retail_Logo_d82ce2c2.png',
   '/assets/aistudio/khmervoice_Kore__1__359e4228.mp3',
 ];
@@ -51,7 +54,7 @@ function shouldBypass(url) {
     host.includes('firebaseio.com') ||
     host.includes('identitytoolkit.googleapis.com') ||
     host.includes('securetoken.googleapis.com') ||
-    host.includes('googleapis.com') && !host.includes('fonts.googleapis.com')
+    (host.includes('googleapis.com') && !host.includes('fonts.googleapis.com'))
   ) {
     return true;
   }
@@ -95,7 +98,13 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   // Cache-First for immutable Vite hashed bundles & static brand assets
-  if (url.pathname.startsWith('/assets/')) {
+  if (
+    url.pathname.startsWith('/assets/') ||
+    url.pathname === '/pwa-192x192.png' ||
+    url.pathname === '/pwa-512x512.png' ||
+    url.pathname === '/pwa-maskable-512x512.png' ||
+    url.pathname === '/apple-touch-icon.png'
+  ) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
         const cached = await cache.match(req);
@@ -110,7 +119,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-First with instant cache fallback for HTML navigation (fresh deploys + fast weak-signal open)
+  // Network-First with instant cache fallback for HTML navigation
   if (req.mode === 'navigate') {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
@@ -128,4 +137,128 @@ self.addEventListener('fetch', (event) => {
       })
     );
   }
+});
+
+// Background Web Push handler (works even when mobile/tablet browser or app is completely closed)
+self.addEventListener('push', (event) => {
+  let payload = {};
+  if (event.data) {
+    try {
+      payload = event.data.json();
+    } catch {
+      try {
+        payload = { body: event.data.text() };
+      } catch {
+        payload = {};
+      }
+    }
+  }
+
+  const title =
+    typeof payload.title === 'string' && payload.title.trim()
+      ? payload.title.trim()
+      : 'មានការបញ្ជាទិញថ្មី (DR-POS)';
+  const body =
+    typeof payload.body === 'string' && payload.body.trim()
+      ? payload.body.trim()
+      : 'សូមពិនិត្យការបញ្ជាទិញថ្មីនៅក្នុងប្រព័ន្ធ DR-POS។';
+  const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+  const orderNumber = typeof payload.orderNumber === 'string' ? payload.orderNumber : '';
+  const targetUrl =
+    typeof payload.url === 'string' && payload.url.startsWith('/')
+      ? payload.url
+      : '/?openOrders=1&playOrderVoice=1';
+  const tag =
+    typeof payload.tag === 'string' && payload.tag.trim()
+      ? payload.tag.trim()
+      : `drpos-order-${orderId || Date.now()}`;
+
+  const notificationOptions = {
+    body,
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
+    tag,
+    renotify: true,
+    requireInteraction: true,
+    silent: false,
+    sound: '/assets/aistudio/khmervoice_Kore__1__359e4228.mp3',
+    vibrate: [260, 120, 260, 120, 360],
+    timestamp: Date.now(),
+    data: {
+      url: targetUrl,
+      orderId,
+      orderNumber,
+      lang: payload.lang || 'kh',
+      type: payload.type || 'NEW_ORDER',
+    },
+  };
+
+  const workPromise = (async () => {
+    try {
+      await self.registration.showNotification(title, notificationOptions);
+    } catch {
+      // Fallback without non-standard sound property if a strict browser rejects it
+      const { sound: _omitSound, ...safeOpts } = notificationOptions;
+      await self.registration.showNotification(title, safeOpts);
+    }
+
+    try {
+      const windowClients = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      for (const client of windowClients) {
+        client.postMessage({
+          type: 'DRPOS_NEW_ORDER_PUSH',
+          payload: {
+            orderId,
+            orderNumber,
+            lang: payload.lang || 'kh',
+            pushType: payload.type || 'NEW_ORDER',
+          },
+        });
+      }
+    } catch {
+      // No active clients when browser is completely closed (handled by OS push banner)
+    }
+  })();
+
+  event.waitUntil(workPromise);
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const data = (event.notification && event.notification.data) || {};
+  const targetUrl =
+    typeof data.url === 'string' && data.url.startsWith('/')
+      ? data.url
+      : '/?openOrders=1&playOrderVoice=1';
+
+  const clickPromise = (async () => {
+    const windowClients = await self.clients.matchAll({
+      type: 'window',
+      includeUncontrolled: true,
+    });
+
+    for (const client of windowClients) {
+      if ('focus' in client) {
+        await client.focus().catch(() => {});
+      }
+      client.postMessage({
+        type: 'DRPOS_PLAY_ORDER_VOICE',
+        payload: {
+          orderId: data.orderId || '',
+          orderNumber: data.orderNumber || '',
+          openOrders: true,
+        },
+      });
+      return;
+    }
+
+    if (self.clients.openWindow) {
+      await self.clients.openWindow(targetUrl).catch(() => undefined);
+    }
+  })();
+
+  event.waitUntil(clickPromise);
 });

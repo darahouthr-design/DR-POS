@@ -147,7 +147,18 @@ import { Button, ImageZoomModal, Surface } from './components/ui';
 import { AppBootSplash, type BootStage } from './components/AppBootSplash';
 import { DatabaseProgressBar } from './components/DatabaseProgressBar';
 import { SaleMobileHome } from './components/SaleMobileHome';
+import { PushAlertControlCard } from './components/PushAlertControlCard';
 import { useIsDesktopDevice } from './utils/device';
+import {
+  dismissPushBannerSession,
+  getPushCapabilities,
+  isPushBannerDismissed,
+  notifyNewOrderPushApi,
+  sendTestOrderPushApi,
+  subscribeDeviceToOrderPush,
+  unsubscribeDeviceFromOrderPush,
+  type PushUiState,
+} from './services/pushNotificationsClient';
 import {
   formatMoney,
   normalizeSaleKey,
@@ -439,6 +450,18 @@ export function App() {
     url: null,
     title: '',
   });
+  const [pushState, setPushState] = useState<PushUiState>(() => {
+    const caps = getPushCapabilities();
+    if (caps.requiresIOSInstall) return 'ios-install-required';
+    if (!caps.supported) return 'unsupported';
+    if (caps.permission === 'denied') return 'permission-denied';
+    if (caps.permission === 'granted') return 'active';
+    return 'permission-default';
+  });
+  const [pushBannerDismissed, setPushBannerDismissed] = useState<boolean>(() =>
+    isPushBannerDismissed()
+  );
+  const pendingLaunchVoiceOrderRef = useRef<string | null>(null);
 
   const wsSubRef = useRef<WorkspaceSubscription | null>(null);
   const notifiedOrderIdsRef = useRef<Set<string>>(new Set());
@@ -496,24 +519,101 @@ export function App() {
     latestWorkspaceRef.current = workspace;
   }, [workspace]);
 
-  // Unlock & preload custom new-order voice audio on first user gesture (required by iOS/Android autoplay policies)
+  // Unlock & preload custom new-order voice audio on user interaction & tab resume (iOS/Android autoplay policies)
   useEffect(() => {
     let unlocked = false;
-    const handleFirstGesture = () => {
-      if (unlocked) return;
-      unlocked = true;
+    const handleUnlockGesture = () => {
       primeNewOrderNotificationAudio();
-      window.removeEventListener('pointerdown', handleFirstGesture);
-      window.removeEventListener('touchstart', handleFirstGesture);
-      window.removeEventListener('keydown', handleFirstGesture);
+      if (!unlocked) {
+        unlocked = true;
+        if (pendingLaunchVoiceOrderRef.current !== null) {
+          const pendingNum = pendingLaunchVoiceOrderRef.current;
+          pendingLaunchVoiceOrderRef.current = null;
+          playNewOrderNotification(soundEnabledRef.current, pendingNum || undefined, langRef.current);
+        }
+      }
     };
-    window.addEventListener('pointerdown', handleFirstGesture, { passive: true });
-    window.addEventListener('touchstart', handleFirstGesture, { passive: true });
-    window.addEventListener('keydown', handleFirstGesture, { passive: true });
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        primeNewOrderNotificationAudio();
+      }
+    };
+    window.addEventListener('pointerdown', handleUnlockGesture, { passive: true });
+    window.addEventListener('touchstart', handleUnlockGesture, { passive: true });
+    window.addEventListener('keydown', handleUnlockGesture, { passive: true });
+    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
-      window.removeEventListener('pointerdown', handleFirstGesture);
-      window.removeEventListener('touchstart', handleFirstGesture);
-      window.removeEventListener('keydown', handleFirstGesture);
+      window.removeEventListener('pointerdown', handleUnlockGesture);
+      window.removeEventListener('touchstart', handleUnlockGesture);
+      window.removeEventListener('keydown', handleUnlockGesture);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
+
+  // Handle Service Worker push messages & notification-click deep-link (?openOrders=1&playOrderVoice=1)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('openOrders') === '1') {
+        setActivePage('orders');
+        if (activeRoleRef.current.role === 'sale') {
+          setSaleMobileView('page');
+        }
+      }
+      if (params.get('playOrderVoice') === '1') {
+        const orderNumber = params.get('orderNumber') || '';
+        pendingLaunchVoiceOrderRef.current = orderNumber;
+        playNewOrderNotification(soundEnabledRef.current, orderNumber || undefined, langRef.current);
+      }
+      if (params.has('openOrders') || params.has('playOrderVoice') || params.has('orderNumber') || params.has('orderId')) {
+        params.delete('openOrders');
+        params.delete('playOrderVoice');
+        params.delete('orderNumber');
+        params.delete('orderId');
+        const nextQuery = params.toString();
+        const cleanUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+        window.history.replaceState(window.history.state, '', cleanUrl);
+      }
+    } catch {
+      // Ignore query cleanup failures
+    }
+
+    if (!('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const msg = event.data as
+        | {
+            type?: string;
+            payload?: { orderId?: string; orderNumber?: string; lang?: LanguageCode; openOrders?: boolean };
+          }
+        | undefined;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'DRPOS_NEW_ORDER_PUSH') {
+        const ordId = String(msg.payload?.orderId || '').trim();
+        if (ordId && notifiedOrderIdsRef.current.has(ordId)) return;
+        if (ordId) notifiedOrderIdsRef.current.add(ordId);
+        playNewOrderNotification(
+          soundEnabledRef.current,
+          msg.payload?.orderNumber || undefined,
+          msg.payload?.lang || langRef.current
+        );
+      } else if (msg.type === 'DRPOS_PLAY_ORDER_VOICE') {
+        if (msg.payload?.openOrders) {
+          setActivePage('orders');
+          if (activeRoleRef.current.role === 'sale') {
+            setSaleMobileView('page');
+          }
+        }
+        playNewOrderNotification(
+          true,
+          msg.payload?.orderNumber || undefined,
+          msg.payload?.lang || langRef.current
+        );
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
     };
   }, []);
 
@@ -2162,6 +2262,130 @@ export function App() {
     }
   }, [usedBootCache, isActivePageDbFetching]);
 
+  const t = TRANSLATIONS[effectiveLanguage] || TRANSLATIONS.kh;
+
+  // Auto-sync Web Push device subscription whenever permission is granted & role/operator/language/sound changes
+  useEffect(() => {
+    const caps = getPushCapabilities();
+    if (caps.requiresIOSInstall) {
+      setPushState('ios-install-required');
+      return;
+    }
+    if (!caps.supported) {
+      setPushState('unsupported');
+      return;
+    }
+    if (caps.permission === 'denied') {
+      setPushState('permission-denied');
+      return;
+    }
+    if (!effectiveSoundEnabled) {
+      setPushState('muted');
+    } else if (caps.permission === 'default') {
+      setPushState('permission-default');
+    }
+
+    if (caps.permission !== 'granted' || !firebaseUser || !session || !workspace) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const idToken = await firebaseUser.getIdToken();
+          if (!idToken || cancelled) return;
+          const res = await subscribeDeviceToOrderPush(
+            {
+              idToken,
+              role: session.role,
+              operatorEmail: effectiveAdminEmail,
+              saleName: session.role === 'sale' ? session.saleName : '',
+              language: effectiveLanguage,
+              soundEnabled: effectiveSoundEnabled,
+            },
+            { promptPermission: false }
+          );
+          if (!cancelled && res.reason) {
+            setPushState(res.reason);
+          }
+        } catch {
+          // Retry on next state change
+        }
+      })();
+    }, 800);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    firebaseUser,
+    session,
+    workspace,
+    effectiveAdminEmail,
+    effectiveLanguage,
+    effectiveSoundEnabled,
+  ]);
+
+  const handleEnableBackgroundPush = useCallback(async () => {
+    primeNewOrderNotificationAudio();
+    const caps = getPushCapabilities();
+    if (caps.requiresIOSInstall) {
+      setPushState('ios-install-required');
+      return;
+    }
+    if (!caps.supported) {
+      setPushState('unsupported');
+      return;
+    }
+    if (!firebaseUser || !session) return;
+    setPushState('subscribing');
+    try {
+      const idToken = await firebaseUser.getIdToken(true);
+      const res = await subscribeDeviceToOrderPush(
+        {
+          idToken,
+          role: session.role,
+          operatorEmail: effectiveAdminEmail,
+          saleName: session.role === 'sale' ? session.saleName : '',
+          language: effectiveLanguage,
+          soundEnabled: effectiveSoundEnabled,
+        },
+        { promptPermission: true }
+      );
+      setPushState(res.reason || (res.ok ? 'active' : 'permission-default'));
+      if (res.ok) {
+        setPushBannerDismissed(true);
+        dismissPushBannerSession();
+      }
+    } catch {
+      setPushState('error');
+    }
+  }, [
+    firebaseUser,
+    session,
+    effectiveAdminEmail,
+    effectiveLanguage,
+    effectiveSoundEnabled,
+  ]);
+
+  const handleTestPushAndVoice = useCallback(async (): Promise<{
+    ok: boolean;
+    error?: string;
+  }> => {
+    primeNewOrderNotificationAudio();
+    playNewOrderNotification(true, 'TEST', effectiveLanguage);
+    if (!firebaseUser) return { ok: false, error: t.pushAlerts.testSentFail };
+    try {
+      const idToken = await firebaseUser.getIdToken();
+      if (!idToken) return { ok: false, error: t.pushAlerts.testSentFail };
+      const res = await sendTestOrderPushApi(idToken, effectiveLanguage);
+      if (!res.ok) {
+        return { ok: false, error: res.error || t.pushAlerts.testSentFail };
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: t.pushAlerts.testSentFail };
+    }
+  }, [firebaseUser, effectiveLanguage, t.pushAlerts.testSentFail]);
+
   if (initializing || !splashDismissed) {
     return (
       <MotionConfig reducedMotion="user">
@@ -2196,7 +2420,6 @@ export function App() {
     );
   }
 
-  const t = TRANSLATIONS[effectiveLanguage] || TRANSLATIONS.kh;
   const currency = workspace.settings.currency;
   void licenseClockTick;
   const isExpired = isWorkspaceExpired(workspace.license);
@@ -2252,6 +2475,12 @@ export function App() {
 
   const handleSignOut = async () => {
     licenseSyncSeqRef.current += 1;
+    try {
+      const tk = await firebaseUser.getIdToken().catch(() => '');
+      await unsubscribeDeviceFromOrderPush(tk);
+    } catch {
+      // Ignore push unsubscribe error on signout
+    }
     if (activeSalePresenceRef.current) {
       await markSalePresenceOfflineFs(
         activeSalePresenceRef.current.uid,
@@ -2318,6 +2547,14 @@ export function App() {
                   {t.common.close}
                 </button>
               </div>
+
+              <PushAlertControlCard
+                variant="popover"
+                pushState={pushState}
+                soundEnabled={effectiveSoundEnabled}
+                onEnablePush={handleEnableBackgroundPush}
+                onTestPushAndVoice={handleTestPushAndVoice}
+              />
 
               {/* 1. Daily Sales Reports (Strict today-only reset each day) */}
               <div className="space-y-1.5">
@@ -2445,6 +2682,24 @@ export function App() {
         </div>
       )}
 
+      {/* Background Push & Voice Notification Prompt (Mobile/Tablet & unsubscribed browsers) */}
+      {!isExpired &&
+        !pushBannerDismissed &&
+        effectiveSoundEnabled &&
+        (pushState === 'permission-default' || pushState === 'ios-install-required') && (
+          <PushAlertControlCard
+            variant="banner"
+            pushState={pushState}
+            soundEnabled={effectiveSoundEnabled}
+            onEnablePush={handleEnableBackgroundPush}
+            onTestPushAndVoice={handleTestPushAndVoice}
+            onDismissBanner={() => {
+              dismissPushBannerSession();
+              setPushBannerDismissed(true);
+            }}
+          />
+        )}
+
       {/* Error Banner */}
       {apiError && (
         <div
@@ -2478,7 +2733,13 @@ export function App() {
             networkSignalButton={networkSignalButtonNode}
             bellPopover={bellPopoverNode}
             banners={
-              (isExpired || apiError) ? (
+              (isExpired ||
+                apiError ||
+                (!isExpired &&
+                  !pushBannerDismissed &&
+                  effectiveSoundEnabled &&
+                  (pushState === 'permission-default' ||
+                    pushState === 'ios-install-required'))) ? (
                 <div className="w-full max-w-xl mx-auto px-1">{alertBannersNode}</div>
               ) : null
             }
@@ -2917,6 +3178,24 @@ export function App() {
                         effectiveLanguage
                       );
                     }
+                    void firebaseUser
+                      .getIdToken()
+                      .then((tk) =>
+                        notifyNewOrderPushApi(tk, {
+                          id: created.id,
+                          orderNumber: created.orderNumber,
+                          customerName: created.customerName,
+                          storeName: created.storeName,
+                          groupName: created.groupName,
+                          staffName: created.staffName,
+                          totalAmount: created.totalAmount,
+                          currency,
+                          itemCount: created.items.length,
+                          operatorEmail: created.operatorEmail,
+                          createdByEmail: created.createdByEmail,
+                        })
+                      )
+                      .catch(() => {});
                   })
                 }
                 onAddProblemCustomer={async (payload) => {
@@ -3213,6 +3492,9 @@ export function App() {
                 license={workspace.license}
                 isExpired={isExpired}
                 isDesktop={isDesktop}
+                pushState={pushState}
+                onEnablePush={handleEnableBackgroundPush}
+                onTestPushAndVoice={handleTestPushAndVoice}
                 onZoomImage={(url, title) => setZoomState({ url, title })}
                 onUpdateSaleAvatar={async (saleId: string, nextAvatarUrl: string) => {
                   if (!isMasterAdmin) return false;

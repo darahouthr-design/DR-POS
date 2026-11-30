@@ -75,6 +75,29 @@ export interface TranslationDict {
     networkOnlineTitle: string;
     networkOfflineTitle: string;
   };
+  pushAlerts: {
+    title: string;
+    subtitle: string;
+    statusActive: string;
+    statusNeedsPermission: string;
+    statusBlocked: string;
+    statusMuted: string;
+    statusIosInstall: string;
+    statusUnsupported: string;
+    enableBtn: string;
+    enablingBtn: string;
+    testBtn: string;
+    testingBtn: string;
+    installAppBtn: string;
+    iosInstallGuide: string;
+    blockedHint: string;
+    bannerTitle: string;
+    bannerBody: string;
+    bannerIosBody: string;
+    testSentSuccess: string;
+    testSentFail: string;
+    dismissBtn: string;
+  };
   ui: {
     zoomTitle: string;
     zoomOut: string;
@@ -881,6 +904,31 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       networkOffline: 'Offline',
       networkOnlineTitle: 'មានអ៊ីនធឺណិត (Online) · ចុចដើម្បីពិនិត្យការតភ្ជាប់',
       networkOfflineTitle: 'គ្មានអ៊ីនធឺណិត (Offline) · កំពុងដំណើរការទិន្នន័យក្នុងម៉ាស៊ីន',
+    },
+    pushAlerts: {
+      title: 'សារដំណឹងក្រៅកម្មវិធី (Background Push)',
+      subtitle: 'ជូនដំណឹងជាសម្លេងពេលមានការបញ្ជាទិញថ្មី ទោះបីមិនបានបើក Browser ក៏ដោយ',
+      statusActive: 'កំពុងបើកដំណើរការ',
+      statusNeedsPermission: 'ត្រូវការអនុញ្ញាត',
+      statusBlocked: 'Browser បានបិទសិទ្ធិ',
+      statusMuted: 'សម្លេងត្រូវបានបិទ',
+      statusIosInstall: 'ត្រូវដាក់លើ Home Screen',
+      statusUnsupported: 'ឧបករណ៍មិនគាំទ្រ',
+      enableBtn: 'បើកសារដំណឹងក្រៅកម្មវិធី',
+      enablingBtn: 'កំពុងបើក...',
+      testBtn: 'សាកល្បងសម្លេង & Push',
+      testingBtn: 'កំពុងផ្ញើ...',
+      installAppBtn: 'ដំឡើង App លើទូរស័ព្ទ/ថេបលេត',
+      iosInstallGuide:
+        'សម្រាប់ iPhone / iPad៖ ចុចប៊ូតុង Share (⬆) រួចជ្រើស "Add to Home Screen" ហើយបើក App ពីអេក្រង់ដើម ទើបអាចទទួលសារដំណឹងពេលបិទ Browser បាន។',
+      blockedHint:
+        'Browser បានបិទសិទ្ធិ Notification។ សូមចូលទៅការកំណត់ Site Settings របស់ Browser រួចអនុញ្ញាត Notifications។',
+      bannerTitle: 'បើកសារដំណឹងពេលមានការបញ្ជាទិញថ្មី',
+      bannerBody: 'អនុញ្ញាត Notifications ដើម្បីទទួលដំណឹងលើទូរស័ព្ទ/ថេបលេត ទោះបីមិនបានបើក Browser ក៏ដោយ។',
+      bannerIosBody: 'បន្ថែម DR-POS ទៅ Home Screen (Share -> Add to Home Screen) ដើម្បីទទួលសារដំណឹងពេលបិទ Browser។',
+      testSentSuccess: 'បានផ្ញើសារដំណឹងសាកល្បងរួចរាល់!',
+      testSentFail: 'មិនទាន់អាចផ្ញើសារសាកល្បងបានទេ សូមបើកសារដំណឹងជាមុន។',
+      dismissBtn: 'ពេលក្រោយ',
     },
     ui: {
       zoomTitle: 'ចុចដើម្បីពង្រីករូបភាព (Zoom In / Out)',
@@ -1707,6 +1755,31 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       networkOffline: 'Offline',
       networkOnlineTitle: 'Connected to internet (Online) · Click to verify',
       networkOfflineTitle: 'No internet connection (Offline) · Working in offline mode',
+    },
+    pushAlerts: {
+      title: 'Background Order Alerts (Push & Sound)',
+      subtitle: 'Receive instant new-order alerts on mobile/tablet even when browser is closed',
+      statusActive: 'Active',
+      statusNeedsPermission: 'Permission Needed',
+      statusBlocked: 'Blocked in Browser',
+      statusMuted: 'Sound Muted',
+      statusIosInstall: 'Add to Home Screen Required',
+      statusUnsupported: 'Not Supported',
+      enableBtn: 'Enable Background Alerts',
+      enablingBtn: 'Enabling...',
+      testBtn: 'Test Sound & Push',
+      testingBtn: 'Sending...',
+      installAppBtn: 'Install App on Device',
+      iosInstallGuide:
+        'On iPhone / iPad: tap Share (⬆) -> "Add to Home Screen", then open DR-POS from your Home Screen to enable closed-browser push alerts.',
+      blockedHint:
+        'Notifications are blocked in your browser. Please allow Notifications in Site Settings and try again.',
+      bannerTitle: 'Enable Closed-Browser Order Alerts',
+      bannerBody: 'Allow notifications so this phone or tablet alerts you on every new order even when the browser is closed.',
+      bannerIosBody: 'Add DR-POS to your Home Screen (Share -> Add to Home Screen) to receive background order alerts on iOS/iPadOS.',
+      testSentSuccess: 'Test sound & background alert sent!',
+      testSentFail: 'Please enable background notifications first before testing.',
+      dismissBtn: 'Later',
     },
     ui: {
       zoomTitle: 'Click to zoom image (Zoom In / Out)',
@@ -2536,6 +2609,31 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       networkOffline: 'Offline',
       networkOnlineTitle: '인터넷 연결됨 (Online) · 클릭하여 확인',
       networkOfflineTitle: '인터넷 연결 안 됨 (Offline) · 오프라인 모드로 작동 중',
+    },
+    pushAlerts: {
+      title: '백그라운드 주문 알림 (Push & 음성)',
+      subtitle: '브라우저가 닫혀 있어도 모바일/태블릿에서 새 주문 알림과 소리를 받습니다',
+      statusActive: '활성화됨',
+      statusNeedsPermission: '권한 필요',
+      statusBlocked: '브라우저 차단됨',
+      statusMuted: '알림음 꺼짐',
+      statusIosInstall: '홈 화면에 추가 필요',
+      statusUnsupported: '지원되지 않음',
+      enableBtn: '백그라운드 알림 켜기',
+      enablingBtn: '활성화 중...',
+      testBtn: '알림음 & Push 테스트',
+      testingBtn: '전송 중...',
+      installAppBtn: '앱 설치 (홈 화면 추가)',
+      iosInstallGuide:
+        'iPhone / iPad의 경우: 공유 버튼(⬆) -> "홈 화면에 추가" 후 홈 화면 앱에서 실행해야 백그라운드 푸시 알림이 작동합니다.',
+      blockedHint:
+        '브라우저에서 알림 권한이 차단되어 있습니다. 사이트 설정에서 알림을 허용해 주세요.',
+      bannerTitle: '브라우저 종료 시에도 주문 알림 받기',
+      bannerBody: '앱이나 브라우저가 닫혀 있어도 새 주문 시 바로 알림을 받을 수 있도록 권한을 허용해 주세요.',
+      bannerIosBody: 'iOS/iPadOS에서 백그라운드 알림을 받으려면 공유 -> 홈 화면에 추가를 실행해 주세요.',
+      testSentSuccess: '테스트 음성 및 푸시 알림을 전송했습니다!',
+      testSentFail: '먼저 백그라운드 알림을 활성화해 주세요.',
+      dismissBtn: '나중에',
     },
     ui: {
       zoomTitle: '클릭하여 이미지 확대/축소 (Zoom In / Out)',

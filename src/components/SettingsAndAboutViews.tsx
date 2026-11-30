@@ -36,8 +36,10 @@ import {
 } from '../services/developerLicense';
 import { CambodiaFlagAnimated, DrPosLogo, Icon3D } from './Icon3D';
 import { LicenseCountdown } from './LicenseCountdown';
+import { PushAlertControlCard } from './PushAlertControlCard';
 import { Button, Field, ProductImage, Surface, inputClass } from './ui';
 import posVersionManifest from '../posVersion.json';
+import type { PushUiState } from '../services/pushNotificationsClient';
 import {
   cleanSaleNameDisplay,
   normalizeSaleKey,
@@ -108,6 +110,9 @@ interface SettingsViewProps {
   onLogout: () => Promise<void>;
   onDeleteAccount: () => Promise<void>;
   onZoomImage: (url: string, title: string) => void;
+  pushState?: PushUiState;
+  onEnablePush?: () => Promise<void>;
+  onTestPushAndVoice?: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -132,6 +137,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onLogout,
   onDeleteAccount,
   onZoomImage,
+  pushState = 'permission-default',
+  onEnablePush,
+  onTestPushAndVoice,
 }) => {
   const { t } = useI18n();
   const isAdminRole = session.role === 'admin';
@@ -775,6 +783,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </select>
             </Field>
           </div>
+
+          {onEnablePush && onTestPushAndVoice && (
+            <PushAlertControlCard
+              variant="settings"
+              pushState={pushState}
+              soundEnabled={Boolean(settings.soundEnabled)}
+              onEnablePush={onEnablePush}
+              onTestPushAndVoice={onTestPushAndVoice}
+            />
+          )}
         </Surface>
       </div>
     );
@@ -879,6 +897,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </select>
             </Field>
           </div>
+
+          {onEnablePush && onTestPushAndVoice && (
+            <PushAlertControlCard
+              variant="settings"
+              pushState={pushState}
+              soundEnabled={Boolean(settings.soundEnabled)}
+              onEnablePush={onEnablePush}
+              onTestPushAndVoice={onTestPushAndVoice}
+            />
+          )}
         </Surface>
 
         {/* Switch Account (Admin) — keeps Sale under their own session.saleName */}
@@ -2264,6 +2292,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </select>
                         </Field>
                       </div>
+
+                      {onEnablePush && onTestPushAndVoice && (
+                        <PushAlertControlCard
+                          variant="settings"
+                          pushState={pushState}
+                          soundEnabled={Boolean(settings.soundEnabled)}
+                          onEnablePush={onEnablePush}
+                          onTestPushAndVoice={onTestPushAndVoice}
+                        />
+                      )}
 
                       {/* Workspace Invoice Print & Invoice (PNG) Language (Master Admin Only -> Auto-syncs to all Sales) */}
                       <div className="rounded-control border border-border/80 bg-background/60 p-4 space-y-3">

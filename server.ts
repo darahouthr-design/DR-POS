@@ -425,12 +425,21 @@ async function startServer() {
       runSyncMasterPassword,
     },
     { runWarehouseFeed, runWarehouseSync },
+    {
+      runGetPushStatus,
+      runGetVapidPublicKey,
+      runNotifyOrderPush,
+      runPushSubscribe,
+      runPushTest,
+      runPushUnsubscribe,
+    },
   ] = await Promise.all([
     import('./lib/developerRegistry'),
     import('./lib/masterOtp'),
     import('./lib/mongoPartition'),
     import('./lib/masterCredentials'),
     import('./lib/warehouseFeed'),
+    import('./lib/pushNotifications'),
   ]);
 
   seedMemoryVaultFallback({
@@ -686,6 +695,78 @@ async function startServer() {
     safeAsync(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       const result = await runWarehouseSync(
+        req.headers as Record<string, string | string[] | undefined>,
+        req.body || {}
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
+
+  // --- WEB PUSH NOTIFICATIONS (BACKGROUND / CLOSED BROWSER ALERTS) ---
+  app.get(
+    '/api/push/vapid-public-key',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runGetVapidPublicKey(
+        req.headers as Record<string, string | string[] | undefined>
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
+
+  app.get(
+    '/api/push/status',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runGetPushStatus(
+        req.headers as Record<string, string | string[] | undefined>,
+        typeof req.query?.deviceId === 'string' ? req.query.deviceId : undefined
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
+
+  app.post(
+    '/api/push/subscribe',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runPushSubscribe(
+        req.headers as Record<string, string | string[] | undefined>,
+        req.body || {}
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
+
+  app.post(
+    '/api/push/unsubscribe',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runPushUnsubscribe(
+        req.headers as Record<string, string | string[] | undefined>,
+        req.body || {}
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
+
+  app.post(
+    '/api/push/notify-order',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runNotifyOrderPush(
+        req.headers as Record<string, string | string[] | undefined>,
+        req.body || {}
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
+
+  app.post(
+    '/api/push/test',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runPushTest(
         req.headers as Record<string, string | string[] | undefined>,
         req.body || {}
       );

@@ -26,6 +26,14 @@ import {
   runSyncMasterPassword,
 } from '../lib/masterCredentials.js';
 import { runWarehouseFeed, runWarehouseSync } from '../lib/warehouseFeed.js';
+import {
+  runGetPushStatus,
+  runGetVapidPublicKey,
+  runNotifyOrderPush,
+  runPushSubscribe,
+  runPushTest,
+  runPushUnsubscribe,
+} from '../lib/pushNotifications.js';
 
 const MAX_PROBE_BYTES = 512 * 1024;
 const MIN_PROBE_BYTES = 32 * 1024;
@@ -135,6 +143,31 @@ export default async function handler(
       return;
     }
 
+    if (route === 'push/vapid-public-key') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'Method Not Allowed' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runGetVapidPublicKey(headers);
+      sendJson(res, result.status, result.body);
+      return;
+    }
+
+    if (route === 'push/status') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'Method Not Allowed' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runGetPushStatus(
+        headers,
+        url.searchParams.get('deviceId') || undefined
+      );
+      sendJson(res, result.status, result.body);
+      return;
+    }
+
     // --- POST Routes ---
     if (method !== 'POST') {
       sendJson(res, 405, { error: 'Method Not Allowed' });
@@ -218,6 +251,30 @@ export default async function handler(
       case 'warehouse/sync': {
         res.setHeader('Cache-Control', 'no-store');
         const result = await runWarehouseSync(headers, body);
+        sendJson(res, result.status, result.body);
+        return;
+      }
+      case 'push/subscribe': {
+        res.setHeader('Cache-Control', 'no-store');
+        const result = await runPushSubscribe(headers, body);
+        sendJson(res, result.status, result.body);
+        return;
+      }
+      case 'push/unsubscribe': {
+        res.setHeader('Cache-Control', 'no-store');
+        const result = await runPushUnsubscribe(headers, body);
+        sendJson(res, result.status, result.body);
+        return;
+      }
+      case 'push/notify-order': {
+        res.setHeader('Cache-Control', 'no-store');
+        const result = await runNotifyOrderPush(headers, body);
+        sendJson(res, result.status, result.body);
+        return;
+      }
+      case 'push/test': {
+        res.setHeader('Cache-Control', 'no-store');
+        const result = await runPushTest(headers, body);
         sendJson(res, result.status, result.body);
         return;
       }
