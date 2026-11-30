@@ -3178,7 +3178,7 @@ export function App() {
                         effectiveLanguage
                       );
                     }
-                    void firebaseUser
+                    const pushPromise = firebaseUser
                       .getIdToken()
                       .then((tk) =>
                         notifyNewOrderPushApi(tk, {
@@ -3196,6 +3196,10 @@ export function App() {
                         })
                       )
                       .catch(() => {});
+                    await Promise.race([
+                      pushPromise,
+                      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+                    ]);
                   })
                 }
                 onAddProblemCustomer={async (payload) => {

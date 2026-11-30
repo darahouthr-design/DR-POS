@@ -1,4 +1,4 @@
-const CACHE_NAME = 'drpos-shell-v5';
+const CACHE_NAME = 'drpos-shell-v6';
 const FONT_CACHE_NAME = 'drpos-fonts-v1';
 
 const PRECACHE_ASSETS = [
@@ -173,7 +173,15 @@ self.addEventListener('push', (event) => {
       ? payload.tag.trim()
       : `drpos-order-${orderId || Date.now()}`;
 
-  const notificationOptions = {
+  const notificationData = {
+    url: targetUrl,
+    orderId,
+    orderNumber,
+    lang: payload.lang || 'kh',
+    type: payload.type || 'NEW_ORDER',
+  };
+
+  const richOptions = {
     body,
     icon: '/pwa-192x192.png',
     badge: '/pwa-192x192.png',
@@ -181,25 +189,38 @@ self.addEventListener('push', (event) => {
     renotify: true,
     requireInteraction: true,
     silent: false,
-    sound: '/assets/aistudio/khmervoice_Kore__1__359e4228.mp3',
-    vibrate: [260, 120, 260, 120, 360],
+    vibrate: [300, 120, 300, 120, 400],
     timestamp: Date.now(),
-    data: {
-      url: targetUrl,
-      orderId,
-      orderNumber,
-      lang: payload.lang || 'kh',
-      type: payload.type || 'NEW_ORDER',
-    },
+    data: notificationData,
+  };
+
+  const crossPlatformOptions = {
+    body,
+    icon: '/pwa-192x192.png',
+    tag,
+    data: notificationData,
   };
 
   const workPromise = (async () => {
+    let shown = false;
     try {
-      await self.registration.showNotification(title, notificationOptions);
+      await self.registration.showNotification(title, richOptions);
+      shown = true;
     } catch {
-      // Fallback without non-standard sound property if a strict browser rejects it
-      const { sound: _omitSound, ...safeOpts } = notificationOptions;
-      await self.registration.showNotification(title, safeOpts);
+      // Fallback without desktop/Android-only flags (e.g. iOS Safari WebKit)
+    }
+
+    if (!shown) {
+      try {
+        await self.registration.showNotification(title, crossPlatformOptions);
+        shown = true;
+      } catch {
+        // Fallback to bare notification so Safari/WebKit never drops push permission
+      }
+    }
+
+    if (!shown) {
+      await self.registration.showNotification(title, { body }).catch(() => undefined);
     }
 
     try {

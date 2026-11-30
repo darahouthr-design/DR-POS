@@ -73,6 +73,8 @@ if (!g.__drposPushCache) {
 
 function normalizeSaleKeyServer(raw: unknown): string {
   return String(raw || '')
+    .normalize('NFC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .trim()
     .replace(/\s+/g, ' ')
     .toLowerCase();
@@ -448,15 +450,8 @@ function mergeDeviceLists(a: StoredPushDevice[], b: StoredPushDevice[]): StoredP
 }
 
 async function readWorkspacePushDevices(masterUid: string): Promise<StoredPushDevice[]> {
-  let merged = g.__drposPushCache!.subscriptionsByMaster.get(masterUid) || [];
-
-  const localMap = readLocalJson<Record<string, string>>([LOCAL_SUBS_FILE, TMP_SUBS_FILE]);
-  if (localMap && typeof localMap[masterUid] === 'string') {
-    const dec = decryptPayload<StoredPushDevice[]>(localMap[masterUid]);
-    if (Array.isArray(dec)) {
-      merged = mergeDeviceLists(merged, dec.map(sanitizeStoredDevice).filter(Boolean) as StoredPushDevice[]);
-    }
-  }
+  let merged: StoredPushDevice[] = [];
+  let loadedFromPersistent = false;
 
   const [mongoRes, vaultRes] = await Promise.allSettled([
     (async (): Promise<StoredPushDevice[]> => {
@@ -481,14 +476,38 @@ async function readWorkspacePushDevices(masterUid: string): Promise<StoredPushDe
     })(),
   ]);
 
-  if (mongoRes.status === 'fulfilled' && mongoRes.value.length > 0) {
-    merged = mergeDeviceLists(merged, mongoRes.value);
+  if (vaultRes.status === 'fulfilled') {
+    loadedFromPersistent = true;
+    if (vaultRes.value.length > 0) {
+      merged = mergeDeviceLists(merged, vaultRes.value);
+    }
   }
-  if (vaultRes.status === 'fulfilled' && vaultRes.value.length > 0) {
-    merged = mergeDeviceLists(merged, vaultRes.value);
+  if (mongoRes.status === 'fulfilled') {
+    loadedFromPersistent = true;
+    if (mongoRes.value.length > 0) {
+      merged = mergeDeviceLists(merged, mongoRes.value);
+    }
   }
 
-  g.__drposPushCache!.subscriptionsByMaster.set(masterUid, merged);
+  if (!loadedFromPersistent) {
+    const localMap = readLocalJson<Record<string, string>>([LOCAL_SUBS_FILE, TMP_SUBS_FILE]);
+    if (localMap && typeof localMap[masterUid] === 'string') {
+      const dec = decryptPayload<StoredPushDevice[]>(localMap[masterUid]);
+      if (Array.isArray(dec)) {
+        loadedFromPersistent = true;
+        merged = mergeDeviceLists(
+          merged,
+          dec.map(sanitizeStoredDevice).filter(Boolean) as StoredPushDevice[]
+        );
+      }
+    }
+  }
+
+  if (!loadedFromPersistent) {
+    merged = g.__drposPushCache!.subscriptionsByMaster.get(masterUid) || [];
+  } else {
+    g.__drposPushCache!.subscriptionsByMaster.set(masterUid, merged);
+  }
   return merged;
 }
 
@@ -645,7 +664,6 @@ async function sendWebPushBatch(
     return { sent: 0, failed: 0, expiredEndpoints: [] };
   }
 
-  webPush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
   const expiredEndpoints: string[] = [];
   let sent = 0;
   let failed = 0;
@@ -663,6 +681,11 @@ async function sendWebPushBatch(
         await webPush.sendNotification(sub, JSON.stringify(payload), {
           TTL: 60 * 60 * 6,
           urgency: 'high',
+          vapidDetails: {
+            subject: vapid.subject,
+            publicKey: vapid.publicKey,
+            privateKey: vapid.privateKey,
+          },
         });
         sent += 1;
       } catch (err) {
@@ -670,7 +693,29 @@ async function sendWebPushBatch(
           err && typeof err === 'object' && 'statusCode' in err
             ? Number((err as { statusCode?: number }).statusCode)
             : 0;
-        if (statusCode === 404 || statusCode === 410) {
+        const bodyText =
+          err && typeof err === 'object' && 'body' in err
+            ? String((err as { body?: unknown }).body || '').slice(0, 160)
+            : err instanceof Error
+            ? err.message.slice(0, 160)
+            : '';
+        let host = 'unknown';
+        try {
+          host = new URL(device.endpoint).host;
+        } catch {
+          // Ignore URL parse
+        }
+        console.warn('[DR-POS Push] delivery failed', {
+          host,
+          role: device.role,
+          statusCode,
+          bodyText,
+        });
+        if (
+          statusCode === 404 ||
+          statusCode === 410 ||
+          (statusCode === 403 && /VapidPkHashMismatch|BadJwtToken/i.test(bodyText))
+        ) {
           expiredEndpoints.push(device.endpoint);
         } else {
           failed += 1;

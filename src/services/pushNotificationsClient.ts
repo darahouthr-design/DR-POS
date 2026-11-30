@@ -137,12 +137,25 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 async function getReadyServiceWorkerRegistration(): Promise<ServiceWorkerRegistration | null> {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
   try {
-    const existing = await navigator.serviceWorker.getRegistration('/');
+    let existing = await navigator.serviceWorker.getRegistration('/');
     if (!existing) {
-      await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      existing = await navigator.serviceWorker.register('/sw.js', {
+        scope: '/',
+        updateViaCache: 'none',
+      });
+    } else {
+      existing.update().catch(() => {});
     }
     const ready = await Promise.race<ServiceWorkerRegistration | null>([
       navigator.serviceWorker.ready,
@@ -218,6 +231,15 @@ export async function subscribeDeviceToOrderPush(
     const appServerKey = urlBase64ToUint8Array(publicKey);
 
     let sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      const existingAppKey = sub.options?.applicationServerKey
+        ? new Uint8Array(sub.options.applicationServerKey)
+        : null;
+      if (!existingAppKey || !uint8ArraysEqual(existingAppKey, appServerKey)) {
+        await sub.unsubscribe().catch(() => {});
+        sub = null;
+      }
+    }
     if (!sub) {
       sub = await reg.pushManager.subscribe({
         userVisibleOnly: true,
@@ -304,11 +326,12 @@ export async function unsubscribeDeviceFromOrderPush(idToken?: string): Promise<
 export async function notifyNewOrderPushApi(
   idToken: string,
   order: OrderPushPayloadInput
-): Promise<void> {
-  if (!idToken) return;
+): Promise<{ ok: boolean; sent?: number; recipients?: number; failed?: number }> {
+  if (!idToken) return { ok: false };
   try {
-    await fetch('/api/push/notify-order', {
+    const res = await fetch('/api/push/notify-order', {
       method: 'POST',
+      keepalive: true,
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`,
@@ -318,8 +341,20 @@ export async function notifyNewOrderPushApi(
         senderDeviceId: getOrCreatePushDeviceId(),
       }),
     });
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      sent?: number;
+      recipients?: number;
+      failed?: number;
+    };
+    return {
+      ok: Boolean(res.ok && json.ok),
+      sent: json.sent,
+      recipients: json.recipients,
+      failed: json.failed,
+    };
   } catch {
-    // Non-blocking best-effort background push broadcast
+    return { ok: false };
   }
 }
 
