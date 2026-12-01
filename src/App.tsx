@@ -1417,6 +1417,7 @@ export function App() {
       const ws = latestWorkspaceRef.current;
       if (
         deletingAccountRef.current ||
+        firestoreSyncHalted ||
         !firebaseUser ||
         !ws ||
         activeRoleRef.current.role === 'warehouse' ||
@@ -1489,7 +1490,7 @@ export function App() {
         await updateWorkspaceLicenseFs(firebaseUser.uid, res.license).catch(() => {});
       }
     },
-    [firebaseUser]
+    [firebaseUser, firestoreSyncHalted]
   );
 
   useEffect(() => {
@@ -1814,6 +1815,7 @@ export function App() {
     if (
       !firebaseUser?.uid ||
       !hasWorkspace ||
+      firestoreSyncHalted ||
       session?.role !== 'sale' ||
       !session.saleName
     ) {
@@ -1890,6 +1892,7 @@ export function App() {
   }, [
     firebaseUser?.uid,
     hasWorkspace,
+    firestoreSyncHalted,
     session?.role,
     session?.saleName,
     effectiveAdminEmail,
@@ -1901,6 +1904,7 @@ export function App() {
     if (
       !firebaseUser?.uid ||
       !hasWorkspace ||
+      firestoreSyncHalted ||
       session?.role !== 'sale' ||
       !session.saleName ||
       !activeSalePresenceRef.current
@@ -1927,6 +1931,7 @@ export function App() {
     activePage,
     firebaseUser?.uid,
     hasWorkspace,
+    firestoreSyncHalted,
     session?.role,
     session?.saleName,
     effectiveAdminEmail,
@@ -2480,6 +2485,67 @@ export function App() {
           stage={initializing ? bootStage : 'ready'}
           onComplete={() => setSplashDismissed(true)}
         />
+      </MotionConfig>
+    );
+  }
+
+  if (firebaseUser && session && !workspace && (firestoreSyncHalted || apiError)) {
+    return (
+      <MotionConfig reducedMotion="user">
+        <div className="min-h-dvh bg-background text-foreground flex items-center justify-center p-4">
+          <Surface className="w-full max-w-md p-6 space-y-4 border-danger/35 shadow-float">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="h-6 w-6 text-danger shrink-0 mt-0.5" />
+              <div className="space-y-1.5 min-w-0">
+                <h2 className="text-base font-semibold text-foreground">
+                  {firestoreSyncErrorKind === 'quota'
+                    ? 'កូតា Cloud Firestore Free Tier បានពេញកំណត់'
+                    : 'មិនអាចភ្ជាប់ទៅទិន្នន័យ Cloud Firestore'}
+                </h2>
+                <p className="text-sm text-muted leading-relaxed">{apiError}</p>
+              </div>
+            </div>
+            {firestoreSyncErrorKind === 'quota' && (
+              <a
+                href="https://console.firebase.google.com/project/device-streaming-82b54df4/firestore/databases/ai-studio-drpos-9cabd018-5fb5-407d-9beb-49c30ba87234/data?openUpgradeDialog=true"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="block w-full text-center rounded-control border border-primary/35 bg-primary/10 px-4 py-2.5 text-sm font-semibold text-primary hover:bg-primary/15"
+              >
+                បើក Firebase Console ដើម្បី Upgrade ផែនការ Firestore →
+              </a>
+            )}
+            <div className="flex items-center gap-2.5 pt-1">
+              {wsSubRef.current?.retry && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApiError('');
+                    setFirestoreSyncHalted(false);
+                    setFirestoreSyncErrorKind('none');
+                    wsSubRef.current?.retry?.();
+                  }}
+                  className="flex-1 min-h-10 rounded-control bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:brightness-105 cursor-pointer"
+                >
+                  ព្យាយាមម្ដងទៀត
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  if (wsSubRef.current) {
+                    wsSubRef.current.unsubscribe();
+                    wsSubRef.current = null;
+                  }
+                  await signOut(auth).catch(() => {});
+                }}
+                className="min-h-10 rounded-control border border-border bg-surface px-4 py-2 text-sm font-medium text-foreground hover:bg-background cursor-pointer"
+              >
+                ចាកចេញ
+              </button>
+            </div>
+          </Surface>
+        </div>
       </MotionConfig>
     );
   }

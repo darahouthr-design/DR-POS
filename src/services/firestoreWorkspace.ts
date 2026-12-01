@@ -1775,7 +1775,7 @@ export function subscribeToWorkspace(
   }
 
   const loadMoreOrders = async (): Promise<boolean> => {
-    if (disposed || loadingOrdersPage || !hasMoreOrders) return false;
+    if (disposed || nonRetryableHalted || loadingOrdersPage || !hasMoreOrders) return false;
 
     loadingOrdersPage = true;
     try {
@@ -1888,7 +1888,7 @@ export function subscribeToWorkspace(
   };
 
   const loadMoreStockLogs = async (): Promise<boolean> => {
-    if (disposed || loadingStockLogsPage || !hasMoreStockLogs) return false;
+    if (disposed || nonRetryableHalted || loadingStockLogsPage || !hasMoreStockLogs) return false;
 
     loadingStockLogsPage = true;
     try {
@@ -2000,7 +2000,7 @@ export function subscribeToWorkspace(
     let fetched: Order[] = [];
     if (mongoRes.usedMongo) {
       fetched = mongoRes.orders;
-    } else if (params.mongoOnly) {
+    } else if (params.mongoOnly || nonRetryableHalted) {
       return [];
     } else {
       // Firebase-only fallback: query matching date/status range directly from Firestore
@@ -2336,15 +2336,49 @@ export function subscribeToWorkspace(
     }, 30_000);
   }
 
+  let retryProbeInFlight = false;
   const retryListeners = () => {
-    if (disposed) return;
-    nonRetryableHalted = false;
-    syncErrorReported = false;
-    clearAllRetryTimers();
-    for (const [key, fn] of listenerReattachers.entries()) {
-      retryAttempts.delete(key);
-      fn();
+    if (disposed || retryProbeInFlight) return;
+    if (!nonRetryableHalted) {
+      syncErrorReported = false;
+      clearAllRetryTimers();
+      for (const [key, fn] of listenerReattachers.entries()) {
+        retryAttempts.delete(key);
+        fn();
+      }
+      return;
     }
+
+    retryProbeInFlight = true;
+    void getDocFromServer(doc(db, 'workspaces', uid))
+      .then(() => {
+        if (disposed) return;
+        nonRetryableHalted = false;
+        syncErrorReported = false;
+        clearAllRetryTimers();
+        for (const [key, fn] of listenerReattachers.entries()) {
+          retryAttempts.delete(key);
+          fn();
+        }
+      })
+      .catch((err) => {
+        if (disposed) return;
+        let wrappedErr: Error;
+        try {
+          handleFirestoreError(err, OperationType.GET, wsPath);
+          wrappedErr = new Error(String(err));
+        } catch (wrapped) {
+          wrappedErr = wrapped instanceof Error ? wrapped : new Error(String(wrapped));
+        }
+        if (isNonRetryableFirestoreError(err)) {
+          nonRetryableHalted = true;
+          syncErrorReported = true;
+        }
+        callbacks.onError(wrappedErr);
+      })
+      .finally(() => {
+        retryProbeInFlight = false;
+      });
   };
 
   return {

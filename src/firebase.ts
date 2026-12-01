@@ -254,11 +254,13 @@ export function handleFirestoreError(
   const serialized = JSON.stringify(errInfo);
   const isQuotaBurst =
     /quota limit exceeded|free daily read units|resource-exhausted/i.test(errMsg);
-  const now = Date.now();
-  if (!isQuotaBurst || now - lastQuotaConsoleLogAt >= 15_000) {
-    if (isQuotaBurst) {
+  if (isQuotaBurst) {
+    const now = Date.now();
+    if (now - lastQuotaConsoleLogAt >= 60_000) {
       lastQuotaConsoleLogAt = now;
+      console.warn('Firestore Quota Notice: ', serialized);
     }
+  } else {
     console.error('Firestore Error: ', serialized);
   }
   throw new Error(serialized);
