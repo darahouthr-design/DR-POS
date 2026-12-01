@@ -420,6 +420,10 @@ export function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
   const [apiError, setApiError] = useState('');
+  const [firestoreSyncErrorKind, setFirestoreSyncErrorKind] = useState<
+    'none' | 'quota' | 'permission' | 'transient'
+  >('none');
+  const [firestoreSyncHalted, setFirestoreSyncHalted] = useState(false);
   const [pagination, setPagination] = useState<WorkspacePaginationState>({
     hasMoreOrders: false,
     hasMoreStockLogs: false,
@@ -481,6 +485,7 @@ export function App() {
   const activityPurgeInFlightRef = useRef(false);
   const activityPurgeLastRunRef = useRef(0);
   const bootCacheSavedAtRef = useRef(0);
+  const lastLicenseSyncAtRef = useRef(0);
   const mobileNavRef = useRef<HTMLElement | null>(null);
   const mobileNavObserverRef = useRef<ResizeObserver | null>(null);
 
@@ -738,6 +743,8 @@ export function App() {
       setCollectionsLoaded(EMPTY_COLLECTION_READINESS);
       setUsedBootCache(false);
       setDbCardHolding(false);
+      setFirestoreSyncHalted(false);
+      setFirestoreSyncErrorKind('none');
       setApiError('');
       setFirebaseUser(fbUser);
 
@@ -982,6 +989,16 @@ export function App() {
               collectionsLoaded: nextCollections,
             }) => {
               if (currentRun !== activeRunId) return;
+              if (!rootFromCache) {
+                setFirestoreSyncHalted(false);
+                setFirestoreSyncErrorKind((prev) => {
+                  if (prev === 'transient') {
+                    setApiError('');
+                    return 'none';
+                  }
+                  return prev;
+                });
+              }
               if (nextCollections) {
                 setCollectionsLoaded((prev) =>
                   prev.products === nextCollections.products &&
@@ -1180,16 +1197,55 @@ export function App() {
           },
           onError: (err) => {
             if (currentRun !== activeRunId) return;
-            setApiError(
-              err.message.includes('Missing or insufficient permissions')
-                ? 'គ្មានសិទ្ធិចូលប្រើទិន្នន័យគណនីនេះទេ។ សូមពិនិត្យការចូលគណនី Gmail ម្ដងទៀត។'
-                : 'មានបញ្ហាក្នុងការធ្វើសមកាលកម្មទិន្នន័យ Realtime Firestore។ សូមព្យាយាមម្ដងទៀត។'
-            );
+            const rawMsg = err instanceof Error ? err.message : String(err || '');
+            let detail = rawMsg;
+            if (rawMsg.startsWith('{')) {
+              try {
+                const parsed = JSON.parse(rawMsg) as { error?: string };
+                if (parsed?.error) detail = String(parsed.error);
+              } catch {
+                // Keep rawMsg
+              }
+            }
+            const lower = detail.toLowerCase();
+            setDbCardHolding(false);
+            if (
+              lower.includes('resource-exhausted') ||
+              lower.includes('quota exceeded') ||
+              lower.includes('free daily read units')
+            ) {
+              setFirestoreSyncHalted(true);
+              setFirestoreSyncErrorKind('quota');
+              setApiError(
+                'កូតាអានទិន្នន័យប្រចាំថ្ងៃ (Cloud Firestore Free Tier) បានពេញហើយ។ កូតានឹងកំណត់ឡើងវិញនៅថ្ងៃស្អែក ឬលោកអ្នកអាច Upgrade ផែនការ Firebase។'
+              );
+            } else if (
+              lower.includes('missing or insufficient permissions') ||
+              lower.includes('permission-denied')
+            ) {
+              setFirestoreSyncHalted(true);
+              setFirestoreSyncErrorKind('permission');
+              setApiError(
+                'គ្មានសិទ្ធិចូលប្រើទិន្នន័យគណនីនេះទេ។ សូមពិនិត្យការចូលគណនី Gmail ម្ដងទៀត។'
+              );
+            } else {
+              setFirestoreSyncErrorKind('transient');
+              setApiError(
+                'មានបញ្ហាក្នុងការធ្វើសមកាលកម្មទិន្នន័យ Realtime Firestore។ ប្រព័ន្ធកំពុងព្យាយាមភ្ជាប់ឡើងវិញ។'
+              );
+            }
             setInitializing(false);
+          },
+          onRecovered: () => {
+            if (currentRun !== activeRunId) return;
+            setFirestoreSyncHalted(false);
+            setFirestoreSyncErrorKind('none');
+            setApiError('');
           },
         }, wsSubOptions);
       } catch (err) {
         if (currentRun !== activeRunId) return;
+        setDbCardHolding(false);
         setApiError(
           err instanceof Error && !err.message.startsWith('{')
             ? err.message
@@ -1243,10 +1299,18 @@ export function App() {
           path?: string | null;
         };
         const detail = String(parsed.error || '').trim();
+        const detailLower = detail.toLowerCase();
         const pathLabel = parsed.path ? ` [${parsed.path}]` : '';
         if (
-          detail.toLowerCase().includes('missing or insufficient permissions') ||
-          detail.toLowerCase().includes('permission-denied')
+          detailLower.includes('resource-exhausted') ||
+          detailLower.includes('quota exceeded') ||
+          detailLower.includes('free daily read units')
+        ) {
+          return 'កូតាប្រើប្រាស់ប្រចាំថ្ងៃរបស់ Cloud Firestore (Free Tier) បានពេញហើយ។ កូតានឹងកំណត់ឡើងវិញនៅថ្ងៃស្អែក ឬលោកអ្នកអាច Upgrade ផែនការ Firebase។';
+        }
+        if (
+          detailLower.includes('missing or insufficient permissions') ||
+          detailLower.includes('permission-denied')
         ) {
           return `គ្មានសិទ្ធិរក្សាទុកទិន្នន័យទៅកាន់ Cloud Firestore ទេ (Permission Denied${pathLabel})! សូមប្រាកដថា Firestore Security Rules ត្រូវបាន Publish រួចរាល់។`;
         }
@@ -1360,6 +1424,14 @@ export function App() {
       ) {
         return;
       }
+      const nowMs = Date.now();
+      if (!forceServer && nowMs - lastLicenseSyncAtRef.current < 4 * 60_000) {
+        return;
+      }
+      if (forceServer && nowMs - lastLicenseSyncAtRef.current < 45_000) {
+        return;
+      }
+      lastLicenseSyncAtRef.current = nowMs;
       const seqId = ++licenseSyncSeqRef.current;
       const cleanEmail = (firebaseUser.email || ws.email || `${firebaseUser.uid}@drpos.local`)
         .trim()
@@ -1422,36 +1494,33 @@ export function App() {
 
   useEffect(() => {
     if (!firebaseUser || !hasWorkspace || session?.role === 'warehouse') return;
-    // Defer initial background license check so mobile cold-boot bandwidth stays 100% free for UI
+    // Live onSnapshot handles realtime updates; periodic background sync runs every 5 min
     const bootTimer = window.setTimeout(() => {
       void revalidateLicenseInBackground(false);
-    }, 3000);
-    const onFocus = () => void revalidateLicenseInBackground(true);
+    }, 3500);
     const onOnline = () => void revalidateLicenseInBackground(true);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void revalidateLicenseInBackground(true);
+        void revalidateLicenseInBackground(false);
       }
     };
-    window.addEventListener('focus', onFocus);
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibility);
-    const interval = window.setInterval(() => void revalidateLicenseInBackground(true), 60_000);
+    const interval = window.setInterval(() => void revalidateLicenseInBackground(false), 5 * 60_000);
 
     return () => {
       window.clearTimeout(bootTimer);
-      window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibility);
       window.clearInterval(interval);
     };
   }, [firebaseUser, hasWorkspace, session?.role, adminProfilesFingerprint, revalidateLicenseInBackground]);
 
-  // Forced background license re-validation when switching to POS or Orders
+  // Background license check when switching to POS or Orders (throttled)
   useEffect(() => {
     if (!firebaseUser || !hasWorkspace || session?.role === 'warehouse') return;
     if (activePage !== 'pos' && activePage !== 'orders') return;
-    void revalidateLicenseInBackground(true);
+    void revalidateLicenseInBackground(false);
   }, [activePage, firebaseUser, hasWorkspace, session?.role, revalidateLicenseInBackground]);
 
   // Keep server warehouse mirror warm whenever workspace data updates and at least one warehouse manager exists
@@ -1721,7 +1790,13 @@ export function App() {
     if (preloadedDueScopeRef.current === scopeSig) return;
     preloadedDueScopeRef.current = scopeSig;
     const timer = window.setTimeout(() => {
-      void handleLoadPeriodOrders({ unpaidOnly: true, limit: 500 });
+      void wsSubRef.current?.loadPeriodOrders({
+        unpaidOnly: true,
+        limit: 500,
+        mongoOnly: true,
+        operatorEmail: effectiveAdminEmail || session?.operatorEmail || '',
+        staffName: session?.role === 'sale' && session?.saleName ? session.saleName.trim() : undefined,
+      });
     }, 3200);
     return () => window.clearTimeout(timer);
   }, [
@@ -1860,8 +1935,10 @@ export function App() {
 
   // Real-time Sale Presence Subscription (Strictly Master Admin ONLY)
   useEffect(() => {
-    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin) {
-      setSalePresenceList([]);
+    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin || firestoreSyncHalted) {
+      if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin) {
+        setSalePresenceList([]);
+      }
       return;
     }
     const unsub = subscribeToSalePresence(
@@ -1872,12 +1949,14 @@ export function App() {
       }
     );
     return () => unsub();
-  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin]);
+  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, firestoreSyncHalted]);
 
   // Real-time Sale Staff Activity Log Subscription (Strictly Master Admin ONLY)
   useEffect(() => {
-    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin) {
-      setSaleActivityLogs([]);
+    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin || firestoreSyncHalted) {
+      if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin) {
+        setSaleActivityLogs([]);
+      }
       setLoadingActivityLogs(false);
       return;
     }
@@ -1893,7 +1972,7 @@ export function App() {
       }
     );
     return () => unsub();
-  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin]);
+  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, firestoreSyncHalted]);
 
   const recordSaleActivity = useCallback(
     (payload: {
@@ -1929,6 +2008,7 @@ export function App() {
       if (
         !uid ||
         !hasWorkspace ||
+        firestoreSyncHalted ||
         session?.role === 'sale' ||
         session?.role === 'warehouse' ||
         deletingAccountRef.current ||
@@ -1939,16 +2019,16 @@ export function App() {
       }
 
       const nowMs = Date.now();
-      const cooldownMs = activePageRef.current === 'stock-log' ? 60_000 : 15 * 60_000;
+      const cooldownMs = 6 * 60 * 60_000;
       if (!force && nowMs - stockPurgeLastRunRef.current < cooldownMs) {
         return 0;
       }
 
       const storageKey = `drpos_stock_autopurge_v1_${uid}`;
-      if (!force && activePageRef.current !== 'stock-log') {
+      if (!force) {
         try {
           const lastSaved = Number(window.localStorage.getItem(storageKey) || '0');
-          if (Number.isFinite(lastSaved) && nowMs - lastSaved < 15 * 60_000) {
+          if (Number.isFinite(lastSaved) && nowMs - lastSaved < cooldownMs) {
             stockPurgeLastRunRef.current = lastSaved;
             return 0;
           }
@@ -1977,7 +2057,7 @@ export function App() {
         stockPurgeInFlightRef.current = false;
       }
     },
-    [firebaseUser?.uid, hasWorkspace, session?.role]
+    [firebaseUser?.uid, hasWorkspace, firestoreSyncHalted, session?.role]
   );
 
   const runActivityLogAutoPurge = useCallback(
@@ -1987,6 +2067,7 @@ export function App() {
         !uid ||
         !hasWorkspace ||
         !isMasterAdmin ||
+        firestoreSyncHalted ||
         deletingAccountRef.current ||
         auth.currentUser?.uid !== uid ||
         activityPurgeInFlightRef.current
@@ -1995,16 +2076,16 @@ export function App() {
       }
 
       const nowMs = Date.now();
-      const cooldownMs = activePageRef.current === 'dashboard' ? 60_000 : 15 * 60_000;
+      const cooldownMs = 6 * 60 * 60_000;
       if (!force && nowMs - activityPurgeLastRunRef.current < cooldownMs) {
         return 0;
       }
 
       const storageKey = `drpos_activity_autopurge_v1_${uid}`;
-      if (!force && activePageRef.current !== 'dashboard') {
+      if (!force) {
         try {
           const lastSaved = Number(window.localStorage.getItem(storageKey) || '0');
-          if (Number.isFinite(lastSaved) && nowMs - lastSaved < 15 * 60_000) {
+          if (Number.isFinite(lastSaved) && nowMs - lastSaved < cooldownMs) {
             activityPurgeLastRunRef.current = lastSaved;
             return 0;
           }
@@ -2034,14 +2115,15 @@ export function App() {
         activityPurgeInFlightRef.current = false;
       }
     },
-    [firebaseUser?.uid, hasWorkspace, isMasterAdmin]
+    [firebaseUser?.uid, hasWorkspace, isMasterAdmin, firestoreSyncHalted]
   );
 
-  // Automatic 30-day cleanup scheduler for Stock Logs (deferred on mount, on Stock Log page visit, and every 6 hours)
+  // Automatic 30-day cleanup scheduler for Stock Logs (deferred on mount with 6h persistent cooldown)
   useEffect(() => {
     if (
       !firebaseUser?.uid ||
       !hasWorkspace ||
+      firestoreSyncHalted ||
       session?.role === 'sale' ||
       session?.role === 'warehouse'
     ) {
@@ -2057,11 +2139,11 @@ export function App() {
       window.clearTimeout(bootTimer);
       window.clearInterval(timer);
     };
-  }, [firebaseUser?.uid, hasWorkspace, session?.role, activePage, runStockLogAutoPurge]);
+  }, [firebaseUser?.uid, hasWorkspace, firestoreSyncHalted, session?.role, runStockLogAutoPurge]);
 
-  // Automatic 30-day cleanup scheduler for Sale Activity Logs (deferred on mount, Master Admin Dashboard + every 6 hours)
+  // Automatic 30-day cleanup scheduler for Sale Activity Logs (deferred on mount with 6h persistent cooldown)
   useEffect(() => {
-    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin) {
+    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin || firestoreSyncHalted) {
       return;
     }
     const bootTimer = window.setTimeout(() => {
@@ -2074,7 +2156,7 @@ export function App() {
       window.clearTimeout(bootTimer);
       window.clearInterval(timer);
     };
-  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, activePage, runActivityLogAutoPurge]);
+  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, firestoreSyncHalted, runActivityLogAutoPurge]);
 
   // Strict Multi-Admin Isolation across ALL pages:
   // Admin 1 (Master) and Sub-Admins 2, 3... see ONLY their own Orders, Products, Staff,
@@ -2250,7 +2332,10 @@ export function App() {
   const activePageDbDeps = PAGE_DB_DEPS[activePage] || [];
   const activePageLoadedCount = activePageDbDeps.filter((k) => collectionsLoaded[k]).length;
   const isActivePageDbFetching =
-    activePageDbDeps.length > 0 && activePageLoadedCount < activePageDbDeps.length;
+    !firestoreSyncHalted &&
+    !apiError &&
+    activePageDbDeps.length > 0 &&
+    activePageLoadedCount < activePageDbDeps.length;
   const activePageDbTarget =
     activePageDbDeps.length > 0
       ? Math.min(94, Math.round(28 + (activePageLoadedCount / activePageDbDeps.length) * 64))
@@ -2259,8 +2344,10 @@ export function App() {
   useEffect(() => {
     if (!usedBootCache && isActivePageDbFetching) {
       setDbCardHolding(true);
+    } else if (firestoreSyncHalted || apiError) {
+      setDbCardHolding(false);
     }
-  }, [usedBootCache, isActivePageDbFetching]);
+  }, [usedBootCache, isActivePageDbFetching, firestoreSyncHalted, apiError]);
 
   const t = TRANSLATIONS[effectiveLanguage] || TRANSLATIONS.kh;
 
@@ -2704,16 +2791,47 @@ export function App() {
       {apiError && (
         <div
           role="alert"
-          className="mx-3 sm:mx-6 mt-3 sm:mt-4 flex items-center justify-between gap-2 rounded-control border border-danger/40 bg-danger/10 px-3.5 sm:px-4 py-2.5 text-xs sm:text-sm text-danger"
+          className="mx-3 sm:mx-6 mt-3 sm:mt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-control border border-danger/40 bg-danger/10 px-3.5 sm:px-4 py-2.5 text-xs sm:text-sm text-danger"
         >
-          <span>{apiError}</span>
-          <button
-            type="button"
-            onClick={() => setApiError('')}
-            className="min-h-9 px-2 text-xs font-semibold cursor-pointer shrink-0"
-          >
-            {t.common.close}
-          </button>
+          <div className="min-w-0 space-y-1">
+            <span className="block">{apiError}</span>
+            {firestoreSyncErrorKind === 'quota' && (
+              <a
+                href="https://console.firebase.google.com/project/device-streaming-82b54df4/firestore/databases/ai-studio-drpos-9cabd018-5fb5-407d-9beb-49c30ba87234/data?openUpgradeDialog=true"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-block text-xs font-semibold underline hover:opacity-80"
+              >
+                បើក Firebase Console ដើម្បីពិនិត្យ ឬ Upgrade ផែនការ Firestore →
+              </a>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {firestoreSyncErrorKind !== 'none' && wsSubRef.current?.retry && (
+              <button
+                type="button"
+                onClick={() => {
+                  setApiError('');
+                  setFirestoreSyncHalted(false);
+                  setFirestoreSyncErrorKind('none');
+                  wsSubRef.current?.retry?.();
+                }}
+                className="min-h-9 rounded-control border border-danger/35 bg-surface px-2.5 text-xs font-semibold text-danger hover:bg-danger/10 cursor-pointer"
+              >
+                ព្យាយាមម្ដងទៀត
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setApiError('');
+                setFirestoreSyncErrorKind('none');
+              }}
+              className="min-h-9 px-2 text-xs font-semibold cursor-pointer shrink-0"
+            >
+              {t.common.close}
+            </button>
+          </div>
         </div>
       )}
     </>

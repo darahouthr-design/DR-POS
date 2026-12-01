@@ -689,43 +689,9 @@ export async function syncWorkspaceLicenseWithServer(
     return null;
   };
 
-  if (forceServer && cleanEmail && cleanEmail.includes('@')) {
-    const [apiSettled, vaultSettled] = await Promise.allSettled([
-      fetchFromServerApi(),
-      fetchClientVault(true),
-    ]);
-    const apiRes = apiSettled.status === 'fulfilled' ? apiSettled.value : null;
-    const directVault = vaultSettled.status === 'fulfilled' ? vaultSettled.value : null;
-    const directRec = directVault?.masterAdmins[cleanEmail];
-    const directLicense: WorkspaceLicense | undefined = directRec
-      ? {
-          trialStartedAt: directRec.trialStartedAt,
-          expireAt: directRec.expireAt,
-          planType: directRec.planType,
-          telegramUrl: directVault?.telegramUrl || DEFAULT_TELEGRAM_URL,
-          developerUpdatedAt: directRec.developerUpdatedAt || '',
-        }
-      : undefined;
-
-    if (apiRes) {
-      const chosen = pickNewerLicenseCandidate(apiRes.license, directLicense);
-      if (chosen) {
-        const shouldUpdateFirestore =
-          !payload.license ||
-          payload.license.expireAt !== chosen.expireAt ||
-          payload.license.telegramUrl !== chosen.telegramUrl ||
-          payload.license.planType !== chosen.planType ||
-          payload.license.developerUpdatedAt !== chosen.developerUpdatedAt;
-        return {
-          license: chosen,
-          shouldUpdateFirestore,
-          telegramUrl: chosen.telegramUrl || DEFAULT_TELEGRAM_URL,
-        };
-      }
-    }
-  } else {
-    const apiRes = await fetchFromServerApi();
-    if (apiRes) return apiRes;
+  const apiRes = await fetchFromServerApi();
+  if (apiRes) {
+    return apiRes;
   }
 
   try {

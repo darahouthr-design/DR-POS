@@ -554,53 +554,99 @@ export function mergeVaultStates(
   };
 }
 
-async function fetchVaultFromFirestore(): Promise<LoadedVault | null> {
-  const cfg = getFirebaseConfig();
-  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-    cfg.projectId
-  )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/developerVault/${encodeURIComponent(
-    VAULT_DOC_ID
-  )}?key=${encodeURIComponent(cfg.apiKey)}`;
+const VAULT_READ_CACHE_TTL_MS = 15_000;
+const VAULT_QUOTA_COOLDOWN_MS = 60_000;
+let cachedVaultSnapshot: { loaded: LoadedVault; fetchedAt: number } | null = null;
+let inflightVaultFetch: Promise<LoadedVault | null> | null = null;
+let firestoreQuotaCooldownUntil = 0;
 
-  try {
-    const res = await fetch(url, { method: 'GET', headers: { 'Cache-Control': 'no-cache, no-store' } });
-    if (res.status === 404) {
-      const seedState = memoryFallbackVault
-        ? { ...memoryFallbackVault }
-        : createDefaultVaultState();
-      return { state: seedState, exists: false };
+function invalidateVaultReadCache(): void {
+  cachedVaultSnapshot = null;
+}
+
+async function fetchVaultFromFirestore(options?: { bypassCache?: boolean }): Promise<LoadedVault | null> {
+  const bypassCache = Boolean(options?.bypassCache);
+  const now = Date.now();
+
+  if (!bypassCache) {
+    if (cachedVaultSnapshot && now - cachedVaultSnapshot.fetchedAt < VAULT_READ_CACHE_TTL_MS) {
+      return cachedVaultSnapshot.loaded;
     }
-    if (!res.ok) {
+    if (now < firestoreQuotaCooldownUntil && memoryFallbackVault) {
+      return { state: memoryFallbackVault, exists: true };
+    }
+    if (inflightVaultFetch) {
+      return inflightVaultFetch;
+    }
+  }
+
+  const runFetch = async (): Promise<LoadedVault | null> => {
+    const cfg = getFirebaseConfig();
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId
+    )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/developerVault/${encodeURIComponent(
+      VAULT_DOC_ID
+    )}?key=${encodeURIComponent(cfg.apiKey)}`;
+
+    try {
+      const res = await fetch(url, { method: 'GET', headers: { 'Cache-Control': 'no-cache, no-store' } });
+      if (res.status === 429) {
+        firestoreQuotaCooldownUntil = Date.now() + VAULT_QUOTA_COOLDOWN_MS;
+        return memoryFallbackVault ? { state: memoryFallbackVault, exists: true } : null;
+      }
+      if (res.status === 404) {
+        const seedState = memoryFallbackVault
+          ? { ...memoryFallbackVault }
+          : createDefaultVaultState();
+        const loaded: LoadedVault = { state: seedState, exists: false };
+        cachedVaultSnapshot = { loaded, fetchedAt: Date.now() };
+        return loaded;
+      }
+      if (!res.ok) {
+        return null;
+      }
+      const json = (await res.json()) as {
+        fields?: Record<string, FirestoreRestValue>;
+        updateTime?: string;
+      };
+      const fields = json.fields || {};
+      const state: DeveloperVaultState = {
+        telegramUrl: fields.telegramUrl?.stringValue || DEFAULT_TELEGRAM_URL,
+        masterAdmins: decodeMasterAdmins(fields.masterAdmins),
+        subAdminEmails: decodeSubAdminEmails(fields.subAdminEmails),
+        warehouseEmails: decodeWarehouseEmails(fields.warehouseEmails, fields.subAdminEmails),
+        otpChallenges: decodeOtpChallenges(fields.otpChallenges),
+        updatedAt: fields.updatedAt?.stringValue || '',
+      };
+      let loaded: LoadedVault;
+      if (fields.vaultId) {
+        memoryFallbackVault = state;
+        loaded = { state, exists: true, updateTime: json.updateTime };
+      } else {
+        memoryFallbackVault = memoryFallbackVault
+          ? mergeVaultStates(memoryFallbackVault, state)
+          : state;
+        loaded = {
+          state: memoryFallbackVault || state,
+          exists: true,
+          updateTime: json.updateTime,
+        };
+      }
+      cachedVaultSnapshot = { loaded, fetchedAt: Date.now() };
+      return loaded;
+    } catch {
       return null;
     }
-    const json = (await res.json()) as {
-      fields?: Record<string, FirestoreRestValue>;
-      updateTime?: string;
-    };
-    const fields = json.fields || {};
-    const state: DeveloperVaultState = {
-      telegramUrl: fields.telegramUrl?.stringValue || DEFAULT_TELEGRAM_URL,
-      masterAdmins: decodeMasterAdmins(fields.masterAdmins),
-      subAdminEmails: decodeSubAdminEmails(fields.subAdminEmails),
-      warehouseEmails: decodeWarehouseEmails(fields.warehouseEmails, fields.subAdminEmails),
-      otpChallenges: decodeOtpChallenges(fields.otpChallenges),
-      updatedAt: fields.updatedAt?.stringValue || '',
-    };
-    if (fields.vaultId) {
-      memoryFallbackVault = state;
-      return { state, exists: true, updateTime: json.updateTime };
-    }
-    memoryFallbackVault = memoryFallbackVault
-      ? mergeVaultStates(memoryFallbackVault, state)
-      : state;
-    return {
-      state: memoryFallbackVault || state,
-      exists: true,
-      updateTime: json.updateTime,
-    };
-  } catch {
-    return null;
+  };
+
+  if (bypassCache) {
+    return runFetch();
   }
+
+  inflightVaultFetch = runFetch().finally(() => {
+    inflightVaultFetch = null;
+  });
+  return inflightVaultFetch;
 }
 
 async function commitVaultToFirestore(
@@ -711,11 +757,13 @@ async function commitVaultToFirestore(
     });
     if (res.ok) {
       memoryFallbackVault = state;
+      invalidateVaultReadCache();
       return 'ok';
     }
     if (res.status === 409 || res.status === 400) {
       const txt = await res.text().catch(() => '');
       if (txt.includes('FAILED_PRECONDITION') || txt.includes('ALREADY_EXISTS') || res.status === 409) {
+        invalidateVaultReadCache();
         return 'conflict';
       }
     }
@@ -747,7 +795,7 @@ export async function mutateVaultState<T>(
 ): Promise<{ value: T; persistedToCloud: boolean }> {
   const MAX_RETRIES = 5;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    const remote = await fetchVaultFromFirestore();
+    const remote = await fetchVaultFromFirestore({ bypassCache: true });
     if (!remote) break;
 
     const working: DeveloperVaultState = {

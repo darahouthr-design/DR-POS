@@ -325,10 +325,12 @@ export interface LoadPeriodOrdersParams {
   operatorEmail?: string;
   staffName?: string;
   limit?: number;
+  mongoOnly?: boolean;
 }
 
 export interface WorkspaceSubscription {
   unsubscribe: () => void;
+  retry?: () => void;
   loadMoreOrders: () => Promise<boolean>;
   loadMoreStockLogs: () => Promise<boolean>;
   loadPeriodOrders: (params: LoadPeriodOrdersParams) => Promise<Order[]>;
@@ -707,6 +709,22 @@ function isFailedPreconditionError(err: unknown): boolean {
   );
 }
 
+function isNonRetryableFirestoreError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    code === 'permission-denied' ||
+    code === 'unauthenticated' ||
+    code === 'invalid-argument' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('free daily read units') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('permission-denied')
+  );
+}
+
 export interface WorkspaceCollectionReadiness {
   products: boolean;
   orders: boolean;
@@ -731,6 +749,7 @@ export function subscribeToWorkspace(
     }) => void;
     onDeleted: () => void;
     onError: (err: Error) => void;
+    onRecovered?: () => void;
   },
   options?: {
     isWarehouseViewer?: boolean;
@@ -812,7 +831,7 @@ export function subscribeToWorkspace(
   let initialDeltaTimerId: number | null = null;
 
   const runFullHistoricalArchiveToMongo = async () => {
-    if (isWarehouseViewer || disposed || typeof window === 'undefined') return;
+    if (isWarehouseViewer || disposed || nonRetryableHalted || typeof window === 'undefined') return;
     const backfillKey = `drpos_mongo_full_backfill_v2_${uid}`;
     try {
       if (window.localStorage.getItem(backfillKey) === '1') return;
@@ -821,7 +840,7 @@ export function subscribeToWorkspace(
     }
 
     const available = await ensureMongoAvailable();
-    if (!available || disposed) return;
+    if (!available || disposed || nonRetryableHalted) return;
 
     if (!liveOrdersTailDoc || liveOrders.length < ORDERS_PAGE_SIZE) {
       try {
@@ -836,7 +855,7 @@ export function subscribeToWorkspace(
     const ordersCol = collection(db, 'workspaces', uid, 'orders');
     let completedAll = false;
 
-    for (let page = 0; page < 50 && cursor && !disposed; page++) {
+    for (let page = 0; page < 50 && cursor && !disposed && !nonRetryableHalted; page++) {
       try {
         const nextQuery: Query<DocumentData> = ordersOrderedQuerySupported
           ? query(
@@ -848,7 +867,7 @@ export function subscribeToWorkspace(
             )
           : query(ordersCol, where('ownerUid', '==', uid), startAfter(cursor), limit(100));
         const snap = await getDocs(nextQuery);
-        if (disposed) return;
+        if (disposed || nonRetryableHalted) return;
         if (snap.empty) {
           completedAll = true;
           break;
@@ -881,14 +900,14 @@ export function subscribeToWorkspace(
   };
 
   const triggerMongoBackfillIfReady = () => {
-    if (isWarehouseViewer || didTriggerMongoBackfill || disposed) return;
+    if (isWarehouseViewer || didTriggerMongoBackfill || disposed || nonRetryableHalted) return;
     if (liveOrders.length === 0 && liveStockLogs.length === 0) return;
     didTriggerMongoBackfill = true;
     // Defer initial MongoDB backfill so mobile startup bandwidth goes 100% to Firestore UI boot
     if (typeof window !== 'undefined') {
       backfillTimerId = window.setTimeout(() => {
         backfillTimerId = null;
-        if (!disposed) {
+        if (!disposed && !nonRetryableHalted) {
           backfillWorkspaceToMongoOnce(uid, liveOrders, liveStockLogs);
           void runFullHistoricalArchiveToMongo();
         }
@@ -1212,75 +1231,171 @@ export function subscribeToWorkspace(
     };
   }
 
-  const unsubRoot = onSnapshot(
-    doc(db, 'workspaces', uid),
-    { includeMetadataChanges: true },
-    (snap) => {
-      if (!snap.exists()) {
-        if (rootReady) {
-          callbacks.onDeleted();
-        } else if (!isWarehouseViewer && !snap.metadata.fromCache && !autoSeedTriggered) {
-          autoSeedTriggered = true;
-          void seedWorkspaceIfNeeded(uid, email, displayName).catch((err) => {
-            if (!disposed) {
-              callbacks.onError(err instanceof Error ? err : new Error(String(err)));
-            }
-          });
-        }
-        return;
-      }
-      rootFromCache = Boolean(snap.metadata.fromCache);
-      const d = snap.data();
-      currentEmail = String(d.ownerEmail || email).toLowerCase();
-      const rawSettings = (d.settings || {}) as Record<string, unknown>;
-      currentSettings = unpackSettingsFromFirestore(rawSettings, currentEmail, displayName);
-      if (d.license && typeof d.license === 'object') {
-        docLicense = {
-          trialStartedAt: String(d.license.trialStartedAt || ''),
-          expireAt: String(d.license.expireAt || ''),
-          planType: d.license.planType === 'paid' ? 'paid' : 'trial',
-          telegramUrl: String(d.license.telegramUrl || DEFAULT_TELEGRAM_URL),
-          developerUpdatedAt: String(d.license.developerUpdatedAt || ''),
-        };
-      } else {
-        docLicense = undefined;
-      }
-      rootReady = true;
-      if (!isWarehouseViewer && !legacyCleanupTriggered && !rootFromCache) {
-        legacyCleanupTriggered = true;
-        void cleanupLegacySampleDataIfNeeded(uid, d, db).catch(() => {});
-      }
-      syncEffectiveLicenseToWorkspaceDoc();
-      emit();
-    },
-    (err) => {
-      try {
-        handleFirestoreError(err, OperationType.GET, wsPath);
-      } catch (wrapped) {
-        callbacks.onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-      }
-    }
-  );
+  let syncErrorReported = false;
+  let nonRetryableHalted = false;
+  const retryTimers = new Map<string, number>();
+  const retryAttempts = new Map<string, number>();
+  const listenerReattachers = new Map<string, () => void>();
 
-  const unsubDeveloperVault = subscribeToDeveloperVault(
-    (nextVault) => {
-      if (disposed) return;
-      vaultData = nextVault;
-      syncEffectiveLicenseToWorkspaceDoc();
-      emit();
-    },
-    () => {
-      // Non-fatal fallback; periodic server sync remains active
-    }
-  );
+  let unsubRoot: Unsubscribe = () => {};
+  let unsubDeveloperVault: Unsubscribe = () => {};
+  let unsubProducts: Unsubscribe = () => {};
+  let unsubOrders: Unsubscribe = () => {};
+  let unsubStaff: Unsubscribe = () => {};
+  let unsubPrices: Unsubscribe = () => {};
+  let unsubStockLogs: Unsubscribe = () => {};
+  let unsubProblems: Unsubscribe = () => {};
 
-  const subError = (subPath: string) => (err: unknown) => {
-    try {
-      handleFirestoreError(err, OperationType.LIST, subPath);
-    } catch (wrapped) {
-      callbacks.onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+  const detachAllListeners = () => {
+    unsubRoot();
+    unsubDeveloperVault();
+    unsubProducts();
+    unsubOrders();
+    unsubStaff();
+    unsubPrices();
+    unsubStockLogs();
+    unsubProblems();
+  };
+
+  const clearRetryTimer = (key: string) => {
+    const tid = retryTimers.get(key);
+    if (tid !== undefined && typeof window !== 'undefined') {
+      window.clearTimeout(tid);
+    }
+    retryTimers.delete(key);
+  };
+
+  const clearAllRetryTimers = () => {
+    for (const key of Array.from(retryTimers.keys())) {
+      clearRetryTimer(key);
     }
   };
+
+  const markListenerHealthy = (key: string, fromServerSnapshot = true) => {
+    clearRetryTimer(key);
+    retryAttempts.delete(key);
+    if (fromServerSnapshot && syncErrorReported && !nonRetryableHalted) {
+      syncErrorReported = false;
+      callbacks.onRecovered?.();
+    }
+  };
+
+  const handleListenerFailure = (
+    key: string,
+    op: OperationType,
+    path: string,
+    err: unknown,
+    reattach: () => void
+  ) => {
+    if (disposed || nonRetryableHalted) return;
+    listenerReattachers.set(key, reattach);
+    let wrappedErr: Error;
+    try {
+      handleFirestoreError(err, op, path);
+      wrappedErr = new Error(String(err));
+    } catch (wrapped) {
+      wrappedErr = wrapped instanceof Error ? wrapped : new Error(String(wrapped));
+    }
+
+    if (isNonRetryableFirestoreError(err)) {
+      nonRetryableHalted = true;
+      syncErrorReported = true;
+      clearAllRetryTimers();
+      detachAllListeners();
+      callbacks.onError(wrappedErr);
+      return;
+    }
+
+    const attempt = retryAttempts.get(key) || 0;
+    if (attempt < 4 && typeof window !== 'undefined') {
+      retryAttempts.set(key, attempt + 1);
+      clearRetryTimer(key);
+      const delayMs = Math.min(25_000, 2200 * Math.pow(2, attempt));
+      const tid = window.setTimeout(() => {
+        retryTimers.delete(key);
+        if (!disposed && !nonRetryableHalted) {
+          reattach();
+        }
+      }, delayMs);
+      retryTimers.set(key, tid);
+    }
+
+    if (!syncErrorReported || attempt >= 1) {
+      syncErrorReported = true;
+      callbacks.onError(wrappedErr);
+    }
+  };
+
+  const attachRootListener = () => {
+    if (disposed || nonRetryableHalted) return;
+    unsubRoot();
+    unsubRoot = onSnapshot(
+      doc(db, 'workspaces', uid),
+      { includeMetadataChanges: true },
+      (snap) => {
+        if (!snap.exists()) {
+          if (rootReady) {
+            callbacks.onDeleted();
+          } else if (!isWarehouseViewer && !snap.metadata.fromCache && !autoSeedTriggered) {
+            autoSeedTriggered = true;
+            void seedWorkspaceIfNeeded(uid, email, displayName).catch((err) => {
+              if (!disposed) {
+                callbacks.onError(err instanceof Error ? err : new Error(String(err)));
+              }
+            });
+          }
+          return;
+        }
+        rootFromCache = Boolean(snap.metadata.fromCache);
+        markListenerHealthy('root', !rootFromCache);
+        const d = snap.data();
+        currentEmail = String(d.ownerEmail || email).toLowerCase();
+        const rawSettings = (d.settings || {}) as Record<string, unknown>;
+        currentSettings = unpackSettingsFromFirestore(rawSettings, currentEmail, displayName);
+        if (d.license && typeof d.license === 'object') {
+          docLicense = {
+            trialStartedAt: String(d.license.trialStartedAt || ''),
+            expireAt: String(d.license.expireAt || ''),
+            planType: d.license.planType === 'paid' ? 'paid' : 'trial',
+            telegramUrl: String(d.license.telegramUrl || DEFAULT_TELEGRAM_URL),
+            developerUpdatedAt: String(d.license.developerUpdatedAt || ''),
+          };
+        } else {
+          docLicense = undefined;
+        }
+        rootReady = true;
+        if (!isWarehouseViewer && !legacyCleanupTriggered && !rootFromCache) {
+          legacyCleanupTriggered = true;
+          void cleanupLegacySampleDataIfNeeded(uid, d, db).catch(() => {});
+        }
+        syncEffectiveLicenseToWorkspaceDoc();
+        emit();
+      },
+      (err) => {
+        handleListenerFailure('root', OperationType.GET, wsPath, err, attachRootListener);
+      }
+    );
+  };
+  listenerReattachers.set('root', attachRootListener);
+  attachRootListener();
+
+  const attachDeveloperVaultListener = () => {
+    if (disposed || nonRetryableHalted) return;
+    unsubDeveloperVault();
+    unsubDeveloperVault = subscribeToDeveloperVault(
+      (nextVault) => {
+        if (disposed || nonRetryableHalted) return;
+        vaultData = nextVault;
+        syncEffectiveLicenseToWorkspaceDoc();
+        emit();
+      },
+      () => {
+        // Non-fatal fallback; periodic server sync remains active
+      }
+    );
+  };
+  listenerReattachers.set('developerVault', attachDeveloperVaultListener);
+  attachDeveloperVaultListener();
 
   const productsCol = collection(db, 'workspaces', uid, 'products');
   const productsQuery = isWarehouseViewer
@@ -1291,19 +1406,34 @@ export function subscribeToWorkspace(
       )
     : query(productsCol, where('ownerUid', '==', uid));
 
-  const unsubProducts = onSnapshot(
-    productsQuery,
-    (snap) => {
-      products = snap.docs.map((d) => stripProduct(d.data()));
-      initialProductsLoaded = true;
-      productsDirty = true;
-      emit();
-    },
-    subError(`${wsPath}/products`)
-  );
+  const attachProductsListener = () => {
+    if (disposed || nonRetryableHalted) return;
+    unsubProducts();
+    unsubProducts = onSnapshot(
+      productsQuery,
+      (snap) => {
+        markListenerHealthy('products', !snap.metadata.fromCache);
+        products = snap.docs.map((d) => stripProduct(d.data()));
+        initialProductsLoaded = true;
+        productsDirty = true;
+        emit();
+      },
+      (err) => {
+        handleListenerFailure(
+          'products',
+          OperationType.LIST,
+          `${wsPath}/products`,
+          err,
+          attachProductsListener
+        );
+      }
+    );
+  };
+  listenerReattachers.set('products', attachProductsListener);
+  attachProductsListener();
 
-  let unsubOrders: Unsubscribe = () => {};
   const attachOrdersListener = (withOrderBy: boolean) => {
+    if (disposed || nonRetryableHalted) return;
     unsubOrders();
     ordersOrderedQuerySupported = withOrderBy;
     const ordersCol = collection(db, 'workspaces', uid, 'orders');
@@ -1334,6 +1464,7 @@ export function subscribeToWorkspace(
     unsubOrders = onSnapshot(
       ordersQuery,
       (snap) => {
+        markListenerHealthy('orders', !snap.metadata.fromCache);
         const nextOrders = snap.docs.map((d) => stripOrder(d.data()));
         const nextOrderIdSet = new Set(nextOrders.map((o) => o.id));
         const tailCreatedAt =
@@ -1366,7 +1497,7 @@ export function subscribeToWorkspace(
           }
         }
 
-        if (windowShiftedCandidates.length > 0) {
+        if (windowShiftedCandidates.length > 0 && !nonRetryableHalted) {
           const existingOlder = new Set(olderOrders.map((o) => o.id));
           const toPreserve = windowShiftedCandidates.filter(
             (o) => o.id && !deletedOrderIds.has(o.id) && !nextOrderIdSet.has(o.id) && !existingOlder.has(o.id)
@@ -1376,10 +1507,10 @@ export function subscribeToWorkspace(
           }
           // Verify asynchronously whether shifted-out docs actually still exist on Firestore server
           for (const candidate of windowShiftedCandidates) {
-            if (!candidate.id) continue;
+            if (!candidate.id || disposed || nonRetryableHalted) continue;
             void getDocFromServer(doc(db, 'workspaces', uid, 'orders', candidate.id))
               .then((serverSnap) => {
-                if (disposed) return;
+                if (disposed || nonRetryableHalted) return;
                 if (!serverSnap.exists()) {
                   evictOrders([candidate.id]);
                   if (!isWarehouseViewer) {
@@ -1430,45 +1561,77 @@ export function subscribeToWorkspace(
         emit(newlyArrived);
       },
       (err) => {
-        if (withOrderBy && isFailedPreconditionError(err) && !disposed) {
+        if (withOrderBy && isFailedPreconditionError(err) && !disposed && !nonRetryableHalted) {
           attachOrdersListener(false);
           return;
         }
-        subError(`${wsPath}/orders`)(err);
+        handleListenerFailure('orders', OperationType.LIST, `${wsPath}/orders`, err, () =>
+          attachOrdersListener(ordersOrderedQuerySupported)
+        );
       }
     );
   };
+  listenerReattachers.set('orders', () => attachOrdersListener(ordersOrderedQuerySupported));
   attachOrdersListener(true);
 
-  const unsubStaff: Unsubscribe = isWarehouseViewer
-    ? () => {}
-    : onSnapshot(
-        query(collection(db, 'workspaces', uid, 'staff'), where('ownerUid', '==', uid)),
-        (snap) => {
-          staff = snap.docs.map((d) => stripStaff(d.data()));
-          initialStaffLoaded = true;
-          staffDirty = true;
-          emit();
-        },
-        subError(`${wsPath}/staff`)
-      );
+  const attachStaffListener = () => {
+    if (isWarehouseViewer || disposed || nonRetryableHalted) return;
+    unsubStaff();
+    unsubStaff = onSnapshot(
+      query(collection(db, 'workspaces', uid, 'staff'), where('ownerUid', '==', uid)),
+      (snap) => {
+        markListenerHealthy('staff', !snap.metadata.fromCache);
+        staff = snap.docs.map((d) => stripStaff(d.data()));
+        initialStaffLoaded = true;
+        staffDirty = true;
+        emit();
+      },
+      (err) => {
+        handleListenerFailure(
+          'staff',
+          OperationType.LIST,
+          `${wsPath}/staff`,
+          err,
+          attachStaffListener
+        );
+      }
+    );
+  };
+  if (!isWarehouseViewer) {
+    listenerReattachers.set('staff', attachStaffListener);
+    attachStaffListener();
+  }
 
-  const unsubPrices: Unsubscribe = isWarehouseViewer
-    ? () => {}
-    : onSnapshot(
-        query(collection(db, 'workspaces', uid, 'priceRecords'), where('ownerUid', '==', uid)),
-        (snap) => {
-          priceRecords = snap.docs.map((d) => stripPriceRecord(d.data()));
-          initialPricesLoaded = true;
-          pricesDirty = true;
-          emit();
-        },
-        subError(`${wsPath}/priceRecords`)
-      );
+  const attachPricesListener = () => {
+    if (isWarehouseViewer || disposed || nonRetryableHalted) return;
+    unsubPrices();
+    unsubPrices = onSnapshot(
+      query(collection(db, 'workspaces', uid, 'priceRecords'), where('ownerUid', '==', uid)),
+      (snap) => {
+        markListenerHealthy('priceRecords', !snap.metadata.fromCache);
+        priceRecords = snap.docs.map((d) => stripPriceRecord(d.data()));
+        initialPricesLoaded = true;
+        pricesDirty = true;
+        emit();
+      },
+      (err) => {
+        handleListenerFailure(
+          'priceRecords',
+          OperationType.LIST,
+          `${wsPath}/priceRecords`,
+          err,
+          attachPricesListener
+        );
+      }
+    );
+  };
+  if (!isWarehouseViewer) {
+    listenerReattachers.set('priceRecords', attachPricesListener);
+    attachPricesListener();
+  }
 
-  let unsubStockLogs: Unsubscribe = () => {};
   const attachStockLogsListener = (withOrderBy: boolean) => {
-    if (isWarehouseViewer) return;
+    if (isWarehouseViewer || disposed || nonRetryableHalted) return;
     unsubStockLogs();
     stockLogsOrderedQuerySupported = withOrderBy;
     const stockLogsCol = collection(db, 'workspaces', uid, 'stockLogs');
@@ -1484,6 +1647,7 @@ export function subscribeToWorkspace(
     unsubStockLogs = onSnapshot(
       stockLogsQuery,
       (snap) => {
+        markListenerHealthy('stockLogs', !snap.metadata.fromCache);
         const nextLogs = snap.docs.map((d) => stripStockLog(d.data()));
         const nextLogIdSet = new Set(nextLogs.map((l) => l.id));
         const tailCreatedAt = nextLogs.length > 0 ? nextLogs[nextLogs.length - 1].createdAt : '';
@@ -1515,7 +1679,7 @@ export function subscribeToWorkspace(
           }
         }
 
-        if (windowShiftedLogs.length > 0) {
+        if (windowShiftedLogs.length > 0 && !nonRetryableHalted) {
           const existingOlder = new Set(olderStockLogs.map((l) => l.id));
           const toPreserve = windowShiftedLogs.filter(
             (l) => l.id && !deletedStockLogIds.has(l.id) && !nextLogIdSet.has(l.id) && !existingOlder.has(l.id)
@@ -1524,10 +1688,10 @@ export function subscribeToWorkspace(
             olderStockLogs = [...toPreserve, ...olderStockLogs];
           }
           for (const candidate of windowShiftedLogs) {
-            if (!candidate.id) continue;
+            if (!candidate.id || disposed || nonRetryableHalted) continue;
             void getDocFromServer(doc(db, 'workspaces', uid, 'stockLogs', candidate.id))
               .then((serverSnap) => {
-                if (disposed) return;
+                if (disposed || nonRetryableHalted) return;
                 if (!serverSnap.exists()) {
                   deletedStockLogIds.add(candidate.id);
                   olderStockLogs = olderStockLogs.filter((l) => l.id !== candidate.id);
@@ -1565,28 +1729,50 @@ export function subscribeToWorkspace(
         emit();
       },
       (err) => {
-        if (withOrderBy && isFailedPreconditionError(err) && !disposed) {
+        if (withOrderBy && isFailedPreconditionError(err) && !disposed && !nonRetryableHalted) {
           attachStockLogsListener(false);
           return;
         }
-        subError(`${wsPath}/stockLogs`)(err);
+        handleListenerFailure('stockLogs', OperationType.LIST, `${wsPath}/stockLogs`, err, () =>
+          attachStockLogsListener(stockLogsOrderedQuerySupported)
+        );
       }
     );
   };
-  attachStockLogsListener(true);
+  if (!isWarehouseViewer) {
+    listenerReattachers.set('stockLogs', () =>
+      attachStockLogsListener(stockLogsOrderedQuerySupported)
+    );
+    attachStockLogsListener(true);
+  }
 
-  const unsubProblems: Unsubscribe = isWarehouseViewer
-    ? () => {}
-    : onSnapshot(
-        query(collection(db, 'workspaces', uid, 'problemCustomers'), where('ownerUid', '==', uid)),
-        (snap) => {
-          problemCustomers = snap.docs.map((d) => stripProblemCustomer(d.data()));
-          initialProblemsLoaded = true;
-          problemsDirty = true;
-          emit();
-        },
-        subError(`${wsPath}/problemCustomers`)
-      );
+  const attachProblemsListener = () => {
+    if (isWarehouseViewer || disposed || nonRetryableHalted) return;
+    unsubProblems();
+    unsubProblems = onSnapshot(
+      query(collection(db, 'workspaces', uid, 'problemCustomers'), where('ownerUid', '==', uid)),
+      (snap) => {
+        markListenerHealthy('problemCustomers', !snap.metadata.fromCache);
+        problemCustomers = snap.docs.map((d) => stripProblemCustomer(d.data()));
+        initialProblemsLoaded = true;
+        problemsDirty = true;
+        emit();
+      },
+      (err) => {
+        handleListenerFailure(
+          'problemCustomers',
+          OperationType.LIST,
+          `${wsPath}/problemCustomers`,
+          err,
+          attachProblemsListener
+        );
+      }
+    );
+  };
+  if (!isWarehouseViewer) {
+    listenerReattachers.set('problemCustomers', attachProblemsListener);
+    attachProblemsListener();
+  }
 
   const loadMoreOrders = async (): Promise<boolean> => {
     if (disposed || loadingOrdersPage || !hasMoreOrders) return false;
@@ -1814,6 +2000,8 @@ export function subscribeToWorkspace(
     let fetched: Order[] = [];
     if (mongoRes.usedMongo) {
       fetched = mongoRes.orders;
+    } else if (params.mongoOnly) {
+      return [];
     } else {
       // Firebase-only fallback: query matching date/status range directly from Firestore
       try {
@@ -2148,9 +2336,21 @@ export function subscribeToWorkspace(
     }, 30_000);
   }
 
+  const retryListeners = () => {
+    if (disposed) return;
+    nonRetryableHalted = false;
+    syncErrorReported = false;
+    clearAllRetryTimers();
+    for (const [key, fn] of listenerReattachers.entries()) {
+      retryAttempts.delete(key);
+      fn();
+    }
+  };
+
   return {
     unsubscribe: () => {
       disposed = true;
+      clearAllRetryTimers();
       unsubLocalBroadcast();
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', onVisibleOrOnline);
@@ -2175,15 +2375,9 @@ export function subscribeToWorkspace(
           initialDeltaTimerId = null;
         }
       }
-      unsubRoot();
-      unsubDeveloperVault();
-      unsubProducts();
-      unsubOrders();
-      unsubStaff();
-      unsubPrices();
-      unsubStockLogs();
-      unsubProblems();
+      detachAllListeners();
     },
+    retry: retryListeners,
     loadMoreOrders,
     loadMoreStockLogs,
     loadPeriodOrders,
@@ -3630,7 +3824,10 @@ export function subscribeToSalePresence(
   const observedMap = new Map<string, { sig: string; observedAtMs: number }>();
   let hasInitialServerSnap = false;
 
-  return onSnapshot(
+  let unsub: Unsubscribe = () => {};
+  let disposed = false;
+
+  unsub = onSnapshot(
     q,
     (snap) => {
       const nowMs = Date.now();
@@ -3672,6 +3869,10 @@ export function subscribeToSalePresence(
       onUpdate(list);
     },
     (err) => {
+      if (isNonRetryableFirestoreError(err)) {
+        disposed = true;
+        unsub();
+      }
       if (onError) {
         try {
           handleFirestoreError(err, OperationType.LIST, path);
@@ -3681,6 +3882,10 @@ export function subscribeToSalePresence(
       }
     }
   );
+  return () => {
+    disposed = true;
+    unsub();
+  };
 }
 
 function stripSaleActivityLog(raw: Record<string, unknown>): SaleActivityLog {
@@ -3803,6 +4008,10 @@ export function subscribeToSaleActivityLogs(
           attach(false);
           return;
         }
+        if (isNonRetryableFirestoreError(err)) {
+          disposed = true;
+          unsub();
+        }
         if (onError) {
           try {
             handleFirestoreError(err, OperationType.LIST, path);
@@ -3831,8 +4040,8 @@ async function purgeExpiredSubcollectionDocsFs(
   const colRef = collection(db, 'workspaces', uid, subcollection);
   const path = `workspaces/${uid}/${subcollection}`;
   const deletedIds: string[] = [];
-  const BATCH_LIMIT = 450;
-  const MAX_ROUNDS = 10;
+  const BATCH_LIMIT = 200;
+  const MAX_ROUNDS = 5;
 
   try {
     for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -3855,7 +4064,7 @@ async function purgeExpiredSubcollectionDocsFs(
   } catch (err) {
     if (isFailedPreconditionError(err)) {
       try {
-        const snap = await getDocs(query(colRef, where('ownerUid', '==', uid)));
+        const snap = await getDocs(query(colRef, where('ownerUid', '==', uid), limit(150)));
         const expiredDocs = snap.docs.filter((d) => {
           const data = d.data() as Record<string, unknown>;
           const srvTs = data.serverCreatedAt as { toMillis?: () => number } | undefined;
@@ -3874,18 +4083,22 @@ async function purgeExpiredSubcollectionDocsFs(
         }
         return deletedIds;
       } catch (fallbackErr) {
-        try {
-          handleFirestoreError(fallbackErr, OperationType.DELETE, path);
-        } catch {
-          // Non-fatal cleanup error
+        if (!isNonRetryableFirestoreError(fallbackErr)) {
+          try {
+            handleFirestoreError(fallbackErr, OperationType.DELETE, path);
+          } catch {
+            // Non-fatal cleanup error
+          }
         }
         return deletedIds;
       }
     }
-    try {
-      handleFirestoreError(err, OperationType.DELETE, path);
-    } catch {
-      // Non-fatal cleanup error
+    if (!isNonRetryableFirestoreError(err)) {
+      try {
+        handleFirestoreError(err, OperationType.DELETE, path);
+      } catch {
+        // Non-fatal cleanup error
+      }
     }
     return deletedIds;
   }

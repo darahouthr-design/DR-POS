@@ -226,13 +226,16 @@ export interface FirestoreErrorInfo {
   };
 }
 
+let lastQuotaConsoleLogAt = 0;
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  const errMsg = error instanceof Error ? error.message : String(error);
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: errMsg,
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -248,8 +251,17 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  const serialized = JSON.stringify(errInfo);
+  const isQuotaBurst =
+    /quota limit exceeded|free daily read units|resource-exhausted/i.test(errMsg);
+  const now = Date.now();
+  if (!isQuotaBurst || now - lastQuotaConsoleLogAt >= 15_000) {
+    if (isQuotaBurst) {
+      lastQuotaConsoleLogAt = now;
+    }
+    console.error('Firestore Error: ', serialized);
+  }
+  throw new Error(serialized);
 }
 
 async function testConnection() {
