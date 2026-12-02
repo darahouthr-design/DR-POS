@@ -1249,6 +1249,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         : printPreviewOrder.mode === '80mm'
                         ? '302px'
                         : '100%',
+                    maxWidth: '100%',
+                    boxSizing: 'border-box',
                     fontFamily:
                       invoiceCopy.lang === 'kh'
                         ? '"Kantumruy Pro", "Figtree", "Noto Sans KR", sans-serif'
@@ -1256,61 +1258,61 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         ? '"Figtree", "Noto Sans KR", "Kantumruy Pro", sans-serif'
                         : '"Noto Sans KR", "Kantumruy Pro", "Figtree", sans-serif',
                   }}
-                  className="bg-white text-black p-4 rounded border border-neutral-300 text-xs space-y-2.5 font-sans"
+                  className="bg-white text-black p-4 rounded border border-neutral-300 text-xs space-y-2.5 font-sans overflow-hidden"
                 >
                   <div className="text-center border-b border-dashed border-neutral-400 pb-2">
-                    <p className="text-base font-bold tracking-tight">{invoiceCopy.headerTitle}</p>
-                    <p className="text-[11px] text-neutral-600">{invoiceCopy.headerSubtitle}</p>
+                    <p className="text-base font-bold tracking-tight break-words">{invoiceCopy.headerTitle}</p>
+                    <p className="text-[11px] text-neutral-600 break-words">{invoiceCopy.headerSubtitle}</p>
                   </div>
 
                   <div className="space-y-1 text-[11px]">
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">{invoiceCopy.orderNumberLabel}</span>
-                      <span className="font-mono">{printPreviewOrder.order.orderNumber}</span>
+                      <span className="font-semibold shrink-0">{invoiceCopy.orderNumberLabel}</span>
+                      <span className="font-mono min-w-0 break-all text-right">{printPreviewOrder.order.orderNumber}</span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">{invoiceCopy.dateTimeLabel}</span>
-                      <span>
+                      <span className="font-semibold shrink-0">{invoiceCopy.dateTimeLabel}</span>
+                      <span className="min-w-0 break-words text-right">
                         {printPreviewOrder.order.date} {printPreviewOrder.order.time}
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">{invoiceCopy.customerNameLabel}</span>
-                      <span>{printPreviewOrder.order.customerName}</span>
+                      <span className="font-semibold shrink-0">{invoiceCopy.customerNameLabel}</span>
+                      <span className="min-w-0 break-words text-right">{printPreviewOrder.order.customerName}</span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">{invoiceCopy.phoneLabel}</span>
-                      <span>{printPreviewOrder.order.customerPhone || '-'}</span>
+                      <span className="font-semibold shrink-0">{invoiceCopy.phoneLabel}</span>
+                      <span className="min-w-0 break-words text-right">{printPreviewOrder.order.customerPhone || '-'}</span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">{invoiceCopy.addressLabel}</span>
-                      <span className="text-right">{printPreviewOrder.order.customerAddress || '-'}</span>
+                      <span className="font-semibold shrink-0">{invoiceCopy.addressLabel}</span>
+                      <span className="min-w-0 break-words text-right">{printPreviewOrder.order.customerAddress || '-'}</span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">{invoiceCopy.storeGroupLabel}</span>
-                      <span className="text-right">
+                      <span className="font-semibold shrink-0">{invoiceCopy.storeGroupLabel}</span>
+                      <span className="min-w-0 break-words text-right">
                         {printPreviewOrder.order.storeName || '-'} / {printPreviewOrder.order.groupName || '-'}
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="font-semibold">{invoiceCopy.staffLabel}</span>
-                      <span>{printPreviewOrder.order.staffName || '-'}</span>
+                      <span className="font-semibold shrink-0">{invoiceCopy.staffLabel}</span>
+                      <span className="min-w-0 break-words text-right">{printPreviewOrder.order.staffName || '-'}</span>
                     </div>
                   </div>
 
                   {printPreviewOrder.mode === 'standard' && (
                     <div className="border-y border-dashed border-neutral-400 py-2 space-y-1.5 text-[11px]">
-                      <div className="flex justify-between font-bold">
-                        <span>{invoiceCopy.itemQtyHeader}</span>
-                        {!hidePrices && <span>{invoiceCopy.amountHeader}</span>}
+                      <div className="flex justify-between gap-2 font-bold">
+                        <span className="min-w-0">{invoiceCopy.itemQtyHeader}</span>
+                        {!hidePrices && <span className="shrink-0">{invoiceCopy.amountHeader}</span>}
                       </div>
                       {printPreviewOrder.order.items.map((it, idx) => (
                         <div key={idx} className="flex justify-between gap-2">
-                          <span>
+                          <span className="min-w-0 break-words">
                             {it.productName} × {it.quantity}
                           </span>
                           {!hidePrices && (
-                            <span className="tabular-nums font-medium">
+                            <span className="tabular-nums font-medium shrink-0">
                               {formatMoney(it.unitPrice * it.quantity, currency)}
                             </span>
                           )}
