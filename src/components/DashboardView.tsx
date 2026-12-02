@@ -219,7 +219,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const ordersSyncSig = useMemo(() => {
     const head = orders[0];
     const totalSum = orders.reduce((s, o) => s + o.totalAmount, 0);
-    return `${orders.length}|${head?.id || ''}|${totalSum.toFixed(2)}`;
+    const unpaidCount = orders.filter((o) => o.paymentStatus === 'unpaid').length;
+    return `${orders.length}|${head?.id || ''}|${totalSum.toFixed(2)}|${unpaidCount}`;
   }, [orders]);
 
   useEffect(() => {

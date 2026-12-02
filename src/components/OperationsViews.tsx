@@ -5,10 +5,12 @@ import { Icon3D } from './Icon3D';
 import { Button, Field, ProductImage, Surface, inputClass } from './ui';
 import { DatabaseProgressBar } from './DatabaseProgressBar';
 import {
+  cleanSaleNameDisplay,
   formatMoney,
   getCurrencyMeta,
   inputAmountToUsd,
   normalizePhone,
+  normalizeSaleKey,
   todayLocalISO,
   uploadImageToCloudinary,
   usdToInputAmount,
@@ -25,6 +27,7 @@ import type {
   PriceTier,
   ProblemCustomer,
   Product,
+  SaleProfile,
   StaffMember,
   StockLogEntry,
 } from '../types';
@@ -35,13 +38,14 @@ import type {
 export const TrackStaffView: React.FC<{
   orders: Order[];
   staff: StaffMember[];
+  saleProfiles?: SaleProfile[];
   currency: CurrencyCode;
   operatorEmail?: string;
   onLoadPeriodOrders?: (params: {
     datePrefix?: string;
     staffName?: string;
   }) => Promise<Order[]>;
-}> = ({ orders, staff, currency, onLoadPeriodOrders }) => {
+}> = ({ orders, staff, saleProfiles, currency, onLoadPeriodOrders }) => {
   const { t } = useI18n();
   const [period, setPeriod] = useState<'day' | 'month' | 'year'>('day');
   const [targetDate, setTargetDate] = useState(todayLocalISO());
@@ -76,10 +80,25 @@ export const TrackStaffView: React.FC<{
     };
   }, [period, targetDate, selectedStaff, onLoadPeriodOrders]);
 
+  const staffFilterOptions = useMemo(() => {
+    const byKey = new Map<string, string>();
+    const addName = (raw?: string) => {
+      const clean = cleanSaleNameDisplay(raw || '');
+      const key = normalizeSaleKey(clean);
+      if (!key || byKey.has(key)) return;
+      byKey.set(key, clean);
+    };
+    for (const sp of saleProfiles || []) addName(sp.name);
+    for (const st of staff) addName(st.name);
+    for (const o of orders) addName(o.staffName);
+    return Array.from(byKey.values());
+  }, [saleProfiles, staff, orders]);
+
   const filteredOrders = useMemo(() => {
     const [yyyy, mm] = targetDate.split('-');
+    const selectedKey = selectedStaff !== 'ALL' ? normalizeSaleKey(selectedStaff) : '';
     return orders.filter((o) => {
-      if (selectedStaff !== 'ALL' && o.staffName !== selectedStaff) return false;
+      if (selectedKey && normalizeSaleKey(o.staffName) !== selectedKey) return false;
       if (period === 'day') return o.date === targetDate;
       if (period === 'month') return o.date.startsWith(`${yyyy}-${mm}`);
       return o.date.startsWith(`${yyyy}-`);
@@ -93,18 +112,25 @@ export const TrackStaffView: React.FC<{
   const remainingDetails = Math.max(0, filteredOrders.length - visibleDetailsCount);
 
   const staffTotals = useMemo(() => {
-    const map = new Map<string, { name: string; count: number; total: number }>();
-    for (const st of staff) {
-      map.set(st.name, { name: st.name, count: 0, total: 0 });
+    const map = new Map<string, { key: string; name: string; count: number; total: number }>();
+    for (const name of staffFilterOptions) {
+      const key = normalizeSaleKey(name);
+      if (key && !map.has(key)) {
+        map.set(key, { key, name, count: 0, total: 0 });
+      }
     }
     for (const o of filteredOrders) {
-      const cur = map.get(o.staffName) || { name: o.staffName, count: 0, total: 0 };
+      const clean = cleanSaleNameDisplay(o.staffName || '') || '-';
+      const key = normalizeSaleKey(clean) || 'unknown';
+      const cur = map.get(key) || { key, name: clean, count: 0, total: 0 };
       cur.count += 1;
       cur.total += o.totalAmount;
-      map.set(o.staffName, cur);
+      map.set(key, cur);
     }
-    return Array.from(map.values()).sort((a, b) => b.total - a.total);
-  }, [staff, filteredOrders]);
+    return Array.from(map.values())
+      .filter((entry) => entry.count > 0 || selectedStaff === 'ALL' || normalizeSaleKey(selectedStaff) === entry.key)
+      .sort((a, b) => b.total - a.total);
+  }, [staffFilterOptions, filteredOrders, selectedStaff]);
 
   return (
     <div className="space-y-4 sm:space-y-6">
@@ -158,9 +184,9 @@ export const TrackStaffView: React.FC<{
               className={inputClass}
             >
               <option value="ALL">{t.trackStaff.allStaffOpt}</option>
-              {staff.map((s) => (
-                <option key={s.id} value={s.name}>
-                  {s.name}
+              {staffFilterOptions.map((name) => (
+                <option key={name} value={name}>
+                  {name}
                 </option>
               ))}
             </select>
@@ -320,7 +346,8 @@ export const AnalyticsView: React.FC<{
   const ordersSyncSig = useMemo(() => {
     const head = orders[0];
     const totalSum = orders.reduce((s, o) => s + o.totalAmount, 0);
-    return `${orders.length}|${head?.id || ''}|${totalSum.toFixed(2)}`;
+    const unpaidCount = orders.filter((o) => o.paymentStatus === 'unpaid').length;
+    return `${orders.length}|${head?.id || ''}|${totalSum.toFixed(2)}|${unpaidCount}`;
   }, [orders]);
 
   useEffect(() => {

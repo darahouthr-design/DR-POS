@@ -840,8 +840,8 @@ export async function runMongoSync(
   const scopeIsMaster =
     Boolean(rawDeleteOrderScope && rawDeleteOrderScope.isMasterAdmin === true) &&
     Boolean(user.email) &&
-    scopeOperatorEmail === user.email;
-  const hasValidDeleteOrderScope = Boolean(scopeOperatorEmail || scopeStaffName);
+    (!scopeOperatorEmail || scopeOperatorEmail === user.email);
+  const hasValidDeleteOrderScope = Boolean(scopeOperatorEmail || scopeStaffName || scopeIsMaster);
 
   let syncedOrders = 0;
   let deletedOrders = 0;

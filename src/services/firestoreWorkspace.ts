@@ -2674,104 +2674,21 @@ export async function createOrderFs(
     throw new Error('កន្ត្រកទំនិញទទេ! សូមជ្រើសរើសទំនិញជាមុនសិន។');
   }
 
-  const orderId = makeDocId('ord');
-  const orderRef = doc(db, 'workspaces', uid, 'orders', orderId);
-  const now = new Date();
-  const nowIso = now.toISOString();
-
-  // Resolve products from already-synced live catalog first (0 network reads),
-  // falling back to getDoc only for any ID missing from local state.
-  const productById = new Map<string, Product>(currentProducts.map((p) => [p.id, p]));
-  const missingIds = Array.from(
-    new Set(rawItems.map((it) => it.productId).filter((pid) => pid && !productById.has(pid)))
-  );
-  if (missingIds.length > 0) {
-    const fetchedSnaps = await Promise.all(
-      missingIds.map((pid) => getDoc(doc(db, 'workspaces', uid, 'products', pid)))
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error(
+      'មិនមានការតភ្ជាប់អ៊ីនធឺណិតទេ! សូមពិនិត្យអ៊ីនធឺណិត រួចព្យាយាមបញ្ជាទិញម្ដងទៀត។'
     );
-    for (const snap of fetchedSnaps) {
-      if (snap.exists()) {
-        const p = stripProduct(snap.data());
-        productById.set(p.id, p);
-      }
-    }
   }
 
-  const builtItems: OrderItem[] = [];
-  const usedQtyByProdId = new Map<string, { prod: Product; qtyUsed: number }>();
-  let subtotalAmount = 0;
-  let totalCost = 0;
-
+  const preQtyByProdId = new Map<string, number>();
   for (let i = 0; i < rawItems.length; i++) {
-    const pid = rawItems[i].productId;
+    const pid = String(rawItems[i].productId || '').trim();
     const qty = Math.floor(Number(rawItems[i].quantity) || 0);
-    const prod = pid ? productById.get(pid) : undefined;
-    if (!prod || qty <= 0) {
+    if (!pid || qty <= 0) {
       throw new Error('ទិន្នន័យទំនិញមិនត្រឹមត្រូវ។');
     }
-
-    const existingUsage = usedQtyByProdId.get(prod.id);
-    const alreadyUsed = existingUsage ? existingUsage.qtyUsed : 0;
-    const remaining = prod.stock - alreadyUsed;
-    if (prod.stock <= 0) {
-      throw new Error(
-        `ទំនិញ "${prod.name}" អស់ពីស្តុកហើយ! មិនអនុញ្ញាតឱ្យបញ្ជាទិញជាដាច់ខាត។`
-      );
-    }
-    if (remaining < qty) {
-      throw new Error(
-        `ស្តុកទំនិញ "${prod.name}" មិនគ្រប់គ្រាន់ទេ (នៅសល់ ${Math.max(0, remaining)})។`
-      );
-    }
-    usedQtyByProdId.set(prod.id, { prod, qtyUsed: alreadyUsed + qty });
-
-    const catalogUnitPrice = Math.max(0, prod.sellingPrice - (prod.promotion || 0));
-    const hasManualPrice =
-      rawItems[i].customUnitPrice !== undefined &&
-      Number.isFinite(Number(rawItems[i].customUnitPrice)) &&
-      Number(rawItems[i].customUnitPrice) >= 0;
-    const effectiveUnitPrice = hasManualPrice
-      ? roundUsdPrecision(Number(rawItems[i].customUnitPrice))
-      : catalogUnitPrice;
-
-    subtotalAmount += effectiveUnitPrice * qty;
-    totalCost += prod.costPrice * qty;
-    builtItems.push({
-      productId: prod.id,
-      productName: prod.name,
-      quantity: qty,
-      unitPrice: effectiveUnitPrice,
-      ...(Math.abs(effectiveUnitPrice - catalogUnitPrice) > 0.0001
-        ? { catalogUnitPrice }
-        : {}),
-      costPrice: prod.costPrice,
-      warehouse: prod.warehouse,
-    });
+    preQtyByProdId.set(pid, (preQtyByProdId.get(pid) || 0) + qty);
   }
-
-  const cleanSubtotal = roundUsdPrecision(subtotalAmount);
-  const discountType: 'amount' | 'percent' =
-    payload.discountType === 'percent' ? 'percent' : 'amount';
-  const rawDiscountVal = Math.max(0, Number(payload.discountValue) || 0);
-  const cleanDiscountValue =
-    discountType === 'percent'
-      ? Math.min(100, Math.round(rawDiscountVal * 100) / 100)
-      : roundUsdPrecision(rawDiscountVal);
-  const discountAmount =
-    discountType === 'percent'
-      ? Math.min(
-          cleanSubtotal,
-          roundUsdPrecision(cleanSubtotal * (cleanDiscountValue / 100))
-        )
-      : Math.min(cleanSubtotal, cleanDiscountValue);
-  const finalTotalAmount = Math.max(0, roundUsdPrecision(cleanSubtotal - discountAmount));
-
-  const dateStamp = `${String(now.getFullYear()).slice(-2)}${String(
-    now.getMonth() + 1
-  ).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
-  const uniqSuffix = crypto.randomUUID().replace(/-/g, '').slice(0, 5).toUpperCase();
-  const paymentStatus: 'paid' | 'unpaid' =
-    payload.paymentStatus === 'unpaid' ? 'unpaid' : 'paid';
 
   const customerNameClean = String(payload.customerName || '').trim().slice(0, 200);
   const customerPhoneClean = String(payload.customerPhone || '').trim().slice(0, 64);
@@ -2791,103 +2708,231 @@ export async function createOrderFs(
     );
   }
 
-  const createdOrder: Order = {
-    id: orderId,
-    orderNumber: `DR-${dateStamp}-${uniqSuffix}`,
-    date: String(payload.date || formatDateLocal(now)).slice(0, 32),
-    time: String(payload.time || formatTimeLocal(now)).slice(0, 32),
-    createdAt: nowIso,
-    customerName: customerNameClean,
-    customerPhone: customerPhoneClean,
-    customerAddress: customerAddressClean,
-    storeName: storeNameClean,
-    groupName: groupNameClean,
-    staffName: String(payload.staffName || staff[0]?.name || displayName).trim().slice(0, 120),
-    warehouse: (builtItems[0]?.warehouse || settings.warehouses[0] || '').slice(0, 120),
-    paymentStatus,
-    dueDate: String(payload.dueDate || '').trim().slice(0, 32),
-    note: String(payload.note || '').trim().slice(0, 1000),
-    items: builtItems,
-    subtotalAmount: cleanSubtotal,
-    discountType,
-    discountValue: cleanDiscountValue,
-    discountAmount,
-    totalAmount: finalTotalAmount,
-    totalCost: roundUsdPrecision(totalCost),
-    createdByEmail: userEmail,
-    operatorEmail: operatorEmail || userEmail,
-  };
+  const orderId = makeDocId('ord');
+  const orderRef = doc(db, 'workspaces', uid, 'orders', orderId);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const dateStamp = `${String(now.getFullYear()).slice(-2)}${String(
+    now.getMonth() + 1
+  ).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
+  const uniqSuffix = crypto.randomUUID().replace(/-/g, '').slice(0, 5).toUpperCase();
+  const paymentStatus: 'paid' | 'unpaid' =
+    payload.paymentStatus === 'unpaid' ? 'unpaid' : 'paid';
+  const uniquePids = Array.from(preQtyByProdId.keys());
+  const localProductMap = new Map<string, Product>(currentProducts.map((p) => [p.id, p]));
 
-  const batch = writeBatch(db);
-  for (const [pid, { qtyUsed }] of usedQtyByProdId.entries()) {
-    batch.update(doc(db, 'workspaces', uid, 'products', pid), {
-      stock: increment(-qtyUsed),
-      updatedAt: nowIso,
-      serverUpdatedAt: serverTimestamp(),
-    });
-  }
-  batch.set(orderRef, {
-    ...createdOrder,
-    ownerUid: uid,
-    serverCreatedAt: serverTimestamp(),
-    serverUpdatedAt: serverTimestamp(),
-  });
+  let committedOrder: Order | null = null;
 
   try {
-    const commitPromise = batch.commit();
-    // With IndexedDB offline persistence enabled, Firestore applies the atomic batch locally
-    // right away and syncs to the backend once connectivity stabilizes. Do not freeze POS
-    // order submission if the browser is offline or experiencing intermittent network stalls.
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      commitPromise.catch(() => {});
-    } else {
-      const INTERMITTENT_COMMIT_GRACE_MS = 2500;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        commitPromise.finally(() => {
-          if (timer !== undefined) clearTimeout(timer);
-        }),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(() => {
-            commitPromise.catch(() => {});
-            resolve();
-          }, INTERMITTENT_COMMIT_GRACE_MS);
-        }),
-      ]);
-    }
-  } catch (err) {
-    const code = (err as { code?: string })?.code || '';
-    const msg = err instanceof Error ? err.message : String(err || '');
-    if (
-      code === 'permission-denied' ||
-      msg.toLowerCase().includes('missing or insufficient permissions')
-    ) {
-      // Check whether another device consumed stock just before commit (firestore.rules enforces stock >= 0)
-      const serverChecks = await Promise.all(
-        Array.from(usedQtyByProdId.entries()).map(async ([pid, info]) => {
-          const sSnap = await getDocFromServer(doc(db, 'workspaces', uid, 'products', pid)).catch(
-            () => null
-          );
-          if (!sSnap || !sSnap.exists()) return null;
-          const latest = stripProduct(sSnap.data());
-          if (latest.stock < info.qtyUsed) {
-            return latest;
-          }
-          return null;
-        })
+    await runTransaction(db, async (tx) => {
+      const prodSnaps = await Promise.all(
+        uniquePids.map((pid) => tx.get(doc(db, 'workspaces', uid, 'products', pid)))
       );
-      const depleted = serverChecks.find((p): p is Product => Boolean(p));
-      if (depleted) {
-        throw new Error(
-          `ស្តុកទំនិញ "${depleted.name}" មិនគ្រប់គ្រាន់ទេ (នៅសល់ ${depleted.stock})។`
-        );
+
+      const prodMap = new Map<
+        string,
+        { ref: (typeof prodSnaps)[0]['ref']; prod: Product; raw: DocumentData }
+      >();
+
+      for (let i = 0; i < uniquePids.length; i++) {
+        const pid = uniquePids[i];
+        const snap = prodSnaps[i];
+        if (!snap.exists()) {
+          const fallbackName = localProductMap.get(pid)?.name || pid;
+          throw new Error(
+            `មិនអាចរក្សាទុកការបញ្ជាទិញបានទេ៖ រកមិនឃើញទំនិញ "${fallbackName}" ក្នុងឃ្លាំងស្តុកទេ។`
+          );
+        }
+        const raw = snap.data();
+        const prod = stripProduct(raw);
+        prodMap.set(pid, { ref: snap.ref, prod, raw });
       }
+
+      // Check cumulative quantity requested per product against live Firestore stock
+      for (const [pid, qtyUsed] of preQtyByProdId.entries()) {
+        const entry = prodMap.get(pid)!;
+        if (entry.prod.stock <= 0) {
+          throw new Error(
+            `ទំនិញ "${entry.prod.name}" អស់ពីស្តុកហើយ! មិនអនុញ្ញាតឱ្យបញ្ជាទិញជាដាច់ខាត។`
+          );
+        }
+        if (entry.prod.stock < qtyUsed) {
+          throw new Error(
+            `ស្តុកទំនិញ "${entry.prod.name}" មិនគ្រប់គ្រាន់ទេ (នៅសល់ ${Math.max(0, entry.prod.stock)})។`
+          );
+        }
+      }
+
+      const builtItems: OrderItem[] = [];
+      let subtotalAmount = 0;
+      let totalCost = 0;
+
+      for (let i = 0; i < rawItems.length; i++) {
+        const pid = String(rawItems[i].productId || '').trim();
+        const qty = Math.floor(Number(rawItems[i].quantity) || 0);
+        const entry = prodMap.get(pid);
+        if (!entry || qty <= 0) {
+          throw new Error('ទិន្នន័យទំនិញមិនត្រឹមត្រូវ។');
+        }
+        const prod = entry.prod;
+        const catalogUnitPrice = Math.max(0, prod.sellingPrice - (prod.promotion || 0));
+        const hasManualPrice =
+          rawItems[i].customUnitPrice !== undefined &&
+          Number.isFinite(Number(rawItems[i].customUnitPrice)) &&
+          Number(rawItems[i].customUnitPrice) >= 0;
+        const effectiveUnitPrice = hasManualPrice
+          ? roundUsdPrecision(Number(rawItems[i].customUnitPrice))
+          : catalogUnitPrice;
+
+        subtotalAmount += effectiveUnitPrice * qty;
+        totalCost += prod.costPrice * qty;
+        builtItems.push({
+          productId: prod.id,
+          productName: prod.name,
+          quantity: qty,
+          unitPrice: effectiveUnitPrice,
+          ...(Math.abs(effectiveUnitPrice - catalogUnitPrice) > 0.0001
+            ? { catalogUnitPrice }
+            : {}),
+          costPrice: prod.costPrice,
+          warehouse: prod.warehouse,
+        });
+      }
+
+      const cleanSubtotal = roundUsdPrecision(subtotalAmount);
+      const discountType: 'amount' | 'percent' =
+        payload.discountType === 'percent' ? 'percent' : 'amount';
+      const rawDiscountVal = Math.max(0, Number(payload.discountValue) || 0);
+      const cleanDiscountValue =
+        discountType === 'percent'
+          ? Math.min(100, Math.round(rawDiscountVal * 100) / 100)
+          : roundUsdPrecision(rawDiscountVal);
+      const discountAmount =
+        discountType === 'percent'
+          ? Math.min(
+              cleanSubtotal,
+              roundUsdPrecision(cleanSubtotal * (cleanDiscountValue / 100))
+            )
+          : Math.min(cleanSubtotal, cleanDiscountValue);
+      const finalTotalAmount = Math.max(0, roundUsdPrecision(cleanSubtotal - discountAmount));
+
+      const nextOrder: Order = {
+        id: orderId,
+        orderNumber: `DR-${dateStamp}-${uniqSuffix}`,
+        date: String(payload.date || formatDateLocal(now)).slice(0, 32),
+        time: String(payload.time || formatTimeLocal(now)).slice(0, 32),
+        createdAt: nowIso,
+        customerName: customerNameClean,
+        customerPhone: customerPhoneClean,
+        customerAddress: customerAddressClean,
+        storeName: storeNameClean,
+        groupName: groupNameClean,
+        staffName: String(payload.staffName || staff[0]?.name || displayName)
+          .trim()
+          .slice(0, 120),
+        warehouse: (builtItems[0]?.warehouse || settings.warehouses[0] || '').slice(0, 120),
+        paymentStatus,
+        dueDate: String(payload.dueDate || '').trim().slice(0, 32),
+        note: String(payload.note || '').trim().slice(0, 1000),
+        items: builtItems,
+        subtotalAmount: cleanSubtotal,
+        discountType,
+        discountValue: cleanDiscountValue,
+        discountAmount,
+        totalAmount: finalTotalAmount,
+        totalCost: roundUsdPrecision(totalCost),
+        createdByEmail: userEmail,
+        operatorEmail: operatorEmail || userEmail,
+      };
+
+      // Atomically deduct stock from each ordered product and write the order
+      for (const [pid, qtyUsed] of preQtyByProdId.entries()) {
+        const entry = prodMap.get(pid)!;
+        const nextStock = Math.max(0, entry.prod.stock - qtyUsed);
+        const raw = entry.raw;
+        const prodPatch: Record<string, unknown> = {
+          stock: nextStock,
+          updatedAt: nowIso,
+          serverUpdatedAt: serverTimestamp(),
+        };
+        if (typeof raw.imageUrl !== 'string' || raw.imageUrl.length > 2000) {
+          prodPatch.imageUrl = String(raw.imageUrl || '').slice(0, 2000);
+        }
+        if (typeof raw.barcode !== 'string' || raw.barcode.length > 120) {
+          prodPatch.barcode = String(raw.barcode || '').trim().slice(0, 120);
+        }
+        if (typeof raw.category !== 'string' || raw.category.length > 120) {
+          prodPatch.category = String(raw.category || '').trim().slice(0, 120);
+        }
+        if (typeof raw.warehouse !== 'string' || raw.warehouse.length > 120) {
+          prodPatch.warehouse = String(raw.warehouse || '').trim().slice(0, 120);
+        }
+        if (
+          typeof raw.costPrice !== 'number' ||
+          !Number.isFinite(raw.costPrice) ||
+          raw.costPrice < 0
+        ) {
+          prodPatch.costPrice = Math.max(0, Number(raw.costPrice) || 0);
+        }
+        if (
+          typeof raw.sellingPrice !== 'number' ||
+          !Number.isFinite(raw.sellingPrice) ||
+          raw.sellingPrice < 0
+        ) {
+          prodPatch.sellingPrice = Math.max(0, Number(raw.sellingPrice) || 0);
+        }
+        if (
+          typeof raw.promotion !== 'number' ||
+          !Number.isFinite(raw.promotion) ||
+          raw.promotion < 0
+        ) {
+          prodPatch.promotion = Math.max(0, Number(raw.promotion) || 0);
+        }
+        if (
+          typeof raw.sortOrder !== 'number' ||
+          !Number.isFinite(raw.sortOrder) ||
+          raw.sortOrder < 0
+        ) {
+          prodPatch.sortOrder = Math.max(0, Number(raw.sortOrder) || 0);
+        }
+        tx.update(entry.ref, prodPatch);
+      }
+
+      tx.set(orderRef, {
+        ...nextOrder,
+        ownerUid: uid,
+        serverCreatedAt: serverTimestamp(),
+        serverUpdatedAt: serverTimestamp(),
+      });
+
+      committedOrder = nextOrder;
+    });
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('ស្តុក') ||
+        err.message.includes('ទិន្នន័យទំនិញ') ||
+        err.message.includes('មិនអនុញ្ញាតឱ្យបញ្ជាទិញ') ||
+        err.message.includes('រកមិនឃើញទំនិញ') ||
+        err.message.includes('អ៊ីនធឺណិត'))
+    ) {
+      throw err;
+    }
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'unavailable' || code === 'deadline-exceeded') {
+      throw new Error(
+        'ការភ្ជាប់ទៅ Cloud Firestore ត្រូវបានកាត់ផ្ដាច់ ឬយឺតពេក។ សូមពិនិត្យអ៊ីនធឺណិត រួចព្យាយាមបញ្ជាទិញម្ដងទៀត (ស្តុកមិនទាន់ត្រូវបានកាត់ទេ)។'
+      );
     }
     handleFirestoreError(err, OperationType.CREATE, `workspaces/${uid}/orders/${orderId}`);
   }
 
-  syncOrdersToMongoBackground([createdOrder]);
-  return createdOrder;
+  if (!committedOrder) {
+    throw new Error('មិនអាចរក្សាទុកការបញ្ជាទិញបានទេ។ សូមព្យាយាមម្ដងទៀត។');
+  }
+
+  syncOrdersToMongoBackground([committedOrder]);
+  return committedOrder;
 }
 
 export async function updateOrderFs(
@@ -3175,7 +3220,7 @@ export async function deleteOrdersNoRestoreFs(
   scope?: MongoOrderDeleteScope | null
 ): Promise<void> {
   const uniqueIds = Array.from(new Set(orderIds.map((id) => id.trim()).filter(Boolean)));
-  const hasScope = Boolean(scope && (scope.operatorEmail || scope.staffName));
+  const hasScope = Boolean(scope && (scope.operatorEmail || scope.staffName || scope.isMasterAdmin));
   if (uniqueIds.length === 0 && !hasScope) return;
 
   const ordersColPath = `workspaces/${uid}/orders`;

@@ -16,6 +16,8 @@ import {
   tryBluetoothPrintKoreanReceipt,
   downloadOrderInvoiceAsPng,
   usdToInputAmount,
+  cleanSaleNameDisplay,
+  normalizeSaleKey,
 } from '../utils/helpers';
 import { useI18n } from '../utils/i18nContext';
 import { getInvoiceCopy, normalizeInvoiceLanguage } from '../utils/invoiceI18n';
@@ -447,6 +449,8 @@ interface OrdersViewProps {
   orders: Order[];
   products: Product[];
   staff: StaffMember[];
+  allStaff?: StaffMember[];
+  allSaleProfiles?: WorkspaceSettings['saleProfiles'];
   settings: WorkspaceSettings;
   currency: CurrencyCode;
   hideWarehouse: boolean;
@@ -478,6 +482,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   orders,
   products,
   staff,
+  allStaff,
+  allSaleProfiles,
   settings,
   currency,
   hideWarehouse,
@@ -569,7 +575,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     if (dt && o.date > dt) return false;
     if (tf && o.time < tf) return false;
     if (tt && o.time > tt) return false;
-    if (sf !== 'ALL' && o.staffName !== sf) return false;
+    if (sf !== 'ALL' && normalizeSaleKey(o.staffName) !== normalizeSaleKey(sf)) return false;
     if (stf !== 'ALL' && o.storeName !== stf) return false;
     if (gf !== 'ALL' && o.groupName !== gf) return false;
     if (!hideWarehouse && wf !== 'ALL' && o.warehouse !== wf) return false;
@@ -617,6 +623,47 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const filteredOrdersTotal = useMemo(
     () => filteredOrders.reduce((s, o) => s + o.totalAmount, 0),
     [filteredOrders]
+  );
+
+  const staffFilterOptions = useMemo(() => {
+    const byKey = new Map<string, string>();
+    const addName = (raw?: string) => {
+      const clean = cleanSaleNameDisplay(raw || '');
+      const key = normalizeSaleKey(clean);
+      if (!key || byKey.has(key)) return;
+      byKey.set(key, clean);
+    };
+    for (const sp of allSaleProfiles || settings.saleProfiles || []) addName(sp.name);
+    for (const st of allStaff || staff) addName(st.name);
+    for (const o of orders) addName(o.staffName);
+    return Array.from(byKey.values());
+  }, [allSaleProfiles, settings.saleProfiles, allStaff, staff, orders]);
+
+  const storeFilterOptions = useMemo(
+    () =>
+      Array.from(
+        new Set([...settings.stores, ...orders.map((o) => (o.storeName || '').trim())].filter(Boolean))
+      ),
+    [settings.stores, orders]
+  );
+
+  const groupFilterOptions = useMemo(
+    () =>
+      Array.from(
+        new Set([...settings.groups, ...orders.map((o) => (o.groupName || '').trim())].filter(Boolean))
+      ),
+    [settings.groups, orders]
+  );
+
+  const warehouseFilterOptions = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...settings.warehouses,
+          ...orders.map((o) => (o.warehouse || '').trim()),
+        ].filter(Boolean))
+      ),
+    [settings.warehouses, orders]
   );
 
   const visibleOrdersSlice = useMemo(
@@ -2507,12 +2554,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         className={`${inputClass} min-w-0`}
                       >
                         <option value="ALL">{t.orders.allStaff}</option>
-                        {Array.from(
-                          new Set([
-                            ...(settings.saleProfiles || []).map((sp) => sp.name),
-                            ...staff.map((s) => s.name),
-                          ])
-                        ).map((name) => (
+                        {staffFilterOptions.map((name) => (
                           <option key={name} value={name}>
                             {name}
                           </option>
@@ -2526,7 +2568,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       className={`${inputClass} min-w-0`}
                     >
                       <option value="ALL">{t.orders.allStores}</option>
-                      {settings.stores.map((st) => (
+                      {storeFilterOptions.map((st) => (
                         <option key={st} value={st}>
                           {st}
                         </option>
@@ -2539,7 +2581,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       className={`${inputClass} min-w-0`}
                     >
                       <option value="ALL">{t.orders.allGroups}</option>
-                      {settings.groups.map((gr) => (
+                      {groupFilterOptions.map((gr) => (
                         <option key={gr} value={gr}>
                           {gr}
                         </option>
@@ -2553,7 +2595,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         className={`${inputClass} min-w-0`}
                       >
                         <option value="ALL">{t.orders.allWarehouses}</option>
-                        {settings.warehouses.map((w) => (
+                        {warehouseFilterOptions.map((w) => (
                           <option key={w} value={w}>
                             {w}
                           </option>

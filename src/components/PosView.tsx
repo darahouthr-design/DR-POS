@@ -48,7 +48,7 @@ interface PosViewProps {
     discountType: 'amount' | 'percent';
     discountValue: number;
     items: Array<{ productId: string; quantity: number; customUnitPrice?: number }>;
-  }) => Promise<boolean>;
+  }) => Promise<boolean | { ok: boolean; error?: string }>;
   onAddProblemCustomer: (payload: { name: string; phone: string; note: string }) => Promise<boolean>;
   onZoomImage: (url: string, title: string) => void;
 }
@@ -796,7 +796,7 @@ export const PosView: React.FC<PosViewProps> = ({
 
   const handleCompletePurchase = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (readOnly || liveCart.length === 0) return;
+    if (submitting || readOnly || liveCart.length === 0) return;
     if (hasStockBlocker) {
       setStatusFeedback({
         type: 'error',
@@ -828,7 +828,7 @@ export const PosView: React.FC<PosViewProps> = ({
     }
     setSubmitting(true);
     setStatusFeedback(null);
-    const ok = await onCreateOrder({
+    const result = await onCreateOrder({
       date,
       customerName: customerName.trim(),
       customerPhone: customerPhone.trim(),
@@ -848,6 +848,8 @@ export const PosView: React.FC<PosViewProps> = ({
       })),
     });
     setSubmitting(false);
+    const ok = typeof result === 'boolean' ? result : result.ok;
+    const errMsg = typeof result === 'object' && result ? result.error : undefined;
     if (ok) {
       clearCartAll();
       setFormValidationAttempted(false);
@@ -866,6 +868,16 @@ export const PosView: React.FC<PosViewProps> = ({
       setStatusFeedback({
         type: 'success',
         message: t.pos.orderSavedSuccess,
+      });
+    } else {
+      setStatusFeedback({
+        type: 'error',
+        message:
+          errMsg ||
+          'មិនអាចរក្សាទុកការបញ្ជាទិញ និងកាត់ស្តុកបានទេ។ សូមពិនិត្យស្តុក និងការភ្ជាប់អ៊ីនធឺណិត រួចព្យាយាមម្ដងទៀត។',
+      });
+      window.requestAnimationFrame(() => {
+        cartBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
       });
     }
   };
@@ -1425,6 +1437,25 @@ export const PosView: React.FC<PosViewProps> = ({
                   ref={cartBodyRef}
                   className="relative z-10 flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 sm:px-6 py-4 space-y-4"
                 >
+                  {statusFeedback?.type === 'error' && (
+                    <div
+                      role="alert"
+                      className="flex items-start justify-between gap-2.5 rounded-control border border-danger/55 bg-danger/10 p-3 text-xs sm:text-sm font-medium text-danger shadow-xs"
+                    >
+                      <div className="flex items-start gap-2 min-w-0">
+                        <AlertTriangle className="h-4 w-4 sm:h-5 sm:w-5 shrink-0 mt-0.5" />
+                        <span className="leading-relaxed break-words">{statusFeedback.message}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setStatusFeedback(null)}
+                        aria-label={t.common.close}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded text-danger/80 hover:text-danger cursor-pointer shrink-0"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
                   {readOnly && (
                     <div
                       role="alert"

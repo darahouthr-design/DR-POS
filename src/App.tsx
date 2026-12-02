@@ -1163,10 +1163,13 @@ export function App() {
               saveWorkspaceBootSnapshot(fbUser.uid, effectiveWs, pc, nextPag);
             }
 
+            const masterWsEmailLower = effectiveWs.email.trim().toLowerCase();
             for (const o of newOrders) {
               const targetAdmin = (activeAdminEmailRef.current || effectiveWs.email)
                 .trim()
                 .toLowerCase();
+              const isMasterContext =
+                currentRole.role === 'admin' && targetAdmin === masterWsEmailLower;
               const orderAdmin = (
                 o.operatorEmail ||
                 o.createdByEmail ||
@@ -1178,8 +1181,8 @@ export function App() {
                 const sKey = normalizeSaleKey(currentRole.saleName || '');
                 if (normalizeSaleKey(o.staffName) !== sKey) continue;
                 if (activeAdminEmailRef.current && orderAdmin !== targetAdmin) continue;
-              } else {
-                if (orderAdmin !== targetAdmin) continue;
+              } else if (!isMasterContext && orderAdmin !== targetAdmin) {
+                continue;
               }
               if (!notifiedOrderIdsRef.current.has(o.id)) {
                 notifiedOrderIdsRef.current.add(o.id);
@@ -1749,6 +1752,8 @@ export function App() {
     [firebaseUser, workspace, session?.role, effectiveAdminEmail, masterEmailLowerComputed]
   );
 
+  const reportOperatorEmail = isMasterAdmin ? '' : effectiveAdminEmail;
+
   const handleLoadPeriodOrders = useCallback(
     async (params: {
       datePrefix?: string;
@@ -1762,14 +1767,14 @@ export function App() {
       if (!wsSubRef.current || session?.role === 'warehouse') return [];
       return wsSubRef.current.loadPeriodOrders({
         ...params,
-        operatorEmail: effectiveAdminEmail || session?.operatorEmail || '',
+        operatorEmail: isMasterAdmin ? '' : effectiveAdminEmail || session?.operatorEmail || '',
         staffName:
           session?.role === 'sale' && session?.saleName
             ? session.saleName.trim()
             : params.staffName,
       });
     },
-    [effectiveAdminEmail, session?.operatorEmail, session?.role, session?.saleName]
+    [effectiveAdminEmail, isMasterAdmin, session?.operatorEmail, session?.role, session?.saleName]
   );
 
   const handleLoadDueOrders = useCallback(
@@ -1787,7 +1792,7 @@ export function App() {
     ) {
       return;
     }
-    const scopeSig = `${firebaseUser.uid}|${effectiveAdminEmail}|${session?.role || ''}|${session?.saleName || ''}`;
+    const scopeSig = `${firebaseUser.uid}|${isMasterAdmin ? 'MASTER_ALL' : effectiveAdminEmail}|${session?.role || ''}|${session?.saleName || ''}`;
     if (preloadedDueScopeRef.current === scopeSig) return;
     preloadedDueScopeRef.current = scopeSig;
     const timer = window.setTimeout(() => {
@@ -1795,7 +1800,7 @@ export function App() {
         unpaidOnly: true,
         limit: 500,
         mongoOnly: true,
-        operatorEmail: effectiveAdminEmail || session?.operatorEmail || '',
+        operatorEmail: isMasterAdmin ? '' : effectiveAdminEmail || session?.operatorEmail || '',
         staffName: session?.role === 'sale' && session?.saleName ? session.saleName.trim() : undefined,
       });
     }, 3200);
@@ -1806,6 +1811,7 @@ export function App() {
     session?.role,
     session?.saleName,
     effectiveAdminEmail,
+    isMasterAdmin,
     pagination.hasMoreOrders,
     handleLoadPeriodOrders,
   ]);
@@ -2163,9 +2169,8 @@ export function App() {
     };
   }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, firestoreSyncHalted, runActivityLogAutoPurge]);
 
-  // Strict Multi-Admin Isolation across ALL pages:
-  // Admin 1 (Master) and Sub-Admins 2, 3... see ONLY their own Orders, Products, Staff,
-  // Price Records, Stock Logs, and Sale Profiles. ONLY Problem Customers is shared across all Admins.
+  // Master Admin sees order reports across ALL Sales (Master + Sub-Admins);
+  // Sub-Admins, Sales, and Warehouse Managers remain strictly isolated to their own scope.
   const visibleOrders = useMemo(() => {
     if (!workspace || !session) return [];
     if (session.role === 'warehouse') {
@@ -2202,12 +2207,15 @@ export function App() {
             effectiveAdminEmail
       );
     }
+    if (isMasterAdmin) {
+      return workspace.orders;
+    }
     return workspace.orders.filter(
       (o) =>
         (o.operatorEmail || o.createdByEmail || workspace.email).trim().toLowerCase() ===
         effectiveAdminEmail
     );
-  }, [workspace, session, effectiveAdminEmail]);
+  }, [workspace, session, effectiveAdminEmail, isMasterAdmin]);
 
   const visibleProducts = useMemo(() => {
     if (!workspace || !session) return [];
@@ -3301,7 +3309,7 @@ export function App() {
                 orders={visibleOrders}
                 products={visibleProducts}
                 currency={currency}
-                operatorEmail={effectiveAdminEmail}
+                operatorEmail={reportOperatorEmail}
                 saleName={isSaleRole ? session.saleName : undefined}
                 isMasterAdmin={isMasterAdmin}
                 salePresenceList={isMasterAdmin ? salePresenceList : undefined}
@@ -3330,7 +3338,7 @@ export function App() {
                 telegramUrl={telegramUrl}
                 onZoomImage={(url, title) => setZoomState({ url, title })}
                 onCreateOrder={async (payload) =>
-                  runFsMutation(async () => {
+                  runFsMutationWithError(async () => {
                     const effectivePayload =
                       session.role === 'sale' && session.saleName
                         ? { ...payload, staffName: session.saleName }
@@ -3407,6 +3415,8 @@ export function App() {
                 orders={visibleOrders}
                 products={visibleProducts}
                 staff={visibleStaff}
+                allStaff={isMasterAdmin ? workspace.staff : undefined}
+                allSaleProfiles={isMasterAdmin ? workspace.settings.saleProfiles : undefined}
                 settings={scopedSettings}
                 currency={currency}
                 hideWarehouse={hideWarehouse}
@@ -3423,7 +3433,7 @@ export function App() {
                         if (!wsSubRef.current) return;
                         await wsSubRef.current.searchOrdersFromMongo({
                           search: q,
-                          operatorEmail: effectiveAdminEmail,
+                          operatorEmail: reportOperatorEmail,
                           ...(isSaleRole && session.saleName
                             ? { staffName: session.saleName.trim() }
                             : {}),
@@ -3502,7 +3512,7 @@ export function App() {
                   if (isWarehouseRole) return false;
                   const deleteScope = options?.deleteAllInScope
                     ? {
-                        operatorEmail: effectiveAdminEmail,
+                        operatorEmail: reportOperatorEmail,
                         isMasterAdmin,
                         ...(isSaleRole && session.saleName
                           ? { staffName: session.saleName.trim() }
@@ -3565,9 +3575,12 @@ export function App() {
             {!isSaleRole && !isWarehouseRole && activePage === 'track-staff' && (
               <TrackStaffView
                 orders={visibleOrders}
-                staff={visibleStaff}
+                staff={isMasterAdmin ? workspace.staff : visibleStaff}
+                saleProfiles={
+                  isMasterAdmin ? workspace.settings.saleProfiles : scopedSettings?.saleProfiles
+                }
                 currency={currency}
-                operatorEmail={effectiveAdminEmail}
+                operatorEmail={reportOperatorEmail}
                 onLoadPeriodOrders={handleLoadPeriodOrders}
               />
             )}
@@ -3576,7 +3589,7 @@ export function App() {
               <AnalyticsView
                 orders={visibleOrders}
                 currency={currency}
-                operatorEmail={effectiveAdminEmail}
+                operatorEmail={reportOperatorEmail}
               />
             )}
 
