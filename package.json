@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@supabase/supabase-js": "^2.120.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/nodemailer": "^8.0.2",
     "@types/web-push": "^3.6.4",

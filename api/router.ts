@@ -34,6 +34,33 @@ import {
   runPushTest,
   runPushUnsubscribe,
 } from '../lib/pushNotifications.js';
+import {
+  runSupabaseAddProblemCustomer,
+  runSupabaseAddStock,
+  runSupabaseBackfill,
+  runSupabaseBootstrap,
+  runSupabaseBulkDeleteOrders,
+  runSupabaseChanges,
+  runSupabaseCreateOrder,
+  runSupabaseDeleteOrder,
+  runSupabaseDeletePriceRecord,
+  runSupabaseDeleteProblemCustomer,
+  runSupabaseDeleteProduct,
+  runSupabaseDeleteStaff,
+  runSupabaseDeleteWorkspace,
+  runSupabaseLogActivity,
+  runSupabasePurgeExpiredLogs,
+  runSupabaseQueryOrders,
+  runSupabaseQueryStockLogs,
+  runSupabaseReorderProducts,
+  runSupabaseSavePriceRecord,
+  runSupabaseSaveProduct,
+  runSupabaseSaveStaff,
+  runSupabaseStatus,
+  runSupabaseUpdateOrder,
+  runSupabaseUpdateProductImage,
+  runSupabaseUpsertPresence,
+} from '../lib/supabasePartition.js';
 
 const MAX_PROBE_BYTES = 512 * 1024;
 const MIN_PROBE_BYTES = 32 * 1024;
@@ -164,6 +191,66 @@ export default async function handler(
         headers,
         url.searchParams.get('deviceId') || undefined
       );
+      sendJson(res, result.status, result.body);
+      return;
+    }
+
+    if (route === 'supabase') {
+      res.setHeader('Cache-Control', 'no-store');
+      const body = method === 'POST' ? await readJsonBody(req) : {};
+      const qAction = String(url.searchParams.get('action') || '').trim().toLowerCase();
+      const bAction = String((body as Record<string, unknown>)?.action || '').trim().toLowerCase();
+      const action = qAction || bAction || (method === 'GET' ? 'status' : '');
+
+      if (action === 'status') {
+        const result = await runSupabaseStatus(headers);
+        sendJson(res, result.status, result.body);
+        return;
+      }
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'POST required for this action' });
+        return;
+      }
+
+      const dispatchMap: Record<
+        string,
+        (
+          h: Record<string, string | string[] | undefined>,
+          p: Record<string, unknown>
+        ) => Promise<{ status: number; body: Record<string, unknown> }>
+      > = {
+        bootstrap: runSupabaseBootstrap,
+        changes: runSupabaseChanges,
+        'create-order': runSupabaseCreateOrder,
+        'update-order': runSupabaseUpdateOrder,
+        'delete-order': runSupabaseDeleteOrder,
+        'bulk-delete-orders': runSupabaseBulkDeleteOrders,
+        'save-product': runSupabaseSaveProduct,
+        'update-product-image': runSupabaseUpdateProductImage,
+        'delete-product': runSupabaseDeleteProduct,
+        'reorder-products': runSupabaseReorderProducts,
+        'add-stock': runSupabaseAddStock,
+        'query-orders': runSupabaseQueryOrders,
+        'query-stock-logs': runSupabaseQueryStockLogs,
+        'save-staff': runSupabaseSaveStaff,
+        'delete-staff': runSupabaseDeleteStaff,
+        'save-price': runSupabaseSavePriceRecord,
+        'delete-price': runSupabaseDeletePriceRecord,
+        'add-problem-customer': runSupabaseAddProblemCustomer,
+        'delete-problem-customer': runSupabaseDeleteProblemCustomer,
+        'upsert-presence': runSupabaseUpsertPresence,
+        'log-activity': runSupabaseLogActivity,
+        'purge-expired-logs': runSupabasePurgeExpiredLogs,
+        backfill: runSupabaseBackfill,
+        'delete-workspace': (h) => runSupabaseDeleteWorkspace(h),
+      };
+
+      const fn = dispatchMap[action];
+      if (!fn) {
+        sendJson(res, 400, { error: `Unknown Supabase partition action: ${action}` });
+        return;
+      }
+      const result = await fn(headers, body);
       sendJson(res, result.status, result.body);
       return;
     }

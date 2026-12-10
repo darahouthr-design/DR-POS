@@ -24,7 +24,12 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
-import { normalizePhone, normalizeSaleKey, roundUsdPrecision } from '../utils/helpers';
+import {
+  normalizePhone,
+  normalizeSaleKey,
+  roundUsdPrecision,
+  sanitizeAdminCurrenciesMap,
+} from '../utils/helpers';
 import {
   backfillWorkspaceToMongoOnce,
   deleteOrdersFromMongoBackground,
@@ -47,6 +52,40 @@ import {
   syncStockLogsToMongoBackground,
   type MongoOrderDeleteScope,
 } from './mongoPartitionClient';
+import {
+  addProblemCustomerSupabase,
+  addStockLogSupabase,
+  backfillWorkspaceToSupabaseOnce,
+  bootstrapSupabaseWorkspace,
+  bulkDeleteOrdersSupabase,
+  createOrderSupabase,
+  deleteOrderSupabase,
+  deletePriceRecordSupabase,
+  deleteProblemCustomerSupabase,
+  deleteProductSupabase,
+  deleteStaffSupabase,
+  deleteWorkspaceFromSupabaseSync,
+  ensureSupabaseAvailable,
+  ensureSupabaseOrThrowIfConfigured,
+  fetchSupabaseChanges,
+  getSupabaseDiagnosticMessage,
+  hasRealtimeClientConfig,
+  isSupabaseConfiguredOnServer,
+  logSaleActivitySupabase,
+  markSalePresenceOfflineSupabase,
+  purgeExpiredLogsSupabase,
+  queryOrdersSupabase,
+  queryStockLogsSupabase,
+  reorderProductsSupabase,
+  savePriceRecordSupabase,
+  saveProductSupabase,
+  saveStaffSupabase,
+  subscribeToSupabaseRealtimeBroadcast,
+  updateOrderSupabase,
+  updateProductImageSupabase,
+  upsertSalePresenceSupabase,
+  type SupabaseDeltaPayload,
+} from './supabasePartitionClient';
 import {
   DEFAULT_TELEGRAM_URL,
   registerMasterAdminLicense,
@@ -167,6 +206,8 @@ function unpackSettingsFromFirestore(
   }
 
   let extractedInvoiceLang: unknown = src.invoiceLanguage;
+  let extractedAdminCurrencies: Record<string, WorkspaceSettings['currency']> =
+    sanitizeAdminCurrenciesMap(src.adminCurrencies);
 
   for (const item of rawAccess) {
     if (!item || typeof item !== 'object') continue;
@@ -189,10 +230,30 @@ function unpackSettingsFromFirestore(
       if (obj.invoiceLanguage !== undefined) {
         extractedInvoiceLang = obj.invoiceLanguage;
       }
+    } else if (obj.__adminCurrencies === true) {
+      extractedAdminCurrencies = {
+        ...extractedAdminCurrencies,
+        ...sanitizeAdminCurrenciesMap(obj.currencies),
+      };
     } else {
       cleanAccessRules.push(item as UserAccessRule);
     }
   }
+
+  const unpackedAdminProfiles = Array.isArray(src.adminProfiles)
+    ? (src.adminProfiles as AdminProfile[]).map((adm) => {
+        const em = String(adm?.email || '').trim().toLowerCase();
+        const rawCur = adm?.currency;
+        const validCur = rawCur === 'en' || rawCur === 'kh' || rawCur === 'kr' ? rawCur : undefined;
+        if (em && validCur && !extractedAdminCurrencies[em]) {
+          extractedAdminCurrencies[em] = validCur;
+        }
+        return {
+          ...adm,
+          ...(validCur ? { currency: validCur } : {}),
+        };
+      })
+    : [];
 
   const normalizedInvoiceLang: WorkspaceSettings['invoiceLanguage'] =
     extractedInvoiceLang === 'en' || extractedInvoiceLang === 'kh' || extractedInvoiceLang === 'kr'
@@ -203,8 +264,9 @@ function unpackSettingsFromFirestore(
     ...base,
     ...(src as Partial<WorkspaceSettings>),
     invoiceLanguage: normalizedInvoiceLang,
+    adminCurrencies: extractedAdminCurrencies,
     saleProfiles: Array.isArray(src.saleProfiles) ? (src.saleProfiles as SaleProfile[]) : [],
-    adminProfiles: Array.isArray(src.adminProfiles) ? (src.adminProfiles as AdminProfile[]) : [],
+    adminProfiles: unpackedAdminProfiles,
     accessRules: cleanAccessRules,
     warehouseProfiles: Array.from(whMap.values()),
   };
@@ -215,9 +277,9 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
     .filter((r) => {
       if (!r || typeof r !== 'object') return false;
       const obj = r as unknown as Record<string, unknown>;
-      return !obj.__whProfile && !obj.__invoicePrefs;
+      return !obj.__whProfile && !obj.__invoicePrefs && !obj.__adminCurrencies;
     })
-    .slice(0, 59);
+    .slice(0, 58);
 
   const packedWh = (Array.isArray(settings.warehouseProfiles) ? settings.warehouseProfiles : [])
     .filter((wp) => Boolean(wp && wp.uid && wp.email))
@@ -248,6 +310,45 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
     },
   ];
 
+  const cleanCurrencies = sanitizeAdminCurrenciesMap(settings.adminCurrencies);
+  const packedAdminProfiles = (Array.isArray(settings.adminProfiles)
+    ? settings.adminProfiles
+    : []
+  )
+    .slice(0, 100)
+    .map((adm) => {
+      const em = String(adm?.email || '').trim().toLowerCase();
+      const rawCur = adm?.currency;
+      const resolvedProfileCur =
+        rawCur === 'en' || rawCur === 'kh' || rawCur === 'kr'
+          ? rawCur
+          : em && cleanCurrencies[em]
+          ? cleanCurrencies[em]
+          : undefined;
+      if (em && resolvedProfileCur && !cleanCurrencies[em]) {
+        cleanCurrencies[em] = resolvedProfileCur;
+      }
+      const nextAdm: AdminProfile = {
+        id: String(adm?.id || ''),
+        name: String(adm?.name || ''),
+        email: String(adm?.email || ''),
+        ...(adm?.isMaster ? { isMaster: true } : {}),
+        ...(resolvedProfileCur ? { currency: resolvedProfileCur } : {}),
+        createdAt: String(adm?.createdAt || ''),
+      };
+      return nextAdm;
+    });
+
+  const packedAdminCurrencies =
+    Object.keys(cleanCurrencies).length > 0
+      ? [
+          {
+            __adminCurrencies: true,
+            currencies: cleanCurrencies,
+          },
+        ]
+      : [];
+
   return {
     personalName: String(settings.personalName || '').slice(0, 200),
     personalPhone: String(settings.personalPhone || '').slice(0, 64),
@@ -268,12 +369,9 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
     categories: (Array.isArray(settings.categories) ? settings.categories : [])
       .map((x) => String(x || ''))
       .slice(0, 100),
-    accessRules: [...cleanAccess, ...packedWh, ...packedInvoicePrefs],
+    accessRules: [...cleanAccess, ...packedWh, ...packedInvoicePrefs, ...packedAdminCurrencies],
     saleProfiles: (Array.isArray(settings.saleProfiles) ? settings.saleProfiles : []).slice(0, 100),
-    adminProfiles: (Array.isArray(settings.adminProfiles) ? settings.adminProfiles : []).slice(
-      0,
-      100
-    ),
+    adminProfiles: packedAdminProfiles,
   };
 }
 
@@ -419,6 +517,7 @@ function defaultSettings(email: string, displayName: string): WorkspaceSettings 
     language: 'kh',
     invoiceLanguage: 'kr',
     currency: 'en',
+    adminCurrencies: {},
     soundEnabled: true,
     warehouses: [],
     stores: [],
@@ -829,6 +928,17 @@ export function subscribeToWorkspace(
 
   let backfillTimerId: number | null = null;
   let initialDeltaTimerId: number | null = null;
+  let supabaseModeActive = false;
+  let lastSupabaseDeltaCursor = '';
+  let supabaseDeltaInFlight = false;
+  let supabaseRealtimeUnsub: () => void = () => {};
+  let supabasePollTimer: number | null = null;
+  let supabaseRecoveryTimer: number | null = null;
+  let supabaseDeltaDebounceTimer: number | null = null;
+  const deletedProductIds = new Set<string>();
+  const deletedStaffIds = new Set<string>();
+  const deletedPriceIds = new Set<string>();
+  const deletedProblemIds = new Set<string>();
 
   const runFullHistoricalArchiveToMongo = async () => {
     if (isWarehouseViewer || disposed || nonRetryableHalted || typeof window === 'undefined') return;
@@ -1429,8 +1539,6 @@ export function subscribeToWorkspace(
       }
     );
   };
-  listenerReattachers.set('products', attachProductsListener);
-  attachProductsListener();
 
   const attachOrdersListener = (withOrderBy: boolean) => {
     if (disposed || nonRetryableHalted) return;
@@ -1571,8 +1679,6 @@ export function subscribeToWorkspace(
       }
     );
   };
-  listenerReattachers.set('orders', () => attachOrdersListener(ordersOrderedQuerySupported));
-  attachOrdersListener(true);
 
   const attachStaffListener = () => {
     if (isWarehouseViewer || disposed || nonRetryableHalted) return;
@@ -1597,10 +1703,6 @@ export function subscribeToWorkspace(
       }
     );
   };
-  if (!isWarehouseViewer) {
-    listenerReattachers.set('staff', attachStaffListener);
-    attachStaffListener();
-  }
 
   const attachPricesListener = () => {
     if (isWarehouseViewer || disposed || nonRetryableHalted) return;
@@ -1625,10 +1727,6 @@ export function subscribeToWorkspace(
       }
     );
   };
-  if (!isWarehouseViewer) {
-    listenerReattachers.set('priceRecords', attachPricesListener);
-    attachPricesListener();
-  }
 
   const attachStockLogsListener = (withOrderBy: boolean) => {
     if (isWarehouseViewer || disposed || nonRetryableHalted) return;
@@ -1739,12 +1837,6 @@ export function subscribeToWorkspace(
       }
     );
   };
-  if (!isWarehouseViewer) {
-    listenerReattachers.set('stockLogs', () =>
-      attachStockLogsListener(stockLogsOrderedQuerySupported)
-    );
-    attachStockLogsListener(true);
-  }
 
   const attachProblemsListener = () => {
     if (isWarehouseViewer || disposed || nonRetryableHalted) return;
@@ -1769,10 +1861,511 @@ export function subscribeToWorkspace(
       }
     );
   };
-  if (!isWarehouseViewer) {
-    listenerReattachers.set('problemCustomers', attachProblemsListener);
-    attachProblemsListener();
-  }
+
+  const attachFirestoreSubcollectionFallback = () => {
+    if (disposed || nonRetryableHalted) return;
+    listenerReattachers.set('products', attachProductsListener);
+    attachProductsListener();
+
+    listenerReattachers.set('orders', () => attachOrdersListener(ordersOrderedQuerySupported));
+    attachOrdersListener(true);
+
+    if (!isWarehouseViewer) {
+      listenerReattachers.set('staff', attachStaffListener);
+      attachStaffListener();
+
+      listenerReattachers.set('priceRecords', attachPricesListener);
+      attachPricesListener();
+
+      listenerReattachers.set('stockLogs', () =>
+        attachStockLogsListener(stockLogsOrderedQuerySupported)
+      );
+      attachStockLogsListener(true);
+
+      listenerReattachers.set('problemCustomers', attachProblemsListener);
+      attachProblemsListener();
+    }
+  };
+
+  const applyLocalSupabaseDelta = (ev: SupabaseDeltaPayload): Order[] => {
+    let mutated = false;
+    const newlyArrived: Order[] = [];
+
+    if (Array.isArray(ev.updatedProducts) && ev.updatedProducts.length > 0) {
+      const map = new Map(products.map((p) => [p.id, p]));
+      for (const up of ev.updatedProducts) {
+        if (up?.id && !deletedProductIds.has(up.id)) {
+          map.set(up.id, up);
+          mutated = true;
+          productsDirty = true;
+        }
+      }
+      if (mutated) products = Array.from(map.values());
+    }
+
+    if (ev.product?.id && !deletedProductIds.has(ev.product.id)) {
+      const idx = products.findIndex((p) => p.id === ev.product!.id);
+      if (idx >= 0) products[idx] = ev.product;
+      else products = [...products, ev.product];
+      productsDirty = true;
+      mutated = true;
+    }
+
+    if (Array.isArray(ev.deletedProductIds) && ev.deletedProductIds.length > 0) {
+      const rm = new Set(ev.deletedProductIds);
+      for (const id of ev.deletedProductIds) deletedProductIds.add(id);
+      products = products.filter((p) => !rm.has(p.id));
+      productsDirty = true;
+      mutated = true;
+    }
+
+    if (ev.order?.id && !deletedOrderIds.has(ev.order.id)) {
+      if (!knownOrderIds.has(ev.order.id)) {
+        knownOrderIds.add(ev.order.id);
+        newlyArrived.push(ev.order);
+      }
+      const li = liveOrders.findIndex((o) => o.id === ev.order!.id);
+      if (li >= 0) liveOrders[li] = ev.order;
+      else liveOrders = [ev.order, ...liveOrders];
+      ordersDirty = true;
+      mutated = true;
+    }
+
+    if (Array.isArray(ev.deletedOrderIds) && ev.deletedOrderIds.length > 0) {
+      const rm = new Set(ev.deletedOrderIds);
+      for (const id of ev.deletedOrderIds) deletedOrderIds.add(id);
+      liveOrders = liveOrders.filter((o) => !rm.has(o.id));
+      olderOrders = olderOrders.filter((o) => !rm.has(o.id));
+      ordersDirty = true;
+      mutated = true;
+    }
+
+    if (ev.stockLog?.id && !deletedStockLogIds.has(ev.stockLog.id)) {
+      const li = liveStockLogs.findIndex((l) => l.id === ev.stockLog!.id);
+      if (li >= 0) liveStockLogs[li] = ev.stockLog;
+      else liveStockLogs = [ev.stockLog, ...liveStockLogs];
+      stockLogsDirty = true;
+      mutated = true;
+    }
+
+    if (ev.staff?.id && !deletedStaffIds.has(ev.staff.id)) {
+      const idx = staff.findIndex((s) => s.id === ev.staff!.id);
+      if (idx >= 0) staff[idx] = ev.staff;
+      else staff = [...staff, ev.staff];
+      staffDirty = true;
+      mutated = true;
+    }
+
+    if (Array.isArray(ev.deletedStaffIds) && ev.deletedStaffIds.length > 0) {
+      const rm = new Set(ev.deletedStaffIds);
+      for (const id of ev.deletedStaffIds) deletedStaffIds.add(id);
+      staff = staff.filter((s) => !rm.has(s.id));
+      staffDirty = true;
+      mutated = true;
+    }
+
+    if (ev.priceRecord?.id && !deletedPriceIds.has(ev.priceRecord.id)) {
+      const idx = priceRecords.findIndex((p) => p.id === ev.priceRecord!.id);
+      if (idx >= 0) priceRecords[idx] = ev.priceRecord;
+      else priceRecords = [ev.priceRecord, ...priceRecords];
+      pricesDirty = true;
+      mutated = true;
+    }
+
+    if (Array.isArray(ev.deletedPriceIds) && ev.deletedPriceIds.length > 0) {
+      const rm = new Set(ev.deletedPriceIds);
+      for (const id of ev.deletedPriceIds) deletedPriceIds.add(id);
+      priceRecords = priceRecords.filter((p) => !rm.has(p.id));
+      pricesDirty = true;
+      mutated = true;
+    }
+
+    if (ev.problemCustomer?.id && !deletedProblemIds.has(ev.problemCustomer.id)) {
+      const idx = problemCustomers.findIndex((c) => c.id === ev.problemCustomer!.id);
+      if (idx >= 0) problemCustomers[idx] = ev.problemCustomer;
+      else problemCustomers = [ev.problemCustomer, ...problemCustomers];
+      problemsDirty = true;
+      mutated = true;
+    }
+
+    if (Array.isArray(ev.deletedProblemIds) && ev.deletedProblemIds.length > 0) {
+      const rm = new Set(ev.deletedProblemIds);
+      for (const id of ev.deletedProblemIds) deletedProblemIds.add(id);
+      problemCustomers = problemCustomers.filter((c) => !rm.has(c.id));
+      problemsDirty = true;
+      mutated = true;
+    }
+
+    if (mutated) {
+      emit(newlyArrived);
+    }
+    return newlyArrived;
+  };
+
+  const runSupabaseDeltaCheck = async () => {
+    if (disposed || !supabaseModeActive || supabaseDeltaInFlight || !lastSupabaseDeltaCursor) return;
+    supabaseDeltaInFlight = true;
+    try {
+      const delta = await fetchSupabaseChanges(lastSupabaseDeltaCursor, false);
+      if (disposed || !delta || !delta.ok) return;
+      if (delta.serverNow) {
+        lastSupabaseDeltaCursor = delta.serverNow;
+      }
+      if (delta.workspaceDeleted) {
+        callbacks.onDeleted();
+        return;
+      }
+
+      let mutated = false;
+      const newlyArrived: Order[] = [];
+
+      if (delta.tombstones.products.length > 0) {
+        const rm = new Set(delta.tombstones.products);
+        for (const id of delta.tombstones.products) deletedProductIds.add(id);
+        const next = products.filter((p) => !rm.has(p.id));
+        if (next.length !== products.length) {
+          products = next;
+          productsDirty = true;
+          mutated = true;
+        }
+      }
+      if (delta.products.length > 0) {
+        const map = new Map(products.map((p) => [p.id, p]));
+        for (const p of delta.products) {
+          if (p?.id && !deletedProductIds.has(p.id)) {
+            map.set(p.id, p);
+            productsDirty = true;
+            mutated = true;
+          }
+        }
+        products = Array.from(map.values());
+      }
+
+      if (delta.tombstones.orders.length > 0) {
+        const rm = new Set(delta.tombstones.orders);
+        for (const id of delta.tombstones.orders) deletedOrderIds.add(id);
+        const nLive = liveOrders.filter((o) => !rm.has(o.id));
+        const nOlder = olderOrders.filter((o) => !rm.has(o.id));
+        if (nLive.length !== liveOrders.length || nOlder.length !== olderOrders.length) {
+          liveOrders = nLive;
+          olderOrders = nOlder;
+          ordersDirty = true;
+          mutated = true;
+        }
+      }
+      if (delta.orders.length > 0) {
+        const liveMap = new Map(liveOrders.map((o, i) => [o.id, i]));
+        const olderMap = new Map(olderOrders.map((o, i) => [o.id, i]));
+        for (const o of delta.orders) {
+          if (!o?.id || deletedOrderIds.has(o.id)) continue;
+          if (!knownOrderIds.has(o.id)) {
+            knownOrderIds.add(o.id);
+            newlyArrived.push(o);
+          }
+          const li = liveMap.get(o.id);
+          if (li !== undefined) {
+            liveOrders[li] = o;
+          } else {
+            const oi = olderMap.get(o.id);
+            if (oi !== undefined) {
+              olderOrders[oi] = o;
+            } else {
+              liveOrders = [o, ...liveOrders];
+              liveMap.set(o.id, 0);
+            }
+          }
+          ordersDirty = true;
+          mutated = true;
+        }
+      }
+
+      if (delta.tombstones.stockLogs.length > 0) {
+        const rm = new Set(delta.tombstones.stockLogs);
+        for (const id of delta.tombstones.stockLogs) deletedStockLogIds.add(id);
+        liveStockLogs = liveStockLogs.filter((l) => !rm.has(l.id));
+        olderStockLogs = olderStockLogs.filter((l) => !rm.has(l.id));
+        stockLogsDirty = true;
+        mutated = true;
+      }
+      if (delta.stockLogs.length > 0) {
+        const map = new Map(liveStockLogs.map((l) => [l.id, l]));
+        for (const l of delta.stockLogs) {
+          if (l?.id && !deletedStockLogIds.has(l.id)) {
+            map.set(l.id, l);
+            stockLogsDirty = true;
+            mutated = true;
+          }
+        }
+        liveStockLogs = Array.from(map.values());
+      }
+
+      if (delta.tombstones.staff.length > 0 || delta.staff.length > 0) {
+        const rm = new Set(delta.tombstones.staff);
+        for (const id of delta.tombstones.staff) deletedStaffIds.add(id);
+        const map = new Map(staff.filter((s) => !rm.has(s.id)).map((s) => [s.id, s]));
+        for (const s of delta.staff) {
+          if (s?.id && !deletedStaffIds.has(s.id)) map.set(s.id, s);
+        }
+        staff = Array.from(map.values());
+        staffDirty = true;
+        mutated = true;
+      }
+
+      if (delta.tombstones.priceRecords.length > 0 || delta.priceRecords.length > 0) {
+        const rm = new Set(delta.tombstones.priceRecords);
+        for (const id of delta.tombstones.priceRecords) deletedPriceIds.add(id);
+        const map = new Map(priceRecords.filter((p) => !rm.has(p.id)).map((p) => [p.id, p]));
+        for (const p of delta.priceRecords) {
+          if (p?.id && !deletedPriceIds.has(p.id)) map.set(p.id, p);
+        }
+        priceRecords = Array.from(map.values());
+        pricesDirty = true;
+        mutated = true;
+      }
+
+      if (delta.tombstones.problemCustomers.length > 0 || delta.problemCustomers.length > 0) {
+        const rm = new Set(delta.tombstones.problemCustomers);
+        for (const id of delta.tombstones.problemCustomers) deletedProblemIds.add(id);
+        const map = new Map(
+          problemCustomers.filter((c) => !rm.has(c.id)).map((c) => [c.id, c])
+        );
+        for (const c of delta.problemCustomers) {
+          if (c?.id && !deletedProblemIds.has(c.id)) map.set(c.id, c);
+        }
+        problemCustomers = Array.from(map.values());
+        problemsDirty = true;
+        mutated = true;
+      }
+
+      if (mutated) {
+        emit(newlyArrived);
+      }
+    } finally {
+      supabaseDeltaInFlight = false;
+    }
+  };
+
+  const scheduleSupabaseDeltaCheck = () => {
+    if (disposed || !supabaseModeActive || typeof window === 'undefined') return;
+    if (supabaseDeltaDebounceTimer !== null) return;
+    supabaseDeltaDebounceTimer = window.setTimeout(() => {
+      supabaseDeltaDebounceTimer = null;
+      void runSupabaseDeltaCheck();
+    }, 75);
+  };
+
+  const scheduleSupabaseRecoveryRetry = () => {
+    if (disposed || supabaseModeActive || typeof window === 'undefined') return;
+    if (supabaseRecoveryTimer !== null) return;
+    supabaseRecoveryTimer = window.setInterval(() => {
+      if (disposed || supabaseModeActive) {
+        if (supabaseRecoveryTimer !== null) {
+          window.clearInterval(supabaseRecoveryTimer);
+          supabaseRecoveryTimer = null;
+        }
+        return;
+      }
+      void initOperationalBackend(true);
+    }, 15_000);
+  };
+
+  let initOperationalInFlight = false;
+  const initOperationalBackend = async (forceStatusCheck = false) => {
+    if (disposed || supabaseModeActive || initOperationalInFlight) return;
+    initOperationalInFlight = true;
+    try {
+      const supaReady = await ensureSupabaseAvailable(forceStatusCheck);
+      if (disposed) return;
+      if (!supaReady) {
+        if (isSupabaseConfiguredOnServer()) {
+          // Supabase is configured on the server (e.g. missing GRANT or schema); do NOT burn Firestore quota
+          syncErrorReported = true;
+          callbacks.onError(new Error(getSupabaseDiagnosticMessage()));
+          scheduleSupabaseRecoveryRetry();
+          return;
+        }
+        if (!nonRetryableHalted) {
+          attachFirestoreSubcollectionFallback();
+        }
+        return;
+      }
+
+      const boot = await bootstrapSupabaseWorkspace({
+        ordersLimit: ORDERS_PAGE_SIZE,
+        stockLogsLimit: STOCK_LOGS_PAGE_SIZE,
+        includeMonitoring: false,
+      });
+      if (disposed) return;
+
+      if (!boot || !boot.ok) {
+        if (isSupabaseConfiguredOnServer()) {
+          syncErrorReported = true;
+          callbacks.onError(new Error(getSupabaseDiagnosticMessage()));
+          scheduleSupabaseRecoveryRetry();
+          return;
+        }
+        if (!nonRetryableHalted) {
+          attachFirestoreSubcollectionFallback();
+        }
+        return;
+      }
+
+      if (supabaseRecoveryTimer !== null && typeof window !== 'undefined') {
+        window.clearInterval(supabaseRecoveryTimer);
+        supabaseRecoveryTimer = null;
+      }
+      if (syncErrorReported) {
+        syncErrorReported = false;
+        callbacks.onRecovered?.();
+      }
+
+      supabaseModeActive = true;
+      lastSupabaseDeltaCursor = boot.serverNow;
+
+    for (const id of boot.tombstones.orders) deletedOrderIds.add(id);
+    for (const id of boot.tombstones.stockLogs) deletedStockLogIds.add(id);
+    for (const id of boot.tombstones.products) deletedProductIds.add(id);
+    for (const id of boot.tombstones.staff) deletedStaffIds.add(id);
+    for (const id of boot.tombstones.priceRecords) deletedPriceIds.add(id);
+    for (const id of boot.tombstones.problemCustomers) deletedProblemIds.add(id);
+
+    products = boot.products;
+    liveOrders = boot.orders;
+    staff = boot.staff;
+    priceRecords = boot.priceRecords;
+    liveStockLogs = boot.stockLogs;
+    problemCustomers = boot.problemCustomers;
+    hasMoreOrders = boot.hasMoreOrders;
+    hasMoreStockLogs = boot.hasMoreStockLogs;
+
+    // One-time seamless Firestore -> Supabase backfill if Supabase workspace is empty
+    const supaIsEmpty =
+      products.length === 0 &&
+      liveOrders.length === 0 &&
+      staff.length === 0 &&
+      priceRecords.length === 0 &&
+      liveStockLogs.length === 0 &&
+      problemCustomers.length === 0;
+    const backfillKey = `drpos_supa_backfilled_v1_${uid}`;
+    const alreadyBackfilled =
+      typeof window !== 'undefined' && window.localStorage.getItem(backfillKey) === '1';
+
+    if (supaIsEmpty && !alreadyBackfilled && !isWarehouseViewer) {
+      try {
+        const [pSnap, oSnap, sSnap, prSnap, stkSnap, pcSnap] = await Promise.all([
+          getDocs(query(collection(db, 'workspaces', uid, 'products'), where('ownerUid', '==', uid))),
+          getDocs(query(collection(db, 'workspaces', uid, 'orders'), where('ownerUid', '==', uid), limit(250))),
+          getDocs(query(collection(db, 'workspaces', uid, 'staff'), where('ownerUid', '==', uid))),
+          getDocs(query(collection(db, 'workspaces', uid, 'priceRecords'), where('ownerUid', '==', uid))),
+          getDocs(query(collection(db, 'workspaces', uid, 'stockLogs'), where('ownerUid', '==', uid), limit(150))),
+          getDocs(query(collection(db, 'workspaces', uid, 'problemCustomers'), where('ownerUid', '==', uid))),
+        ]);
+        if (!disposed) {
+          const fsProducts = pSnap.docs.map((d) => stripProduct(d.data())).filter((p) => !deletedProductIds.has(p.id));
+          const fsOrders = oSnap.docs.map((d) => stripOrder(d.data())).filter((o) => !deletedOrderIds.has(o.id));
+          const fsStaff = sSnap.docs.map((d) => stripStaff(d.data())).filter((s) => !deletedStaffIds.has(s.id));
+          const fsPrices = prSnap.docs.map((d) => stripPriceRecord(d.data())).filter((p) => !deletedPriceIds.has(p.id));
+          const fsLogs = stkSnap.docs.map((d) => stripStockLog(d.data())).filter((l) => !deletedStockLogIds.has(l.id));
+          const fsProblems = pcSnap.docs.map((d) => stripProblemCustomer(d.data())).filter((c) => !deletedProblemIds.has(c.id));
+
+          if (
+            fsProducts.length > 0 ||
+            fsOrders.length > 0 ||
+            fsStaff.length > 0 ||
+            fsPrices.length > 0 ||
+            fsLogs.length > 0 ||
+            fsProblems.length > 0
+          ) {
+            products = fsProducts;
+            liveOrders = fsOrders.slice(0, ORDERS_PAGE_SIZE);
+            olderOrders = fsOrders.slice(ORDERS_PAGE_SIZE);
+            staff = fsStaff;
+            priceRecords = fsPrices;
+            liveStockLogs = fsLogs.slice(0, STOCK_LOGS_PAGE_SIZE);
+            olderStockLogs = fsLogs.slice(STOCK_LOGS_PAGE_SIZE);
+            problemCustomers = fsProblems;
+            hasMoreOrders = fsOrders.length >= ORDERS_PAGE_SIZE;
+            hasMoreStockLogs = fsLogs.length >= STOCK_LOGS_PAGE_SIZE;
+
+            void backfillWorkspaceToSupabaseOnce(uid, {
+              products: fsProducts,
+              orders: fsOrders,
+              staff: fsStaff,
+              priceRecords: fsPrices,
+              stockLogs: fsLogs,
+              problemCustomers: fsProblems,
+            });
+          } else if (typeof window !== 'undefined') {
+            window.localStorage.setItem(backfillKey, '1');
+          }
+        }
+      } catch {
+        // Non-fatal: proceed with empty Supabase workspace if Firestore quota is already exhausted
+      }
+    }
+
+    for (const o of [...liveOrders, ...olderOrders]) {
+      if (o?.id) knownOrderIds.add(o.id);
+    }
+
+    initialProductsLoaded = true;
+    initialOrdersLoaded = true;
+    initialStaffLoaded = true;
+    initialPricesLoaded = true;
+    initialStockLogsLoaded = true;
+    initialProblemsLoaded = true;
+    productsDirty = true;
+    ordersDirty = true;
+    staffDirty = true;
+    pricesDirty = true;
+    stockLogsDirty = true;
+    problemsDirty = true;
+
+    emit();
+    if (!isWarehouseViewer) {
+      triggerMongoBackfillIfReady();
+    }
+
+    supabaseRealtimeUnsub = subscribeToSupabaseRealtimeBroadcast(boot.realtimeTopic, (ev) => {
+      if (disposed || !supabaseModeActive) return;
+      const hasInlinePayload = Boolean(
+        ev.order ||
+          ev.product ||
+          ev.stockLog ||
+          ev.staff ||
+          ev.priceRecord ||
+          ev.problemCustomer ||
+          ev.updatedProducts?.length ||
+          ev.deletedOrderIds?.length ||
+          ev.deletedProductIds?.length ||
+          ev.deletedStaffIds?.length ||
+          ev.deletedPriceIds?.length ||
+          ev.deletedProblemIds?.length
+      );
+      if (hasInlinePayload) {
+        applyLocalSupabaseDelta(ev);
+      } else if (
+        ev.kind !== 'presence' &&
+        ev.kind !== 'activity'
+      ) {
+        scheduleSupabaseDeltaCheck();
+      }
+    });
+
+      if (typeof window !== 'undefined') {
+        const pollIntervalMs = hasRealtimeClientConfig() ? 22_000 : 4_500;
+        supabasePollTimer = window.setInterval(() => {
+          if (disposed || !supabaseModeActive) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          void runSupabaseDeltaCheck();
+        }, pollIntervalMs);
+      }
+    } finally {
+      initOperationalInFlight = false;
+    }
+  };
+
+  void initOperationalBackend();
 
   const loadMoreOrders = async (): Promise<boolean> => {
     if (disposed || nonRetryableHalted || loadingOrdersPage || !hasMoreOrders) return false;
@@ -1783,6 +2376,35 @@ export function subscribeToWorkspace(
         mongoOrdersCursor ||
         (olderOrders.length > 0 ? olderOrders[olderOrders.length - 1].createdAt : '') ||
         (liveOrders.length > 0 ? liveOrders[liveOrders.length - 1].createdAt : '');
+
+      if (oldestLoadedCreatedAt && supabaseModeActive) {
+        const supaRes = await queryOrdersSupabase({
+          cursorCreatedAt: oldestLoadedCreatedAt,
+          limit: ORDERS_PAGE_SIZE,
+        });
+        if (disposed) return false;
+        if (supaRes.usedSupabase && supaRes.orders.length > 0) {
+          hasPaginatedOrders = true;
+          const existingSet = new Set([
+            ...liveOrders.map((o) => o.id),
+            ...olderOrders.map((o) => o.id),
+          ]);
+          const fresh = supaRes.orders.filter(
+            (o) => !existingSet.has(o.id) && !deletedOrderIds.has(o.id)
+          );
+          for (const o of fresh) {
+            knownOrderIds.add(o.id);
+          }
+          if (fresh.length > 0) {
+            olderOrders = [...olderOrders, ...fresh];
+            ordersDirty = true;
+            mongoOrdersCursor = supaRes.nextCursor || fresh[fresh.length - 1].createdAt;
+            hasMoreOrders = supaRes.hasMore;
+            emit();
+            return true;
+          }
+        }
+      }
 
       if (oldestLoadedCreatedAt) {
         const excludeIds = [
@@ -1815,6 +2437,10 @@ export function subscribeToWorkspace(
             return true;
           }
         }
+      }
+
+      if (isSupabaseConfiguredOnServer()) {
+        return false;
       }
 
       const cursor = olderOrdersTailDoc || liveOrdersTailDoc;
@@ -1897,6 +2523,30 @@ export function subscribeToWorkspace(
         (olderStockLogs.length > 0 ? olderStockLogs[olderStockLogs.length - 1].createdAt : '') ||
         (liveStockLogs.length > 0 ? liveStockLogs[liveStockLogs.length - 1].createdAt : '');
 
+      if (oldestLogCreatedAt && supabaseModeActive) {
+        const supaRes = await queryStockLogsSupabase({
+          cursorCreatedAt: oldestLogCreatedAt,
+          limit: STOCK_LOGS_PAGE_SIZE,
+        });
+        if (disposed) return false;
+        if (supaRes.usedSupabase && supaRes.stockLogs.length > 0) {
+          hasPaginatedStockLogs = true;
+          const existingSet = new Set([
+            ...liveStockLogs.map((l) => l.id),
+            ...olderStockLogs.map((l) => l.id),
+          ]);
+          const fresh = supaRes.stockLogs.filter((l) => !existingSet.has(l.id));
+          if (fresh.length > 0) {
+            olderStockLogs = [...olderStockLogs, ...fresh];
+            stockLogsDirty = true;
+            mongoStockLogsCursor = supaRes.nextCursor || fresh[fresh.length - 1].createdAt;
+            hasMoreStockLogs = supaRes.hasMore;
+            emit();
+            return true;
+          }
+        }
+      }
+
       if (oldestLogCreatedAt) {
         const excludeIds = [
           ...liveStockLogs.map((l) => l.id),
@@ -1925,6 +2575,10 @@ export function subscribeToWorkspace(
             return true;
           }
         }
+      }
+
+      if (isSupabaseConfiguredOnServer()) {
+        return false;
       }
 
       const cursor = olderStockLogsTailDoc || liveStockLogsTailDoc;
@@ -2000,7 +2654,42 @@ export function subscribeToWorkspace(
     let fetched: Order[] = [];
     if (mongoRes.usedMongo) {
       fetched = mongoRes.orders;
-    } else if (params.mongoOnly || nonRetryableHalted) {
+      if (supabaseModeActive && !params.mongoOnly) {
+        const supaRes = await queryOrdersSupabase({
+          operatorEmail: params.operatorEmail || '',
+          staffName: params.staffName || '',
+          datePrefix: params.datePrefix || '',
+          dateFrom: params.dateFrom || '',
+          dateTo: params.dateTo || '',
+          paymentStatus: params.paymentStatus || '',
+          unpaidOnly: Boolean(params.unpaidOnly),
+          limit: limitNum,
+        });
+        if (supaRes.usedSupabase && supaRes.orders.length > 0) {
+          const seen = new Set(fetched.map((o) => o.id));
+          for (const o of supaRes.orders) {
+            if (o?.id && !seen.has(o.id)) {
+              fetched.push(o);
+              seen.add(o.id);
+            }
+          }
+        }
+      }
+    } else if (supabaseModeActive && !params.mongoOnly) {
+      const supaRes = await queryOrdersSupabase({
+        operatorEmail: params.operatorEmail || '',
+        staffName: params.staffName || '',
+        datePrefix: params.datePrefix || '',
+        dateFrom: params.dateFrom || '',
+        dateTo: params.dateTo || '',
+        paymentStatus: params.paymentStatus || '',
+        unpaidOnly: Boolean(params.unpaidOnly),
+        limit: limitNum,
+      });
+      if (supaRes.usedSupabase) {
+        fetched = supaRes.orders;
+      }
+    } else if (params.mongoOnly || nonRetryableHalted || isSupabaseConfiguredOnServer()) {
       return [];
     } else {
       // Firebase-only fallback: query matching date/status range directly from Firestore
@@ -2098,23 +2787,44 @@ export function subscribeToWorkspace(
     if (disposed) return [];
     const q = String(params.search || '').trim();
     if (!q) return [];
-    const mongoRes = await queryMoreOrdersFromMongo({
-      cursorCreatedAt: '',
-      excludeIds: [],
-      search: q,
-      operatorEmail: params.operatorEmail || '',
-      staffName: params.staffName || '',
-      paymentStatus: params.paymentStatus || '',
-      limit: params.limit || 60,
-    });
-    if (disposed || !mongoRes.usedMongo || mongoRes.orders.length === 0) {
-      return [];
+    const [mongoRes, supaRes] = await Promise.all([
+      queryMoreOrdersFromMongo({
+        cursorCreatedAt: '',
+        excludeIds: [],
+        search: q,
+        operatorEmail: params.operatorEmail || '',
+        staffName: params.staffName || '',
+        paymentStatus: params.paymentStatus || '',
+        limit: params.limit || 60,
+      }),
+      supabaseModeActive
+        ? queryOrdersSupabase({
+            search: q,
+            operatorEmail: params.operatorEmail || '',
+            staffName: params.staffName || '',
+            paymentStatus: params.paymentStatus || '',
+            limit: params.limit || 60,
+          })
+        : Promise.resolve({ usedSupabase: false, orders: [] as Order[], hasMore: false, nextCursor: '' }),
+    ]);
+    if (disposed) return [];
+    const combinedMap = new Map<string, Order>();
+    for (const o of supaRes.usedSupabase ? supaRes.orders : []) {
+      if (o?.id && !deletedOrderIds.has(o.id)) combinedMap.set(o.id, o);
     }
+    for (const o of mongoRes.usedMongo ? mongoRes.orders : []) {
+      if (o?.id && !deletedOrderIds.has(o.id) && !combinedMap.has(o.id)) {
+        combinedMap.set(o.id, o);
+      }
+    }
+    const mergedResults = Array.from(combinedMap.values());
+    if (mergedResults.length === 0) return [];
+
     const existingSet = new Set([
       ...liveOrders.map((o) => o.id),
       ...olderOrders.map((o) => o.id),
     ]);
-    const fresh = mongoRes.orders.filter(
+    const fresh = mergedResults.filter(
       (o) => o?.id && !existingSet.has(o.id) && !deletedOrderIds.has(o.id)
     );
     if (fresh.length > 0) {
@@ -2123,7 +2833,7 @@ export function subscribeToWorkspace(
       ordersDirty = true;
       emit();
     }
-    return mongoRes.orders.filter((o) => o?.id && !deletedOrderIds.has(o.id));
+    return mergedResults;
   };
 
   const evictOrders = (ids: string[]) => {
@@ -2318,6 +3028,9 @@ export function subscribeToWorkspace(
   const onVisibleOrOnline = () => {
     if (disposed) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (supabaseModeActive) {
+      void runSupabaseDeltaCheck();
+    }
     void runMongoDeltaCheck();
   };
 
@@ -2328,7 +3041,7 @@ export function subscribeToWorkspace(
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibleOrOnline);
     }
-    // Firestore realtime onSnapshot handles live updates instantly; poll MongoDB every 30s for cross-device archival sync
+    // Firestore realtime onSnapshot or Supabase Realtime handles live updates; poll MongoDB every 30s for cross-device archival sync
     mongoPollTimer = window.setInterval(() => {
       if (disposed) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -2339,6 +3052,11 @@ export function subscribeToWorkspace(
   let retryProbeInFlight = false;
   const retryListeners = () => {
     if (disposed || retryProbeInFlight) return;
+    if (supabaseModeActive) {
+      void runSupabaseDeltaCheck();
+    } else if (isSupabaseConfiguredOnServer()) {
+      void initOperationalBackend(true);
+    }
     if (!nonRetryableHalted) {
       syncErrorReported = false;
       clearAllRetryTimers();
@@ -2386,6 +3104,7 @@ export function subscribeToWorkspace(
       disposed = true;
       clearAllRetryTimers();
       unsubLocalBroadcast();
+      supabaseRealtimeUnsub();
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', onVisibleOrOnline);
         window.removeEventListener('online', onVisibleOrOnline);
@@ -2395,6 +3114,18 @@ export function subscribeToWorkspace(
         if (mongoPollTimer !== null) {
           window.clearInterval(mongoPollTimer);
           mongoPollTimer = null;
+        }
+        if (supabasePollTimer !== null) {
+          window.clearInterval(supabasePollTimer);
+          supabasePollTimer = null;
+        }
+        if (supabaseRecoveryTimer !== null) {
+          window.clearInterval(supabaseRecoveryTimer);
+          supabaseRecoveryTimer = null;
+        }
+        if (supabaseDeltaDebounceTimer !== null) {
+          window.clearTimeout(supabaseDeltaDebounceTimer);
+          supabaseDeltaDebounceTimer = null;
         }
         if (emitTimerId !== null) {
           window.clearTimeout(emitTimerId);
@@ -2441,6 +3172,16 @@ export async function saveProductFs(
   const cleanSell = Math.max(0, Number(payload.sellingPrice) || 0);
   const cleanPromo = Math.max(0, Number(payload.promotion) || 0);
   const cleanOp = operatorEmail.trim().toLowerCase().slice(0, 200);
+
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await saveProductSupabase(payload, {
+      operatorEmail: cleanOp,
+      defaultWarehouse: settings.warehouses[0] || '',
+      defaultCategory: settings.categories[0] || 'ទូទៅ',
+    });
+    return;
+  }
+
   const existing = payload.id ? currentProducts.find((p) => p.id === payload.id) : undefined;
   if (existing) {
     const prodPath = `workspaces/${uid}/products/${existing.id}`;
@@ -2560,6 +3301,11 @@ export async function updateProductImageFs(
   if (!cleanId) throw new Error('Product ID is required.');
   if (!cleanUrl) throw new Error('Product image URL is required.');
 
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await updateProductImageSupabase(cleanId, cleanUrl);
+    return;
+  }
+
   const prodPath = `workspaces/${uid}/products/${cleanId}`;
   try {
     await updateDoc(doc(db, 'workspaces', uid, 'products', cleanId), {
@@ -2573,6 +3319,10 @@ export async function updateProductImageFs(
 }
 
 export async function deleteProductFs(uid: string, productId: string): Promise<void> {
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await deleteProductSupabase(productId);
+    return;
+  }
   const path = `workspaces/${uid}/products/${productId}`;
   try {
     await deleteDoc(doc(db, 'workspaces', uid, 'products', productId));
@@ -2582,6 +3332,10 @@ export async function deleteProductFs(uid: string, productId: string): Promise<v
 }
 
 export async function reorderProductsFs(uid: string, orderedIds: string[]): Promise<void> {
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await reorderProductsSupabase(orderedIds);
+    return;
+  }
   const path = `workspaces/${uid}/products`;
   const batch = writeBatch(db);
   orderedIds.forEach((id, idx) => {
@@ -2607,11 +3361,17 @@ export async function addStockLogFs(
   if (!productId || qty <= 0) {
     throw new Error('សូមជ្រើសរើសទំនិញ និងចំនួនស្តុកបន្ថែមអោយបានត្រឹមត្រូវ។');
   }
+  const cleanOp = operatorEmail.trim().toLowerCase().slice(0, 200);
+
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await addStockLogSupabase(productId, qty, cleanOp);
+    return;
+  }
+
   const prodRef = doc(db, 'workspaces', uid, 'products', productId);
   const logId = makeDocId('stk');
   const logRef = doc(db, 'workspaces', uid, 'stockLogs', logId);
   const now = new Date();
-  const cleanOp = operatorEmail.trim().toLowerCase().slice(0, 200);
   let createdEntry: StockLogEntry | null = null;
 
   try {
@@ -2706,6 +3466,32 @@ export async function createOrderFs(
     throw new Error(
       'មិនអនុញ្ញាតឱ្យបញ្ជាទិញជាដាច់ខាត៖ សូមបំពេញ ឈ្មោះអតិថិជន, លេខទូរស័ព្ទ, អាសយដ្ឋាន, ឈ្មោះហាង និង ឈ្មោះ Groups ជាមុនសិន!'
     );
+  }
+
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    const resolvedStaffName = String(payload.staffName || staff[0]?.name || displayName)
+      .trim()
+      .slice(0, 120);
+    const res = await createOrderSupabase({
+      items: rawItems,
+      ...(payload.date ? { date: String(payload.date).slice(0, 32) } : {}),
+      ...(payload.time ? { time: String(payload.time).slice(0, 32) } : {}),
+      customerName: customerNameClean,
+      customerPhone: customerPhoneClean,
+      customerAddress: customerAddressClean,
+      storeName: storeNameClean,
+      groupName: groupNameClean,
+      staffName: resolvedStaffName,
+      defaultWarehouse: settings.warehouses[0] || '',
+      paymentStatus: payload.paymentStatus === 'unpaid' ? 'unpaid' : 'paid',
+      dueDate: String(payload.dueDate || '').trim().slice(0, 32),
+      note: String(payload.note || '').trim().slice(0, 1000),
+      discountType: payload.discountType === 'percent' ? 'percent' : 'amount',
+      discountValue: Math.max(0, Number(payload.discountValue) || 0),
+      createdByEmail: userEmail,
+      operatorEmail: operatorEmail || userEmail,
+    });
+    return res.order;
   }
 
   const orderId = makeDocId('ord');
@@ -2940,6 +3726,11 @@ export async function updateOrderFs(
   orderId: string,
   payload: Partial<Order>
 ): Promise<void> {
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await updateOrderSupabase(orderId, payload);
+    return;
+  }
+
   const orderRef = doc(db, 'workspaces', uid, 'orders', orderId);
   const now = new Date();
   let mirroredOrder: Order | null = null;
@@ -3181,9 +3972,14 @@ export async function updateOrderFs(
 export async function deleteOrderFs(uid: string, orderId: string): Promise<void> {
   const cleanId = String(orderId || '').trim();
   if (!cleanId) return;
+  markOrdersDeletedLocally([cleanId]);
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await deleteOrderSupabase(cleanId);
+    await deleteOrdersFromMongoSync([cleanId]);
+    return;
+  }
   const orderRef = doc(db, 'workspaces', uid, 'orders', cleanId);
   const now = new Date();
-  markOrdersDeletedLocally([cleanId]);
   try {
     await runTransaction(db, async (tx) => {
       const orderSnap = await tx.get(orderRef);
@@ -3228,6 +4024,16 @@ export async function deleteOrdersNoRestoreFs(
 
   if (uniqueIds.length > 0) {
     markOrdersDeletedLocally(uniqueIds);
+  }
+
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    const supaDeletedIds = await bulkDeleteOrdersSupabase(uniqueIds, scope || undefined);
+    if (supaDeletedIds.length > 0) {
+      markOrdersDeletedLocally(supaDeletedIds);
+    }
+    const allDeleted = Array.from(new Set([...uniqueIds, ...supaDeletedIds]));
+    await deleteOrdersFromMongoSync(allDeleted, scope || undefined);
+    return;
   }
 
   try {
@@ -3288,6 +4094,10 @@ export async function addProblemCustomerFs(
   uid: string,
   payload: { name: string; phone: string; note: string; sourceOrderId?: string }
 ): Promise<void> {
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await addProblemCustomerSupabase(payload);
+    return;
+  }
   const id = makeDocId('prob');
   const path = `workspaces/${uid}/problemCustomers/${id}`;
   try {
@@ -3308,6 +4118,10 @@ export async function addProblemCustomerFs(
 }
 
 export async function deleteProblemCustomerFs(uid: string, id: string): Promise<void> {
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await deleteProblemCustomerSupabase(id);
+    return;
+  }
   const path = `workspaces/${uid}/problemCustomers/${id}`;
   try {
     await deleteDoc(doc(db, 'workspaces', uid, 'problemCustomers', id));
@@ -3324,6 +4138,11 @@ export async function saveStaffFs(
   const name = String(payload.name || '').trim().slice(0, 200);
   if (!name) throw new Error('សូមបញ្ចូលឈ្មោះបុគ្គលិក។');
   const cleanOp = operatorEmail.trim().toLowerCase().slice(0, 200);
+
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await saveStaffSupabase(payload, cleanOp);
+    return;
+  }
 
   if (payload.id) {
     const path = `workspaces/${uid}/staff/${payload.id}`;
@@ -3363,6 +4182,10 @@ export async function saveStaffFs(
 }
 
 export async function deleteStaffFs(uid: string, staffId: string): Promise<void> {
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await deleteStaffSupabase(staffId);
+    return;
+  }
   const path = `workspaces/${uid}/staff/${staffId}`;
   try {
     await deleteDoc(doc(db, 'workspaces', uid, 'staff', staffId));
@@ -3379,6 +4202,11 @@ export async function savePriceRecordFs(
   const productName = payload.productName.trim().slice(0, 200);
   if (!productName) throw new Error('សូមបញ្ចូលឈ្មោះទំនិញ។');
   const cleanOp = operatorEmail.trim().toLowerCase().slice(0, 200);
+
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await savePriceRecordSupabase(payload, cleanOp);
+    return;
+  }
 
   if (payload.id) {
     const path = `workspaces/${uid}/priceRecords/${payload.id}`;
@@ -3415,6 +4243,10 @@ export async function savePriceRecordFs(
 }
 
 export async function deletePriceRecordFs(uid: string, id: string): Promise<void> {
+  if (await ensureSupabaseOrThrowIfConfigured()) {
+    await deletePriceRecordSupabase(id);
+    return;
+  }
   const path = `workspaces/${uid}/priceRecords/${id}`;
   try {
     await deleteDoc(doc(db, 'workspaces', uid, 'priceRecords', id));
@@ -3449,6 +4281,7 @@ export async function updateSettingsFs(
         : 'kr',
     currency:
       rawMerged.currency === 'kh' || rawMerged.currency === 'kr' ? rawMerged.currency : 'en',
+    adminCurrencies: sanitizeAdminCurrenciesMap(rawMerged.adminCurrencies),
     soundEnabled: Boolean(rawMerged.soundEnabled),
     warehouses: (Array.isArray(rawMerged.warehouses) ? rawMerged.warehouses : [])
       .map((x) => String(x || ''))
@@ -3703,8 +4536,11 @@ export async function deleteAccountWorkspaceFs(
   const allSubEmails = Array.from(subEmailSet);
   const allWhEmails = Array.from(whEmailSet);
 
-  // 1. Purge MongoDB workspace partition BEFORE auth.currentUser is deleted (requires valid ID token)
-  const mongoDeleted = await deleteWorkspaceFromMongoSync(allEmails);
+  // 1. Purge MongoDB & Supabase workspace partitions BEFORE auth.currentUser is deleted (requires valid ID token)
+  const [mongoDeleted] = await Promise.all([
+    deleteWorkspaceFromMongoSync(allEmails),
+    deleteWorkspaceFromSupabaseSync().catch(() => false),
+  ]);
   if (!mongoDeleted && typeof navigator !== 'undefined' && navigator.onLine !== false) {
     const detail = getLastMongoErrorDetail();
     throw new Error(
@@ -3820,6 +4656,21 @@ export async function upsertSalePresenceFs(
   const queueKey = `${uid}:${cleanId}`;
   return enqueuePresenceWrite(queueKey, async () => {
     if (!auth.currentUser || auth.currentUser.uid !== uid) return;
+    if (await ensureSupabaseAvailable()) {
+      const ok = await upsertSalePresenceSupabase({
+        presenceId: cleanId,
+        saleName: cleanName,
+        saleKey: cleanKey,
+        ownerAdminEmail: payload.ownerAdminEmail.trim().toLowerCase().slice(0, 200),
+        online: Boolean(payload.online),
+        activePage: String(payload.activePage || 'dashboard').slice(0, 64),
+        deviceType: String(payload.deviceType || 'desktop').slice(0, 32),
+        loggedInAt: String(payload.loggedInAt || new Date().toISOString()).slice(0, 64),
+      });
+      if (ok) return;
+    }
+    if (isSupabaseConfiguredOnServer()) return;
+
     const ref = doc(db, 'workspaces', uid, 'salePresence', cleanId);
     const nowIso = new Date().toISOString();
     const cleanLoggedInAt = String(payload.loggedInAt || nowIso).slice(0, 64);
@@ -3881,6 +4732,11 @@ export async function markSalePresenceOfflineFs(
   const queueKey = `${uid}:${cleanId}`;
   return enqueuePresenceWrite(queueKey, async () => {
     if (!auth.currentUser || auth.currentUser.uid !== uid) return;
+    if (await ensureSupabaseAvailable()) {
+      const ok = await markSalePresenceOfflineSupabase(cleanId);
+      if (ok) return;
+    }
+    if (isSupabaseConfiguredOnServer()) return;
     try {
       await updateDoc(doc(db, 'workspaces', uid, 'salePresence', cleanId), {
         online: false,
@@ -3904,66 +4760,193 @@ export function subscribeToSalePresence(
   let hasInitialServerSnap = false;
 
   let unsub: Unsubscribe = () => {};
+  let supaRealtimeUnsub: () => void = () => {};
+  let supaPollTimer: number | null = null;
+  let deltaInFlight = false;
+  let deltaCursor = new Date().toISOString();
+  const supaPresenceMap = new Map<string, SalePresence>();
   let disposed = false;
 
-  unsub = onSnapshot(
-    q,
-    (snap) => {
-      const nowMs = Date.now();
-      const activeIds = new Set<string>();
-      const list = snap.docs.map((d) => {
-        activeIds.add(d.id);
-        const data = d.data() as Record<string, unknown>;
-        const srvTs = data.serverUpdatedAt as { toMillis?: () => number } | undefined;
-        const srvMs = srvTs && typeof srvTs.toMillis === 'function' ? srvTs.toMillis() : '';
-        const sig = `${Boolean(data.online)}|${String(data.lastSeenAt || '')}|${String(
-          data.activePage || ''
-        )}|${srvMs}`;
+  const applySupabasePresenceList = (items: SalePresence[], isDelta: boolean) => {
+    const nowMs = Date.now();
+    if (!isDelta) {
+      supaPresenceMap.clear();
+      for (const p of items) {
+        if (p?.id) supaPresenceMap.set(p.id, p);
+      }
+    } else {
+      for (const p of items) {
+        if (p?.id) supaPresenceMap.set(p.id, p);
+      }
+    }
 
-        const prev = observedMap.get(d.id);
-        let observedAtMs = prev?.observedAtMs;
-        if (!snap.metadata.fromCache && hasInitialServerSnap) {
-          if (!prev || prev.sig !== sig) {
+    const activeIds = new Set<string>();
+    const list: SalePresence[] = [];
+    for (const item of supaPresenceMap.values()) {
+      activeIds.add(item.id);
+      const sig = `${Boolean(item.online)}|${item.lastSeenAt || ''}|${item.activePage || ''}|${item.serverUpdatedMs || ''}`;
+      const prev = observedMap.get(item.id);
+      let observedAtMs = prev?.observedAtMs;
+      if (hasInitialServerSnap) {
+        if (!prev || prev.sig !== sig) {
+          observedAtMs = nowMs;
+          observedMap.set(item.id, { sig, observedAtMs });
+        }
+      } else if (!prev) {
+        observedMap.set(item.id, { sig, observedAtMs: 0 });
+      }
+      list.push({
+        ...item,
+        ...(observedAtMs ? { observedAtMs } : {}),
+      });
+    }
+
+    for (const cachedId of observedMap.keys()) {
+      if (!activeIds.has(cachedId)) observedMap.delete(cachedId);
+    }
+    hasInitialServerSnap = true;
+    onUpdate(list);
+  };
+
+  const fetchSupaPresenceDelta = async () => {
+    if (disposed || deltaInFlight) return;
+    deltaInFlight = true;
+    try {
+      const delta = await fetchSupabaseChanges(deltaCursor, true);
+      if (disposed || !delta || !delta.ok) return;
+      deltaCursor = delta.serverNow || deltaCursor;
+      if (delta.salePresence.length > 0) {
+        applySupabasePresenceList(delta.salePresence, true);
+      }
+    } finally {
+      deltaInFlight = false;
+    }
+  };
+
+  const onVisible = () => {
+    if (disposed) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    void fetchSupaPresenceDelta();
+  };
+
+  const attachFirestorePresence = () => {
+    if (disposed) return;
+    unsub = onSnapshot(
+      q,
+      (snap) => {
+        const nowMs = Date.now();
+        const activeIds = new Set<string>();
+        const list = snap.docs.map((d) => {
+          activeIds.add(d.id);
+          const data = d.data() as Record<string, unknown>;
+          const srvTs = data.serverUpdatedAt as { toMillis?: () => number } | undefined;
+          const srvMs = srvTs && typeof srvTs.toMillis === 'function' ? srvTs.toMillis() : '';
+          const sig = `${Boolean(data.online)}|${String(data.lastSeenAt || '')}|${String(
+            data.activePage || ''
+          )}|${srvMs}`;
+
+          const prev = observedMap.get(d.id);
+          let observedAtMs = prev?.observedAtMs;
+          if (!snap.metadata.fromCache && hasInitialServerSnap) {
+            if (!prev || prev.sig !== sig) {
+              observedAtMs = nowMs;
+              observedMap.set(d.id, { sig, observedAtMs });
+            }
+          } else if (!prev) {
+            observedMap.set(d.id, { sig, observedAtMs: 0 });
+          } else if (prev.sig !== sig && !snap.metadata.fromCache) {
             observedAtMs = nowMs;
             observedMap.set(d.id, { sig, observedAtMs });
           }
-        } else if (!prev) {
-          observedMap.set(d.id, { sig, observedAtMs: 0 });
-        } else if (prev.sig !== sig && !snap.metadata.fromCache) {
-          observedAtMs = nowMs;
-          observedMap.set(d.id, { sig, observedAtMs });
-        }
 
-        return stripSalePresence(data, observedAtMs || undefined);
-      });
+          return stripSalePresence(data, observedAtMs || undefined);
+        });
 
-      for (const cachedId of observedMap.keys()) {
-        if (!activeIds.has(cachedId)) {
-          observedMap.delete(cachedId);
+        for (const cachedId of observedMap.keys()) {
+          if (!activeIds.has(cachedId)) {
+            observedMap.delete(cachedId);
+          }
+        }
+        if (!snap.metadata.fromCache) {
+          hasInitialServerSnap = true;
+        }
+        onUpdate(list);
+      },
+      (err) => {
+        if (isNonRetryableFirestoreError(err)) {
+          disposed = true;
+          unsub();
+        }
+        if (onError) {
+          try {
+            handleFirestoreError(err, OperationType.LIST, path);
+          } catch (wrapped) {
+            onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
         }
       }
-      if (!snap.metadata.fromCache) {
-        hasInitialServerSnap = true;
+    );
+  };
+
+  void (async () => {
+    const supaReady = await ensureSupabaseAvailable();
+    if (disposed) return;
+    if (!supaReady) {
+      if (!isSupabaseConfiguredOnServer()) {
+        attachFirestorePresence();
       }
-      onUpdate(list);
-    },
-    (err) => {
-      if (isNonRetryableFirestoreError(err)) {
-        disposed = true;
-        unsub();
-      }
-      if (onError) {
-        try {
-          handleFirestoreError(err, OperationType.LIST, path);
-        } catch (wrapped) {
-          onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-        }
-      }
+      return;
     }
-  );
+
+    const boot = await bootstrapSupabaseWorkspace({
+      ordersLimit: 20,
+      stockLogsLimit: 15,
+      includeMonitoring: true,
+    });
+    if (disposed) return;
+    if (!boot || !boot.ok) {
+      if (!isSupabaseConfiguredOnServer()) {
+        attachFirestorePresence();
+      }
+      return;
+    }
+
+    deltaCursor = boot.serverNow;
+    applySupabasePresenceList(boot.salePresence || [], false);
+
+    supaRealtimeUnsub = subscribeToSupabaseRealtimeBroadcast(boot.realtimeTopic, (ev) => {
+      if (disposed) return;
+      if (ev.kind === 'presence') {
+        void fetchSupaPresenceDelta();
+      }
+    });
+
+    if (typeof window !== 'undefined') {
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisible);
+      }
+      const intervalMs = hasRealtimeClientConfig() ? 20_000 : 10_000;
+      supaPollTimer = window.setInterval(() => {
+        if (disposed) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        void fetchSupaPresenceDelta();
+      }, intervalMs);
+    }
+  })();
+
   return () => {
     disposed = true;
     unsub();
+    supaRealtimeUnsub();
+    if (typeof window !== 'undefined') {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisible);
+      }
+      if (supaPollTimer !== null) {
+        window.clearInterval(supaPollTimer);
+        supaPollTimer = null;
+      }
+    }
   };
 }
 
@@ -4018,6 +5001,16 @@ export async function logSaleActivityFs(
   const cleanSaleKey = String(payload.saleKey || '').trim().toLowerCase().slice(0, 200);
   if (!cleanSaleName || !cleanSaleKey) return;
 
+  if (await ensureSupabaseAvailable()) {
+    const ok = await logSaleActivitySupabase({
+      ...payload,
+      saleName: cleanSaleName,
+      saleKey: cleanSaleKey,
+    });
+    if (ok) return;
+  }
+  if (isSupabaseConfiguredOnServer()) return;
+
   const id = makeDocId('act');
   const path = `workspaces/${uid}/activityLogs/${id}`;
   const docBody: Record<string, unknown> = {
@@ -4064,7 +5057,49 @@ export function subscribeToSaleActivityLogs(
   const path = `workspaces/${uid}/activityLogs`;
   const logsCol = collection(db, 'workspaces', uid, 'activityLogs');
   let unsub: Unsubscribe = () => {};
+  let supaRealtimeUnsub: () => void = () => {};
+  let supaPollTimer: number | null = null;
+  let deltaInFlight = false;
+  let deltaCursor = new Date().toISOString();
+  const supaActivityMap = new Map<string, SaleActivityLog>();
   let disposed = false;
+
+  const emitSupabaseActivity = () => {
+    const cutoffMs = getLogRetentionCutoffMs();
+    const sorted = Array.from(supaActivityMap.values())
+      .filter((item) => !isTimestampExpired(item.createdAt, item.serverCreatedMs, cutoffMs))
+      .sort(
+        (a, b) =>
+          (b.serverCreatedMs || Date.parse(b.createdAt) || 0) -
+          (a.serverCreatedMs || Date.parse(a.createdAt) || 0)
+      )
+      .slice(0, 120);
+    onUpdate(sorted);
+  };
+
+  const fetchSupaActivityDelta = async () => {
+    if (disposed || deltaInFlight) return;
+    deltaInFlight = true;
+    try {
+      const delta = await fetchSupabaseChanges(deltaCursor, true);
+      if (disposed || !delta || !delta.ok) return;
+      deltaCursor = delta.serverNow || deltaCursor;
+      if (delta.saleActivityLogs.length > 0) {
+        for (const item of delta.saleActivityLogs) {
+          if (item?.id) supaActivityMap.set(item.id, item);
+        }
+        emitSupabaseActivity();
+      }
+    } finally {
+      deltaInFlight = false;
+    }
+  };
+
+  const onVisible = () => {
+    if (disposed) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    void fetchSupaActivityDelta();
+  };
 
   const attach = (withOrderBy: boolean) => {
     unsub();
@@ -4102,10 +5137,69 @@ export function subscribeToSaleActivityLogs(
     );
   };
 
-  attach(true);
+  void (async () => {
+    const supaReady = await ensureSupabaseAvailable();
+    if (disposed) return;
+    if (!supaReady) {
+      if (!isSupabaseConfiguredOnServer()) {
+        attach(true);
+      }
+      return;
+    }
+
+    const boot = await bootstrapSupabaseWorkspace({
+      ordersLimit: 20,
+      stockLogsLimit: 15,
+      includeMonitoring: true,
+    });
+    if (disposed) return;
+    if (!boot || !boot.ok) {
+      if (!isSupabaseConfiguredOnServer()) {
+        attach(true);
+      }
+      return;
+    }
+
+    deltaCursor = boot.serverNow;
+    supaActivityMap.clear();
+    for (const item of boot.saleActivityLogs || []) {
+      if (item?.id) supaActivityMap.set(item.id, item);
+    }
+    emitSupabaseActivity();
+
+    supaRealtimeUnsub = subscribeToSupabaseRealtimeBroadcast(boot.realtimeTopic, (ev) => {
+      if (disposed) return;
+      if (ev.kind === 'activity') {
+        void fetchSupaActivityDelta();
+      }
+    });
+
+    if (typeof window !== 'undefined') {
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisible);
+      }
+      const intervalMs = hasRealtimeClientConfig() ? 22_000 : 12_000;
+      supaPollTimer = window.setInterval(() => {
+        if (disposed) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        void fetchSupaActivityDelta();
+      }, intervalMs);
+    }
+  })();
+
   return () => {
     disposed = true;
     unsub();
+    supaRealtimeUnsub();
+    if (typeof window !== 'undefined') {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisible);
+      }
+      if (supaPollTimer !== null) {
+        window.clearInterval(supaPollTimer);
+        supaPollTimer = null;
+      }
+    }
   };
 }
 
@@ -4193,6 +5287,26 @@ export async function purgeExpiredStockLogsFs(
   const cutoffMs = getLogRetentionCutoffMs(days);
   const cutoffIso = new Date(cutoffMs).toISOString();
 
+  const supaPurge = await purgeExpiredLogsSupabase('stockLogs', days).catch(() => ({
+    usedSupabase: false,
+    deletedCount: 0,
+    deletedIds: [] as string[],
+  }));
+
+  if (supaPurge.usedSupabase || isSupabaseConfiguredOnServer()) {
+    if (supaPurge.deletedIds.length > 0) {
+      await deleteStockLogsFromMongoSync(supaPurge.deletedIds).catch(() => false);
+    }
+    const mongoCutoff = await purgeExpiredStockLogsFromMongoSync(cutoffIso).catch(() => ({
+      ok: false,
+      deletedCount: 0,
+    }));
+    return {
+      deletedCount: Math.max(supaPurge.deletedCount, mongoCutoff.deletedCount),
+      deletedIds: supaPurge.deletedIds,
+    };
+  }
+
   const deletedIds = await purgeExpiredSubcollectionDocsFs(uid, 'stockLogs', cutoffMs, cutoffIso);
   if (deletedIds.length > 0) {
     await deleteStockLogsFromMongoSync(deletedIds).catch(() => false);
@@ -4215,6 +5329,18 @@ export async function purgeExpiredActivityLogsFs(
   if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) {
     return { deletedCount: 0, deletedIds: [] };
   }
+  const supaPurge = await purgeExpiredLogsSupabase('activityLogs', days).catch(() => ({
+    usedSupabase: false,
+    deletedCount: 0,
+    deletedIds: [] as string[],
+  }));
+  if (supaPurge.usedSupabase || isSupabaseConfiguredOnServer()) {
+    return {
+      deletedCount: supaPurge.deletedCount,
+      deletedIds: supaPurge.deletedIds,
+    };
+  }
+
   const cutoffMs = getLogRetentionCutoffMs(days);
   const cutoffIso = new Date(cutoffMs).toISOString();
 

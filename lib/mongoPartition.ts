@@ -651,7 +651,19 @@ function buildOperatorMongoFilter(opEmail: string, masterEmail: string): Record<
       ],
     };
   }
-  return { operatorEmail: opEmail };
+  return {
+    $or: [
+      { operatorEmail: opEmail },
+      {
+        operatorEmail: { $in: ['', null] },
+        createdByEmail: opEmail,
+      },
+      {
+        operatorEmail: { $exists: false },
+        createdByEmail: opEmail,
+      },
+    ],
+  };
 }
 
 function stripPricesFromOrder(order: Order): Order {
@@ -915,7 +927,17 @@ export async function runMongoSync(
           },
         ];
       } else {
-        scopeFilter.operatorEmail = scopeOperatorEmail;
+        scopeFilter.$or = [
+          { operatorEmail: scopeOperatorEmail },
+          {
+            operatorEmail: { $in: ['', null] },
+            createdByEmail: scopeOperatorEmail,
+          },
+          {
+            operatorEmail: { $exists: false },
+            createdByEmail: scopeOperatorEmail,
+          },
+        ];
       }
     }
     if (scopeStaffName) {

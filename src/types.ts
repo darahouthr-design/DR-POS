@@ -153,6 +153,7 @@ export interface AdminProfile {
   name: string;
   email: string;
   isMaster?: boolean;
+  currency?: CurrencyCode;
   createdAt: string;
 }
 
@@ -183,6 +184,7 @@ export interface WorkspaceSettings {
   language: LanguageCode;
   invoiceLanguage?: LanguageCode;
   currency: CurrencyCode;
+  adminCurrencies?: Record<string, CurrencyCode>;
   soundEnabled: boolean;
   warehouses: string[];
   stores: string[];

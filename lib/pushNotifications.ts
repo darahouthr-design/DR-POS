@@ -57,6 +57,8 @@ interface GlobalPushCache {
   vapidConfig: VapidConfig | null;
   vapidInitPromise: Promise<VapidConfig> | null;
   subscriptionsByMaster: Map<string, StoredPushDevice[]>;
+  prunedEndpoints: Map<string, string>;
+  prunedLoaded: boolean;
 }
 
 const g = globalThis as typeof globalThis & {
@@ -68,7 +70,13 @@ if (!g.__drposPushCache) {
     vapidConfig: null,
     vapidInitPromise: null,
     subscriptionsByMaster: new Map(),
+    prunedEndpoints: new Map(),
+    prunedLoaded: false,
   };
+}
+if (!g.__drposPushCache.prunedEndpoints) {
+  g.__drposPushCache.prunedEndpoints = new Map();
+  g.__drposPushCache.prunedLoaded = false;
 }
 
 function normalizeSaleKeyServer(raw: unknown): string {
@@ -435,10 +443,70 @@ async function resolveCallerWorkspaceScope(user: { uid: string; email: string })
   };
 }
 
+const PRUNED_STORAGE_KEY = '__prunedEndpoints';
+const PRUNED_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function loadPrunedEndpointsMap(): Map<string, string> {
+  const cache = g.__drposPushCache!;
+  if (!cache.prunedLoaded) {
+    cache.prunedLoaded = true;
+    const localMap = readLocalJson<Record<string, unknown>>([LOCAL_SUBS_FILE, TMP_SUBS_FILE]);
+    const rawPruned = localMap?.[PRUNED_STORAGE_KEY];
+    if (rawPruned && typeof rawPruned === 'object' && !Array.isArray(rawPruned)) {
+      const cutoffMs = Date.now() - PRUNED_TTL_MS;
+      for (const [ep, ts] of Object.entries(rawPruned as Record<string, unknown>)) {
+        if (typeof ep !== 'string' || typeof ts !== 'string') continue;
+        const ms = Date.parse(ts);
+        if (Number.isFinite(ms) && ms >= cutoffMs) {
+          cache.prunedEndpoints.set(ep, ts);
+        }
+      }
+    }
+  }
+  return cache.prunedEndpoints;
+}
+
+function serializePrunedEndpoints(map: Map<string, string>): Record<string, string> {
+  const cutoffMs = Date.now() - PRUNED_TTL_MS;
+  const entries: Array<[string, string]> = [];
+  for (const [ep, ts] of map.entries()) {
+    const ms = Date.parse(ts);
+    if (!Number.isFinite(ms) || ms < cutoffMs) {
+      map.delete(ep);
+      continue;
+    }
+    entries.push([ep, ts]);
+  }
+  entries.sort((a, b) => b[1].localeCompare(a[1]));
+  return Object.fromEntries(entries.slice(0, 500));
+}
+
+function recordPrunedEndpoints(endpoints: string[]): void {
+  if (!endpoints.length) return;
+  const map = loadPrunedEndpointsMap();
+  const nowIso = new Date().toISOString();
+  for (const ep of endpoints) {
+    if (ep) map.set(ep, nowIso);
+  }
+}
+
+function clearPrunedEndpoint(endpoint: string): void {
+  if (!endpoint) return;
+  const map = loadPrunedEndpointsMap();
+  map.delete(endpoint);
+}
+
+function isEndpointPruned(device: StoredPushDevice): boolean {
+  const prunedAt = loadPrunedEndpointsMap().get(device.endpoint);
+  if (!prunedAt) return false;
+  return prunedAt >= (device.updatedAt || '');
+}
+
 function mergeDeviceLists(a: StoredPushDevice[], b: StoredPushDevice[]): StoredPushDevice[] {
   const byEndpoint = new Map<string, StoredPushDevice>();
   for (const item of [...a, ...b]) {
     if (!item?.endpoint) continue;
+    if (isEndpointPruned(item)) continue;
     const prev = byEndpoint.get(item.endpoint);
     if (!prev || (item.updatedAt || '') >= (prev.updatedAt || '')) {
       byEndpoint.set(item.endpoint, item);
@@ -476,6 +544,19 @@ async function readWorkspacePushDevices(masterUid: string): Promise<StoredPushDe
     })(),
   ]);
 
+  const localMap = readLocalJson<Record<string, unknown>>([LOCAL_SUBS_FILE, TMP_SUBS_FILE]);
+  const rawLocalCipher = localMap?.[masterUid];
+  if (typeof rawLocalCipher === 'string') {
+    const dec = decryptPayload<StoredPushDevice[]>(rawLocalCipher);
+    if (Array.isArray(dec)) {
+      loadedFromPersistent = true;
+      merged = mergeDeviceLists(
+        merged,
+        dec.map(sanitizeStoredDevice).filter(Boolean) as StoredPushDevice[]
+      );
+    }
+  }
+
   if (vaultRes.status === 'fulfilled') {
     loadedFromPersistent = true;
     if (vaultRes.value.length > 0) {
@@ -490,21 +571,7 @@ async function readWorkspacePushDevices(masterUid: string): Promise<StoredPushDe
   }
 
   if (!loadedFromPersistent) {
-    const localMap = readLocalJson<Record<string, string>>([LOCAL_SUBS_FILE, TMP_SUBS_FILE]);
-    if (localMap && typeof localMap[masterUid] === 'string') {
-      const dec = decryptPayload<StoredPushDevice[]>(localMap[masterUid]);
-      if (Array.isArray(dec)) {
-        loadedFromPersistent = true;
-        merged = mergeDeviceLists(
-          merged,
-          dec.map(sanitizeStoredDevice).filter(Boolean) as StoredPushDevice[]
-        );
-      }
-    }
-  }
-
-  if (!loadedFromPersistent) {
-    merged = g.__drposPushCache!.subscriptionsByMaster.get(masterUid) || [];
+    merged = mergeDeviceLists([], g.__drposPushCache!.subscriptionsByMaster.get(masterUid) || []);
   } else {
     g.__drposPushCache!.subscriptionsByMaster.set(masterUid, merged);
   }
@@ -520,8 +587,10 @@ async function writeWorkspacePushDevices(
 
   const encryptedArray = encryptPayload(clean);
 
-  const localMap = readLocalJson<Record<string, string>>([LOCAL_SUBS_FILE, TMP_SUBS_FILE]) || {};
+  const localMap =
+    readLocalJson<Record<string, unknown>>([LOCAL_SUBS_FILE, TMP_SUBS_FILE]) || {};
   localMap[masterUid] = encryptedArray;
+  localMap[PRUNED_STORAGE_KEY] = serializePrunedEndpoints(loadPrunedEndpointsMap());
   writeLocalJson([LOCAL_SUBS_FILE, TMP_SUBS_FILE], localMap);
 
   const vaultKey = getPushSubsVaultKey(masterUid);
@@ -656,17 +725,33 @@ function buildTestNotificationContent(lang: LanguageCode): { title: string; body
   };
 }
 
+function isPermanentPushFailure(statusCode: number, bodyText: string): boolean {
+  if (statusCode === 404 || statusCode === 410 || statusCode === 403) {
+    return true;
+  }
+  if (
+    (statusCode === 400 || statusCode === 401) &&
+    /BadDeviceToken|Unregistered|DeviceTokenNotForTopic|MissingProviderToken|ExpiredToken|InvalidRegistration|NotRegistered|MismatchSenderId|VapidPkHashMismatch|BadJwtToken|InvalidJwt/i.test(
+      bodyText
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 async function sendWebPushBatch(
   vapid: VapidConfig,
   targets: Array<{ device: StoredPushDevice; payload: Record<string, unknown> }>
-): Promise<{ sent: number; failed: number; expiredEndpoints: string[] }> {
+): Promise<{ sent: number; failed: number; expiredEndpoints: string[]; lastFailureReason: string }> {
   if (targets.length === 0) {
-    return { sent: 0, failed: 0, expiredEndpoints: [] };
+    return { sent: 0, failed: 0, expiredEndpoints: [], lastFailureReason: '' };
   }
 
   const expiredEndpoints: string[] = [];
   let sent = 0;
   let failed = 0;
+  let lastFailureReason = '';
 
   await Promise.all(
     targets.map(async ({ device, payload }) => {
@@ -695,9 +780,9 @@ async function sendWebPushBatch(
             : 0;
         const bodyText =
           err && typeof err === 'object' && 'body' in err
-            ? String((err as { body?: unknown }).body || '').slice(0, 160)
+            ? String((err as { body?: unknown }).body || '').replace(/\s+/g, ' ').slice(0, 160)
             : err instanceof Error
-            ? err.message.slice(0, 160)
+            ? err.message.replace(/\s+/g, ' ').slice(0, 160)
             : '';
         let host = 'unknown';
         try {
@@ -705,26 +790,23 @@ async function sendWebPushBatch(
         } catch {
           // Ignore URL parse
         }
-        console.warn('[DR-POS Push] delivery failed', {
-          host,
-          role: device.role,
-          statusCode,
-          bodyText,
-        });
-        if (
-          statusCode === 404 ||
-          statusCode === 410 ||
-          (statusCode === 403 && /VapidPkHashMismatch|BadJwtToken/i.test(bodyText))
-        ) {
+        if (isPermanentPushFailure(statusCode, bodyText)) {
           expiredEndpoints.push(device.endpoint);
+          lastFailureReason = lastFailureReason || `HTTP ${statusCode} (${host})`;
         } else {
           failed += 1;
+          lastFailureReason =
+            lastFailureReason ||
+            (statusCode ? `HTTP ${statusCode} (${host})` : bodyText || `Push relay error (${host})`);
+          console.info(
+            `[DR-POS Push] delivery skipped (${host}, role=${device.role}, status=${statusCode}): ${bodyText}`
+          );
         }
       }
     })
   );
 
-  return { sent, failed, expiredEndpoints };
+  return { sent, failed, expiredEndpoints, lastFailureReason };
 }
 
 export async function runGetVapidPublicKey(
@@ -830,6 +912,7 @@ export async function runPushSubscribe(
     updatedAt: new Date().toISOString(),
   };
 
+  clearPrunedEndpoint(nextDevice.endpoint);
   const current = await readWorkspacePushDevices(scope.masterUid);
   const filtered = current.filter(
     (d) => d.endpoint !== nextDevice.endpoint && !(deviceId && d.deviceId === deviceId)
@@ -868,6 +951,13 @@ export async function runPushUnsubscribe(
   }
 
   const current = await readWorkspacePushDevices(scope.masterUid);
+  const removedEndpoints = current
+    .filter(
+      (d) =>
+        (endpoint ? d.endpoint === endpoint : false) ||
+        (deviceId ? d.deviceId === deviceId : false)
+    )
+    .map((d) => d.endpoint);
   const next = current.filter(
     (d) =>
       (endpoint ? d.endpoint !== endpoint : true) &&
@@ -875,6 +965,7 @@ export async function runPushUnsubscribe(
   );
   const removed = current.length - next.length;
   if (removed > 0) {
+    recordPrunedEndpoints(removedEndpoints);
     await writeWorkspacePushDevices(scope.masterUid, next);
   }
 
@@ -974,6 +1065,7 @@ export async function runNotifyOrderPush(
   const result = await sendWebPushBatch(vapid, targets);
 
   if (result.expiredEndpoints.length > 0) {
+    recordPrunedEndpoints(result.expiredEndpoints);
     const expiredSet = new Set(result.expiredEndpoints);
     const cleaned = devices.filter((d) => !expiredSet.has(d.endpoint));
     await writeWorkspacePushDevices(scope.masterUid, cleaned);
@@ -1048,6 +1140,7 @@ export async function runPushTest(
   );
 
   if (result.expiredEndpoints.length > 0) {
+    recordPrunedEndpoints(result.expiredEndpoints);
     const expiredSet = new Set(result.expiredEndpoints);
     const cleaned = devices.filter((d) => !expiredSet.has(d.endpoint));
     await writeWorkspacePushDevices(scope.masterUid, cleaned);
@@ -1059,6 +1152,16 @@ export async function runPushTest(
       ok: result.sent > 0,
       sent: result.sent,
       failed: result.failed,
+      pruned: result.expiredEndpoints.length,
+      ...(result.sent === 0
+        ? {
+            error:
+              result.expiredEndpoints.length > 0
+                ? 'ការជាវសារដំណឹងចាស់របស់ឧបករណ៍នេះបានផុតកំណត់ សូមចុចបើកសារដំណឹងម្ដងទៀត។'
+                : result.lastFailureReason ||
+                  'មិនអាចផ្ញើសារដំណឹងសាកល្បងទៅកាន់ឧបករណ៍នេះបានទេ។',
+          }
+        : {}),
     },
   };
 }

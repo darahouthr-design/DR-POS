@@ -24,6 +24,7 @@ import {
 import { getCrossDeploymentVaultKey } from './masterOtp.js';
 import { getMasterPasswordForServerSync } from './masterCredentials.js';
 import { getMongoDb, verifyFirebaseIdToken } from './mongoPartition.js';
+import { fetchSupabaseWarehouseMirrorDirect } from './supabasePartition.js';
 
 const MIRROR_COLLECTION = 'drpos_warehouse_mirrors';
 const LOCAL_MIRROR_FILE = path.resolve(process.cwd(), 'data', 'warehouse_mirrors.json');
@@ -876,16 +877,34 @@ export async function runWarehouseFeed(
 
   if (needsLiveFetch) {
     g.__drposWarehouseCache!.liveFetchAt.set(masterUid, Date.now());
-    const liveRes = await fetchFirestoreWorkspaceLive(masterUid, masterEmail, mirror);
-    if (liveRes && liveRes.productsOk) {
-      const liveMirror = liveRes.mirror;
-      if (
-        !mirror ||
-        liveMirror.products.length > 0 ||
-        (liveRes.ordersOk && liveMirror.orders.length >= mirror.orders.length && mirror.products.length === 0)
-      ) {
-        mirror = liveMirror;
-        await persistMirrorDoc(liveMirror);
+    const supaDirect = await fetchSupabaseWarehouseMirrorDirect(masterUid);
+    if (supaDirect && (supaDirect.products.length > 0 || supaDirect.orders.length > 0)) {
+      const supaSettings = mirror?.settings || buildSanitizedSettingsInput({});
+      const supaMirror: WarehouseMirrorDoc = {
+        ownerUid: masterUid,
+        masterUid,
+        masterEmail: mirror?.masterEmail || masterEmail,
+        settings: supaSettings,
+        products: supaDirect.products,
+        orders: supaDirect.orders,
+        updatedAt: new Date().toISOString(),
+        source: 'master-sync',
+        version: computeMirrorVersion(masterUid, supaSettings, supaDirect.products, supaDirect.orders),
+      };
+      mirror = supaMirror;
+      g.__drposWarehouseCache!.mirrors.set(masterUid, supaMirror);
+    } else {
+      const liveRes = await fetchFirestoreWorkspaceLive(masterUid, masterEmail, mirror);
+      if (liveRes && liveRes.productsOk) {
+        const liveMirror = liveRes.mirror;
+        if (
+          !mirror ||
+          liveMirror.products.length > 0 ||
+          (liveRes.ordersOk && liveMirror.orders.length >= mirror.orders.length && mirror.products.length === 0)
+        ) {
+          mirror = liveMirror;
+          await persistMirrorDoc(liveMirror);
+        }
       }
     }
   }

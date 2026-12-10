@@ -42,7 +42,9 @@ import posVersionManifest from '../posVersion.json';
 import type { PushUiState } from '../services/pushNotificationsClient';
 import {
   cleanSaleNameDisplay,
+  getCurrencyMeta,
   normalizeSaleKey,
+  resolveAdminCurrency,
   uploadImageToCloudinary,
   uploadProductPhotoUrl,
 } from '../utils/helpers';
@@ -153,6 +155,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // Sub-Admin Creation (Workspace Switch Account ONLY — No external Firebase Auth)
   const [newAdminName, setNewAdminName] = useState('');
   const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [newAdminCurrency, setNewAdminCurrency] = useState<CurrencyCode>('en');
   const [creatingAdminBusy, setCreatingAdminBusy] = useState(false);
   const [adminActionFeedback, setAdminActionFeedback] = useState<{
     type: 'success' | 'error';
@@ -370,12 +373,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         return;
       }
 
+      const masterCurrency = resolveAdminCurrency(
+        settings,
+        session.email.trim().toLowerCase(),
+        session.email.trim().toLowerCase()
+      );
       const masterIncluded: AdminProfile[] = existingAdmins.some(
         (a) => a.email.trim().toLowerCase() === session.email.trim().toLowerCase()
       )
         ? existingAdmins.map((a) =>
             a.email.trim().toLowerCase() === session.email.trim().toLowerCase()
-              ? { ...a, isMaster: true }
+              ? { ...a, isMaster: true, currency: masterCurrency }
               : a
           )
         : [
@@ -384,6 +392,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               name: settings.personalName || session.displayName || t.common.masterAdmin,
               email: session.email.trim().toLowerCase(),
               isMaster: true,
+              currency: masterCurrency,
               createdAt: session.createdAt || new Date().toISOString(),
             },
             ...existingAdmins,
@@ -394,15 +403,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         name: cleanName,
         email: cleanEmail,
         isMaster: false,
+        currency: newAdminCurrency,
         createdAt: new Date().toISOString(),
       };
 
       await onSaveSettings({
         adminProfiles: [...masterIncluded, nextAdmin],
+        adminCurrencies: {
+          ...(settings.adminCurrencies || {}),
+          [session.email.trim().toLowerCase()]: masterCurrency,
+          [cleanEmail]: newAdminCurrency,
+        },
       });
 
       setNewAdminName('');
       setNewAdminEmail('');
+      setNewAdminCurrency('en');
       setAdminActionFeedback({
         type: 'success',
         message: t.settings.subAdminCreatedMsg
@@ -511,6 +527,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     ? rawAdminProfiles.map((a) => ({
         ...a,
         isMaster: a.isMaster || a.email.trim().toLowerCase() === masterEmailClean,
+        currency: resolveAdminCurrency(settings, a.email, masterEmailClean),
       }))
     : [
         {
@@ -518,9 +535,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           name: settings.personalName || session.displayName || t.common.masterAdmin,
           email: masterEmailClean,
           isMaster: true,
+          currency: resolveAdminCurrency(settings, masterEmailClean, masterEmailClean),
           createdAt: session.createdAt || new Date().toISOString(),
         },
-        ...rawAdminProfiles,
+        ...rawAdminProfiles.map((a) => ({
+          ...a,
+          currency: resolveAdminCurrency(settings, a.email, masterEmailClean),
+        })),
       ];
 
   const activeOperatorClean = (session.operatorEmail || session.email).trim().toLowerCase();
@@ -934,6 +955,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               const isMaster =
                 adm.isMaster || adm.email.trim().toLowerCase() === masterEmailClean;
               const isCurrent = adm.email.trim().toLowerCase() === activeOperatorClean;
+              const admCurrMeta = getCurrencyMeta(
+                adm.currency || resolveAdminCurrency(settings, adm.email, masterEmailClean)
+              );
               return (
                 <div
                   key={adm.id || adm.email}
@@ -944,7 +968,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   }`}
                 >
                   <div className="min-w-0 space-y-0.5">
-                    <div className="flex items-center gap-1.5 text-xs sm:text-sm min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs sm:text-sm min-w-0 flex-wrap">
                       <span className="font-semibold text-foreground truncate">{adm.name}</span>
                       <span aria-hidden="true" className="text-muted">·</span>
                       <span
@@ -955,6 +979,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         }`}
                       >
                         {isMaster ? t.common.masterAdmin : t.common.subAdmin}
+                      </span>
+                      <span aria-hidden="true" className="text-muted">·</span>
+                      <span className="text-xs font-semibold text-foreground tabular-nums whitespace-nowrap shrink-0">
+                        {admCurrMeta.inputLabel}
                       </span>
                     </div>
                     <p className="text-xs text-muted truncate">{adm.email}</p>
@@ -1131,7 +1159,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               id: 'personal-general' as SettingsModalId,
               icon: 'settings' as const,
               title: t.settings.personalInfoTitle,
-              summary: `${settings.language.toUpperCase()} · ${settings.currency.toUpperCase()} · ${
+              summary: `${settings.language.toUpperCase()} · ${getCurrencyMeta(settings.currency).inputLabel} · ${
                 settings.darkMode ? t.settings.darkModeText : t.settings.lightModeText
               } · Invoice ${(settings.invoiceLanguage || 'kr').toUpperCase()}`,
             },
@@ -1352,7 +1380,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         onSubmit={handleCreateSubAdminSubmit}
                         className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
                       >
-                        <Field label={t.settings.subAdminNameLabel} className="md:col-span-4">
+                        <Field label={t.settings.subAdminNameLabel} className="md:col-span-3">
                           <input
                             type="text"
                             disabled={isExpired}
@@ -1362,7 +1390,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             className={inputClass}
                           />
                         </Field>
-                        <Field label={t.settings.subAdminEmailLabel} className="md:col-span-5">
+                        <Field label={t.settings.subAdminEmailLabel} className="md:col-span-4">
                           <input
                             type="email"
                             required
@@ -1372,6 +1400,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             placeholder="admin2@gmail.com"
                             className={inputClass}
                           />
+                        </Field>
+                        <Field label={t.settings.currencyLabel} className="md:col-span-2">
+                          <select
+                            disabled={isExpired}
+                            value={newAdminCurrency}
+                            onChange={(e) => setNewAdminCurrency(e.target.value as CurrencyCode)}
+                            className={inputClass}
+                          >
+                            <option value="en">USD ($)</option>
+                            <option value="kh">រៀល (៛)</option>
+                            <option value="kr">KRW (₩)</option>
+                          </select>
                         </Field>
                         <div className="md:col-span-3">
                           <Button
@@ -1413,6 +1453,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             const isMaster =
                               adm.isMaster || adm.email.trim().toLowerCase() === masterEmailClean;
                             const isCurrent = adm.email.trim().toLowerCase() === activeOperatorClean;
+                            const admCurrMeta = getCurrencyMeta(
+                              adm.currency ||
+                                resolveAdminCurrency(settings, adm.email, masterEmailClean)
+                            );
                             return (
                               <div
                                 key={adm.id || adm.email}
@@ -1423,7 +1467,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 }`}
                               >
                                 <div className="min-w-0 space-y-0.5">
-                                  <div className="flex items-center gap-1.5 text-xs sm:text-sm min-w-0">
+                                  <div className="flex items-center gap-1.5 text-xs sm:text-sm min-w-0 flex-wrap">
                                     <span className="font-semibold text-foreground truncate">{adm.name}</span>
                                     <span aria-hidden="true" className="text-muted">·</span>
                                     <span
@@ -1434,6 +1478,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                       }`}
                                     >
                                       {isMaster ? t.common.masterAdmin : t.common.subAdmin}
+                                    </span>
+                                    <span aria-hidden="true" className="text-muted">·</span>
+                                    <span className="text-xs font-semibold text-foreground tabular-nums whitespace-nowrap shrink-0">
+                                      {admCurrMeta.inputLabel}
                                     </span>
                                   </div>
                                   <p className="text-xs text-muted truncate">{adm.email}</p>
@@ -2279,7 +2327,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </select>
                         </Field>
 
-                        <Field label={t.settings.currencyLabel} className="sm:col-span-2 lg:col-span-1">
+                        <Field
+                          label={t.settings.currencyLabel}
+                          hint={activeOperatorClean}
+                          className="sm:col-span-2 lg:col-span-1"
+                        >
                           <select
                             disabled={isExpired}
                             value={settings.currency}

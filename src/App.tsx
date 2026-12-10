@@ -161,9 +161,13 @@ import {
 } from './services/pushNotificationsClient';
 import {
   formatMoney,
+  getCurrencyMeta,
+  normalizeCurrencyCode,
   normalizeSaleKey,
   playNewOrderNotification,
   primeNewOrderNotificationAudio,
+  resolveAdminCurrency,
+  sanitizeAdminCurrenciesMap,
   todayLocalISO,
 } from './utils/helpers';
 import { TRANSLATIONS } from './utils/i18n';
@@ -171,6 +175,7 @@ import { LanguageProvider } from './utils/i18nContext';
 import type {
   AdminProfile,
   AuthSession,
+  CurrencyCode,
   LanguageCode,
   PageId,
   PriceTier,
@@ -1163,13 +1168,10 @@ export function App() {
               saveWorkspaceBootSnapshot(fbUser.uid, effectiveWs, pc, nextPag);
             }
 
-            const masterWsEmailLower = effectiveWs.email.trim().toLowerCase();
             for (const o of newOrders) {
               const targetAdmin = (activeAdminEmailRef.current || effectiveWs.email)
                 .trim()
                 .toLowerCase();
-              const isMasterContext =
-                currentRole.role === 'admin' && targetAdmin === masterWsEmailLower;
               const orderAdmin = (
                 o.operatorEmail ||
                 o.createdByEmail ||
@@ -1181,7 +1183,7 @@ export function App() {
                 const sKey = normalizeSaleKey(currentRole.saleName || '');
                 if (normalizeSaleKey(o.staffName) !== sKey) continue;
                 if (activeAdminEmailRef.current && orderAdmin !== targetAdmin) continue;
-              } else if (!isMasterContext && orderAdmin !== targetAdmin) {
+              } else if (orderAdmin !== targetAdmin) {
                 continue;
               }
               if (!notifiedOrderIdsRef.current.has(o.id)) {
@@ -1231,6 +1233,13 @@ export function App() {
               setApiError(
                 'គ្មានសិទ្ធិចូលប្រើទិន្នន័យគណនីនេះទេ។ សូមពិនិត្យការចូលគណនី Gmail ម្ដងទៀត។'
               );
+            } else if (
+              lower.includes('supabase') ||
+              lower.includes('grant all') ||
+              lower.includes('permission denied for table')
+            ) {
+              setFirestoreSyncErrorKind('transient');
+              setApiError(detail);
             } else {
               setFirestoreSyncErrorKind('transient');
               setApiError(
@@ -1752,7 +1761,7 @@ export function App() {
     [firebaseUser, workspace, session?.role, effectiveAdminEmail, masterEmailLowerComputed]
   );
 
-  const reportOperatorEmail = isMasterAdmin ? '' : effectiveAdminEmail;
+  const reportOperatorEmail = effectiveAdminEmail;
 
   const handleLoadPeriodOrders = useCallback(
     async (params: {
@@ -1767,14 +1776,14 @@ export function App() {
       if (!wsSubRef.current || session?.role === 'warehouse') return [];
       return wsSubRef.current.loadPeriodOrders({
         ...params,
-        operatorEmail: isMasterAdmin ? '' : effectiveAdminEmail || session?.operatorEmail || '',
+        operatorEmail: effectiveAdminEmail || session?.operatorEmail || '',
         staffName:
           session?.role === 'sale' && session?.saleName
             ? session.saleName.trim()
             : params.staffName,
       });
     },
-    [effectiveAdminEmail, isMasterAdmin, session?.operatorEmail, session?.role, session?.saleName]
+    [effectiveAdminEmail, session?.operatorEmail, session?.role, session?.saleName]
   );
 
   const handleLoadDueOrders = useCallback(
@@ -1792,7 +1801,7 @@ export function App() {
     ) {
       return;
     }
-    const scopeSig = `${firebaseUser.uid}|${isMasterAdmin ? 'MASTER_ALL' : effectiveAdminEmail}|${session?.role || ''}|${session?.saleName || ''}`;
+    const scopeSig = `${firebaseUser.uid}|${effectiveAdminEmail}|${session?.role || ''}|${session?.saleName || ''}`;
     if (preloadedDueScopeRef.current === scopeSig) return;
     preloadedDueScopeRef.current = scopeSig;
     const timer = window.setTimeout(() => {
@@ -1800,7 +1809,7 @@ export function App() {
         unpaidOnly: true,
         limit: 500,
         mongoOnly: true,
-        operatorEmail: isMasterAdmin ? '' : effectiveAdminEmail || session?.operatorEmail || '',
+        operatorEmail: effectiveAdminEmail || session?.operatorEmail || '',
         staffName: session?.role === 'sale' && session?.saleName ? session.saleName.trim() : undefined,
       });
     }, 3200);
@@ -1810,8 +1819,8 @@ export function App() {
     hasWorkspace,
     session?.role,
     session?.saleName,
+    session?.operatorEmail,
     effectiveAdminEmail,
-    isMasterAdmin,
     pagination.hasMoreOrders,
     handleLoadPeriodOrders,
   ]);
@@ -2169,8 +2178,8 @@ export function App() {
     };
   }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, firestoreSyncHalted, runActivityLogAutoPurge]);
 
-  // Master Admin sees order reports across ALL Sales (Master + Sub-Admins);
-  // Sub-Admins, Sales, and Warehouse Managers remain strictly isolated to their own scope.
+  // Master Admin, Sub-Admins, Sales, and Warehouse Managers remain strictly isolated
+  // to their own operatorEmail scope (never mixing Master Admin & Sub-Admin reports).
   const visibleOrders = useMemo(() => {
     if (!workspace || !session) return [];
     if (session.role === 'warehouse') {
@@ -2207,15 +2216,12 @@ export function App() {
             effectiveAdminEmail
       );
     }
-    if (isMasterAdmin) {
-      return workspace.orders;
-    }
     return workspace.orders.filter(
       (o) =>
         (o.operatorEmail || o.createdByEmail || workspace.email).trim().toLowerCase() ===
         effectiveAdminEmail
     );
-  }, [workspace, session, effectiveAdminEmail, isMasterAdmin]);
+  }, [workspace, session, effectiveAdminEmail]);
 
   const visibleProducts = useMemo(() => {
     if (!workspace || !session) return [];
@@ -2261,10 +2267,35 @@ export function App() {
     );
   }, [workspace, session, effectiveAdminEmail]);
 
+  const visibleSalePresenceList = useMemo(() => {
+    if (!workspace || !isMasterAdmin) return [];
+    return salePresenceList.filter(
+      (p) => (p.ownerAdminEmail || workspace.email).trim().toLowerCase() === effectiveAdminEmail
+    );
+  }, [workspace, isMasterAdmin, salePresenceList, effectiveAdminEmail]);
+
+  const visibleSaleActivityLogs = useMemo(() => {
+    if (!workspace || !isMasterAdmin) return [];
+    return saleActivityLogs.filter(
+      (log) =>
+        (log.ownerAdminEmail || workspace.email).trim().toLowerCase() === effectiveAdminEmail
+    );
+  }, [workspace, isMasterAdmin, saleActivityLogs, effectiveAdminEmail]);
+
   const effectiveInvoiceLanguage: LanguageCode = useMemo(() => {
     const raw = workspace?.settings.invoiceLanguage;
     return raw === 'en' || raw === 'kh' || raw === 'kr' ? raw : 'kr';
   }, [workspace?.settings.invoiceLanguage]);
+
+  const effectiveCurrency: CurrencyCode = useMemo(
+    () =>
+      resolveAdminCurrency(
+        workspace?.settings,
+        effectiveAdminEmail,
+        masterEmailLowerComputed
+      ),
+    [workspace?.settings, effectiveAdminEmail, masterEmailLowerComputed]
+  );
 
   const scopedSettings = useMemo(() => {
     if (!workspace) return null;
@@ -2274,6 +2305,7 @@ export function App() {
       soundEnabled: effectiveSoundEnabled,
       language: effectiveLanguage,
       invoiceLanguage: effectiveInvoiceLanguage,
+      currency: effectiveCurrency,
       saleProfiles: visibleSaleProfiles,
     };
   }, [
@@ -2282,6 +2314,7 @@ export function App() {
     effectiveSoundEnabled,
     effectiveLanguage,
     effectiveInvoiceLanguage,
+    effectiveCurrency,
     visibleSaleProfiles,
   ]);
 
@@ -2581,7 +2614,7 @@ export function App() {
     );
   }
 
-  const currency = workspace.settings.currency;
+  const currency = effectiveCurrency;
   void licenseClockTick;
   const isExpired = isWorkspaceExpired(workspace.license);
   const telegramUrl = workspace.license?.telegramUrl || DEFAULT_TELEGRAM_URL;
@@ -2606,6 +2639,7 @@ export function App() {
     ? rawAdminProfiles.map((a) => ({
         ...a,
         isMaster: a.isMaster || a.email.trim().toLowerCase() === masterEmailLower,
+        currency: resolveAdminCurrency(workspace.settings, a.email, masterEmailLower),
       }))
     : [
         {
@@ -2613,9 +2647,13 @@ export function App() {
           name: workspace.settings.personalName || session.displayName || 'Master Admin',
           email: masterEmailLower,
           isMaster: true,
+          currency: resolveAdminCurrency(workspace.settings, masterEmailLower, masterEmailLower),
           createdAt: session.createdAt,
         },
-        ...rawAdminProfiles,
+        ...rawAdminProfiles.map((a) => ({
+          ...a,
+          currency: resolveAdminCurrency(workspace.settings, a.email, masterEmailLower),
+        })),
       ];
 
   const activeAdminOption =
@@ -2668,7 +2706,7 @@ export function App() {
       return matchedSaleProfile.avatarUrl.trim();
     }
     const targetKey = normalizeSaleKey(session.saleName);
-    const matchingStaff = workspace.staff.find(
+    const matchingStaff = visibleStaff.find(
       (st) => normalizeSaleKey(st.name) === targetKey && Boolean(st.photoUrl?.trim())
     );
     return (matchingStaff?.photoUrl || '').trim();
@@ -2996,11 +3034,16 @@ export function App() {
                   onChange={(e) => handleQuickSwitchAdmin(e.target.value)}
                   className="w-full rounded-control border border-border bg-background px-2 py-1.5 text-xs font-medium text-foreground focus:outline-none focus:ring-2 focus:ring-primary/35 cursor-pointer"
                 >
-                  {adminSwitchOptions.map((adm) => (
-                    <option key={adm.id || adm.email} value={adm.email.toLowerCase()}>
-                      {adm.name} ({adm.isMaster ? t.common.masterAdmin : t.common.subAdmin})
-                    </option>
-                  ))}
+                  {adminSwitchOptions.map((adm) => {
+                    const admSym = getCurrencyMeta(
+                      adm.currency || resolveAdminCurrency(workspace.settings, adm.email, masterEmailLower)
+                    ).symbol;
+                    return (
+                      <option key={adm.id || adm.email} value={adm.email.toLowerCase()}>
+                        {adm.name} ({adm.isMaster ? t.common.masterAdmin : t.common.subAdmin} · {admSym})
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             )}
@@ -3108,11 +3151,17 @@ export function App() {
                         onChange={(e) => handleQuickSwitchAdmin(e.target.value)}
                         className="w-full rounded-control border border-border bg-background px-2 py-1.5 text-xs font-medium text-foreground"
                       >
-                        {adminSwitchOptions.map((adm) => (
-                          <option key={adm.id || adm.email} value={adm.email.toLowerCase()}>
-                            {adm.name} ({adm.isMaster ? t.common.masterAdmin : t.common.subAdmin})
-                          </option>
-                        ))}
+                        {adminSwitchOptions.map((adm) => {
+                          const admSym = getCurrencyMeta(
+                            adm.currency ||
+                              resolveAdminCurrency(workspace.settings, adm.email, masterEmailLower)
+                          ).symbol;
+                          return (
+                            <option key={adm.id || adm.email} value={adm.email.toLowerCase()}>
+                              {adm.name} ({adm.isMaster ? t.common.masterAdmin : t.common.subAdmin} · {admSym})
+                            </option>
+                          );
+                        })}
                       </select>
                     </div>
                   )}
@@ -3312,9 +3361,9 @@ export function App() {
                 operatorEmail={reportOperatorEmail}
                 saleName={isSaleRole ? session.saleName : undefined}
                 isMasterAdmin={isMasterAdmin}
-                salePresenceList={isMasterAdmin ? salePresenceList : undefined}
-                saleProfiles={isMasterAdmin ? workspace.settings.saleProfiles : undefined}
-                saleActivityLogs={isMasterAdmin ? saleActivityLogs : undefined}
+                salePresenceList={isMasterAdmin ? visibleSalePresenceList : undefined}
+                saleProfiles={isMasterAdmin ? visibleSaleProfiles : undefined}
+                saleActivityLogs={isMasterAdmin ? visibleSaleActivityLogs : undefined}
                 loadingActivityLogs={isMasterAdmin ? loadingActivityLogs : false}
                 onClearExpiredActivityLogs={
                   isMasterAdmin ? () => runActivityLogAutoPurge(true) : undefined
@@ -3415,8 +3464,6 @@ export function App() {
                 orders={visibleOrders}
                 products={visibleProducts}
                 staff={visibleStaff}
-                allStaff={isMasterAdmin ? workspace.staff : undefined}
-                allSaleProfiles={isMasterAdmin ? workspace.settings.saleProfiles : undefined}
                 settings={scopedSettings}
                 currency={currency}
                 hideWarehouse={hideWarehouse}
@@ -3575,10 +3622,8 @@ export function App() {
             {!isSaleRole && !isWarehouseRole && activePage === 'track-staff' && (
               <TrackStaffView
                 orders={visibleOrders}
-                staff={isMasterAdmin ? workspace.staff : visibleStaff}
-                saleProfiles={
-                  isMasterAdmin ? workspace.settings.saleProfiles : scopedSettings?.saleProfiles
-                }
+                staff={visibleStaff}
+                saleProfiles={scopedSettings?.saleProfiles}
                 currency={currency}
                 operatorEmail={reportOperatorEmail}
                 onLoadPeriodOrders={handleLoadPeriodOrders}
@@ -3728,6 +3773,79 @@ export function App() {
                     delete nextPatch.invoiceLanguage;
                   }
                   if (Object.keys(nextPatch).length === 0) return false;
+
+                  const targetAdminEmail = (effectiveAdminEmail || masterEmailLower)
+                    .trim()
+                    .toLowerCase();
+                  const nextAdminCurrencies = sanitizeAdminCurrenciesMap(
+                    baseSettings.adminCurrencies
+                  );
+                  let adminCurrenciesTouched = false;
+
+                  if ('currency' in nextPatch) {
+                    const chosenCurrency = normalizeCurrencyCode(
+                      nextPatch.currency,
+                      effectiveCurrency
+                    );
+                    nextAdminCurrencies[targetAdminEmail] = chosenCurrency;
+                    adminCurrenciesTouched = true;
+                    if (!isMasterAdmin) {
+                      delete nextPatch.currency;
+                    } else {
+                      nextPatch.currency = chosenCurrency;
+                    }
+                    const sourceProfiles = Array.isArray(nextPatch.adminProfiles)
+                      ? nextPatch.adminProfiles
+                      : baseSettings.adminProfiles || [];
+                    if (
+                      sourceProfiles.some(
+                        (adm) => adm.email.trim().toLowerCase() === targetAdminEmail
+                      )
+                    ) {
+                      nextPatch.adminProfiles = sourceProfiles.map((adm) =>
+                        adm.email.trim().toLowerCase() === targetAdminEmail
+                          ? { ...adm, currency: chosenCurrency }
+                          : adm
+                      );
+                    }
+                  }
+
+                  if (Array.isArray(nextPatch.adminProfiles)) {
+                    for (const adm of nextPatch.adminProfiles) {
+                      const em = String(adm.email || '').trim().toLowerCase();
+                      if (!em) continue;
+                      if (
+                        adm.currency === 'en' ||
+                        adm.currency === 'kh' ||
+                        adm.currency === 'kr'
+                      ) {
+                        nextAdminCurrencies[em] = adm.currency;
+                        adminCurrenciesTouched = true;
+                      } else if (!nextAdminCurrencies[em]) {
+                        nextAdminCurrencies[em] =
+                          em === masterEmailLower
+                            ? normalizeCurrencyCode(baseSettings.currency, 'en')
+                            : 'en';
+                        adminCurrenciesTouched = true;
+                      }
+                    }
+                  }
+
+                  if (nextPatch.adminCurrencies) {
+                    Object.assign(
+                      nextAdminCurrencies,
+                      sanitizeAdminCurrenciesMap(nextPatch.adminCurrencies)
+                    );
+                    adminCurrenciesTouched = true;
+                  }
+
+                  if (adminCurrenciesTouched) {
+                    nextPatch = {
+                      ...nextPatch,
+                      adminCurrencies: nextAdminCurrencies,
+                    };
+                  }
+
                   if (Array.isArray(nextPatch.saleProfiles)) {
                     const otherAdminSales = (baseSettings.saleProfiles || []).filter(
                       (sp: SaleProfile) =>
@@ -3743,6 +3861,7 @@ export function App() {
                       saleProfiles: [...otherAdminSales, ...taggedCurrentSales],
                     };
                   }
+                  if (Object.keys(nextPatch).length === 0) return false;
                   const ok = await runFsMutation(() =>
                     updateSettingsFs(firebaseUser.uid, baseSettings, nextPatch)
                   );

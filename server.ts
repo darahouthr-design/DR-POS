@@ -832,6 +832,81 @@ async function startServer() {
     }
   });
 
+  // --- TRI-TIER SUPABASE HOT OPERATIONAL & REALTIME PARTITION ROUTES ---
+  app.all('/api/supabase', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    try {
+      const supaMod = await import('./lib/supabasePartition');
+      const qAction = String(req.query?.action || '').trim().toLowerCase();
+      const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const bAction = String(payload.action || '').trim().toLowerCase();
+      const action = qAction || bAction || (req.method === 'GET' ? 'status' : '');
+      const headers = req.headers as Record<string, string | string[] | undefined>;
+
+      if (action === 'status') {
+        const result = await supaMod.runSupabaseStatus(headers);
+        res.status(result.status).json(result.body);
+        return;
+      }
+      if (req.method !== 'POST') {
+        res.status(405).json({ error: 'POST required for this action' });
+        return;
+      }
+
+      const dispatchMap: Record<
+        string,
+        (
+          h: Record<string, string | string[] | undefined>,
+          p: Record<string, unknown>
+        ) => Promise<{ status: number; body: Record<string, unknown> }>
+      > = {
+        bootstrap: supaMod.runSupabaseBootstrap,
+        changes: supaMod.runSupabaseChanges,
+        'create-order': supaMod.runSupabaseCreateOrder,
+        'update-order': supaMod.runSupabaseUpdateOrder,
+        'delete-order': supaMod.runSupabaseDeleteOrder,
+        'bulk-delete-orders': supaMod.runSupabaseBulkDeleteOrders,
+        'save-product': supaMod.runSupabaseSaveProduct,
+        'update-product-image': supaMod.runSupabaseUpdateProductImage,
+        'delete-product': supaMod.runSupabaseDeleteProduct,
+        'reorder-products': supaMod.runSupabaseReorderProducts,
+        'add-stock': supaMod.runSupabaseAddStock,
+        'query-orders': supaMod.runSupabaseQueryOrders,
+        'query-stock-logs': supaMod.runSupabaseQueryStockLogs,
+        'save-staff': supaMod.runSupabaseSaveStaff,
+        'delete-staff': supaMod.runSupabaseDeleteStaff,
+        'save-price': supaMod.runSupabaseSavePriceRecord,
+        'delete-price': supaMod.runSupabaseDeletePriceRecord,
+        'add-problem-customer': supaMod.runSupabaseAddProblemCustomer,
+        'delete-problem-customer': supaMod.runSupabaseDeleteProblemCustomer,
+        'upsert-presence': supaMod.runSupabaseUpsertPresence,
+        'log-activity': supaMod.runSupabaseLogActivity,
+        'purge-expired-logs': supaMod.runSupabasePurgeExpiredLogs,
+        backfill: supaMod.runSupabaseBackfill,
+        'delete-workspace': (h) => supaMod.runSupabaseDeleteWorkspace(h),
+      };
+
+      const fn = dispatchMap[action];
+      if (!fn) {
+        res.status(400).json({ error: `Unknown Supabase partition action: ${action}` });
+        return;
+      }
+      const result = await fn(headers, payload);
+      res.status(result.status).json(result.body);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Supabase partition handler failed',
+      });
+    }
+  });
+
   // --- AUTHENTICATION ROUTES ---
 
   // Check whether an email exists (used by Continue Password / Gmail check)

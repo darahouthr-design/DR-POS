@@ -1,4 +1,4 @@
-import type { CurrencyCode, LanguageCode, Order } from '../types';
+import type { CurrencyCode, LanguageCode, Order, WorkspaceSettings } from '../types';
 import { getInvoiceCopy } from './invoiceI18n';
 
 export function resolveImageUrl(rawUrl?: string): string {
@@ -27,6 +27,62 @@ export function cleanSaleNameDisplay(raw: string): string {
 
 export function normalizeSaleKey(raw: string): string {
   return cleanSaleNameDisplay(raw).toLowerCase();
+}
+
+export function normalizeCurrencyCode(
+  raw: unknown,
+  fallback: CurrencyCode = 'en'
+): CurrencyCode {
+  if (raw === 'en' || raw === 'kh' || raw === 'kr') return raw;
+  return fallback;
+}
+
+export function sanitizeAdminCurrenciesMap(
+  raw: unknown
+): Record<string, CurrencyCode> {
+  const result: Record<string, CurrencyCode> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return result;
+  }
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= 100) break;
+    const emailKey = String(k || '').trim().toLowerCase().slice(0, 200);
+    if (!emailKey) continue;
+    if (v === 'en' || v === 'kh' || v === 'kr') {
+      result[emailKey] = v;
+      count += 1;
+    }
+  }
+  return result;
+}
+
+export function resolveAdminCurrency(
+  settings:
+    | Pick<WorkspaceSettings, 'currency' | 'adminCurrencies' | 'adminProfiles'>
+    | null
+    | undefined,
+  adminEmail?: string,
+  masterEmail?: string
+): CurrencyCode {
+  const target = String(adminEmail || '').trim().toLowerCase();
+  const master = String(masterEmail || '').trim().toLowerCase();
+  if (target && settings?.adminCurrencies && settings.adminCurrencies[target]) {
+    const c = settings.adminCurrencies[target];
+    if (c === 'en' || c === 'kh' || c === 'kr') return c;
+  }
+  if (target && Array.isArray(settings?.adminProfiles)) {
+    const matched = settings.adminProfiles.find(
+      (a) => String(a?.email || '').trim().toLowerCase() === target
+    );
+    if (matched?.currency === 'en' || matched?.currency === 'kh' || matched?.currency === 'kr') {
+      return matched.currency;
+    }
+  }
+  if (!target || !master || target === master) {
+    return normalizeCurrencyCode(settings?.currency, 'en');
+  }
+  return 'en';
 }
 
 export function formatMoney(usdAmount: number, currency: CurrencyCode): string {
