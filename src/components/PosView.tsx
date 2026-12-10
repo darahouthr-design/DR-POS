@@ -112,6 +112,8 @@ export const PosView: React.FC<PosViewProps> = ({
   const prevCurrencyRef = useRef<CurrencyCode>(currency);
 
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const checkoutFormRef = useRef<HTMLFormElement | null>(null);
   const [formValidationAttempted, setFormValidationAttempted] = useState(false);
   const customerNameInputRef = useRef<HTMLInputElement | null>(null);
   const customerPhoneInputRef = useRef<HTMLInputElement | null>(null);
@@ -794,9 +796,8 @@ export const PosView: React.FC<PosViewProps> = ({
     }
   };
 
-  const handleCompletePurchase = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (submitting || readOnly || liveCart.length === 0) return;
+  const submitCheckoutOrder = async () => {
+    if (submittingRef.current || submitting || readOnly || liveCart.length === 0) return;
     if (hasStockBlocker) {
       setStatusFeedback({
         type: 'error',
@@ -807,7 +808,7 @@ export const PosView: React.FC<PosViewProps> = ({
     }
     setFormValidationAttempted(true);
     if (missingRequiredFields.length > 0 || (paymentStatus !== 'paid' && paymentStatus !== 'unpaid')) {
-      const firstMissingKey = missingRequiredFields[0]?.key;
+      const firstMissingKey = missingRequiredFields[0]?.key || 'paymentStatus';
       const targetEl =
         firstMissingKey === 'customerName'
           ? customerNameInputRef.current
@@ -820,35 +821,81 @@ export const PosView: React.FC<PosViewProps> = ({
           : firstMissingKey === 'groupName'
           ? groupSelectRef.current
           : paymentStatusSelectRef.current;
+
+      const isSelectTarget =
+        firstMissingKey === 'storeName' ||
+        firstMissingKey === 'groupName' ||
+        firstMissingKey === 'paymentStatus';
+      if (
+        isSelectTarget &&
+        document.activeElement instanceof HTMLElement &&
+        ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)
+      ) {
+        document.activeElement.blur();
+      }
+      if (
+        (settings.stores.length === 0 && firstMissingKey === 'storeName') ||
+        (settings.groups.length === 0 && firstMissingKey === 'groupName')
+      ) {
+        setStatusFeedback({
+          type: 'error',
+          message: t.pos.requiredSettingsConfigHint,
+        });
+      }
       window.requestAnimationFrame(() => {
         targetEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        targetEl?.focus();
+        targetEl?.focus({ preventScroll: true });
       });
       return;
     }
+
+    if (
+      document.activeElement instanceof HTMLElement &&
+      cartDrawerRef.current?.contains(document.activeElement)
+    ) {
+      document.activeElement.blur();
+    }
+
+    submittingRef.current = true;
     setSubmitting(true);
     setStatusFeedback(null);
-    const result = await onCreateOrder({
-      date,
-      customerName: customerName.trim(),
-      customerPhone: customerPhone.trim(),
-      customerAddress: customerAddress.trim(),
-      storeName: effectiveStoreName,
-      groupName: effectiveGroupName,
-      staffName: lockedSaleName || staffName || availableSalesAndStaff[0]?.name || '',
-      paymentStatus,
-      note: note.trim(),
-      dueDate: dueDate.trim(),
-      discountType,
-      discountValue: clampedDiscountValue,
-      items: liveCart.map((c) => ({
-        productId: c.product.id,
-        quantity: c.quantity,
-        ...(c.customUnitPrice !== undefined ? { customUnitPrice: c.customUnitPrice } : {}),
-      })),
-    });
-    setSubmitting(false);
-    const ok = typeof result === 'boolean' ? result : result.ok;
+    let result: boolean | { ok: boolean; error?: string };
+    try {
+      result = await onCreateOrder({
+        date,
+        customerName: customerName.trim(),
+        customerPhone: customerPhone.trim(),
+        customerAddress: customerAddress.trim(),
+        storeName: effectiveStoreName,
+        groupName: effectiveGroupName,
+        staffName: lockedSaleName || staffName || availableSalesAndStaff[0]?.name || '',
+        paymentStatus,
+        note: note.trim(),
+        dueDate: dueDate.trim(),
+        discountType,
+        discountValue: clampedDiscountValue,
+        items: liveCart.map((c) => ({
+          productId: c.product.id,
+          quantity: c.quantity,
+          ...(c.customUnitPrice !== undefined && Number.isFinite(c.customUnitPrice)
+            ? { customUnitPrice: c.customUnitPrice }
+            : {}),
+        })),
+      });
+    } catch (err) {
+      result = {
+        ok: false,
+        error:
+          err instanceof Error && err.message
+            ? err.message
+            : 'មិនអាចរក្សាទុកការបញ្ជាទិញ និងកាត់ស្តុកបានទេ។ សូមពិនិត្យស្តុក និងការភ្ជាប់អ៊ីនធឺណិត រួចព្យាយាមម្ដងទៀត។',
+      };
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+
+    const ok = typeof result === 'boolean' ? result : Boolean(result?.ok);
     const errMsg = typeof result === 'object' && result ? result.error : undefined;
     if (ok) {
       clearCartAll();
@@ -880,6 +927,11 @@ export const PosView: React.FC<PosViewProps> = ({
         cartBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
       });
     }
+  };
+
+  const handleCompletePurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitCheckoutOrder();
   };
 
   const renderMatchedOrdersCard = (
@@ -1677,7 +1729,13 @@ export const PosView: React.FC<PosViewProps> = ({
                       )}
                     </div>
                   ) : (
-                    <form id="pos-checkout-form" noValidate onSubmit={handleCompletePurchase} className="space-y-4">
+                    <form
+                      id="pos-checkout-form"
+                      ref={checkoutFormRef}
+                      noValidate
+                      onSubmit={handleCompletePurchase}
+                      className="space-y-4"
+                    >
                       {formValidationAttempted && missingRequiredFields.length > 0 && (
                         <div
                           role="alert"
@@ -2312,35 +2370,6 @@ export const PosView: React.FC<PosViewProps> = ({
                         {t.pos.nextStepBtn}
                       </Button>
                     </div>
-                  ) : mobileKeyboardOpen ? (
-                    <div className="flex items-center justify-between gap-2">
-                      <Button
-                        tone="quiet"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => {
-                          if (document.activeElement instanceof HTMLElement) {
-                            document.activeElement.blur();
-                          }
-                        }}
-                        className="min-h-10 px-3 text-xs shrink-0"
-                      >
-                        {t.pos.hideKeyboardBtn}
-                      </Button>
-                      <Button
-                        type="submit"
-                        form="pos-checkout-form"
-                        tone="primary"
-                        disabled={readOnly || submitting || liveCart.length === 0 || hasStockBlocker}
-                        className="min-h-10 flex-1 py-2 text-xs font-semibold truncate"
-                      >
-                        <Icon3D name="check" size={16} />
-                        <span className="truncate tabular-nums">
-                          {submitting
-                            ? t.common.saving
-                            : `${t.pos.completePurchaseBtn} · ${formatMoney(cartFinalTotal, currency)}`}
-                        </span>
-                      </Button>
-                    </div>
                   ) : (
                     <div className="space-y-2">
                       {formValidationAttempted && missingRequiredFields.length > 0 && (
@@ -2355,41 +2384,71 @@ export const PosView: React.FC<PosViewProps> = ({
                           </span>
                         </div>
                       )}
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div
+                        className={
+                          mobileKeyboardOpen
+                            ? 'flex items-center justify-between gap-2'
+                            : 'flex flex-col sm:flex-row sm:items-center justify-between gap-2'
+                        }
+                      >
                         <Button
-                          type="submit"
-                          form="pos-checkout-form"
+                          key="pos-complete-purchase-btn"
+                          type="button"
+                          onMouseDown={(e) => {
+                            if (mobileKeyboardOpen) e.preventDefault();
+                          }}
+                          onClick={() => void submitCheckoutOrder()}
                           tone="primary"
                           disabled={readOnly || submitting || liveCart.length === 0 || hasStockBlocker}
-                          className="w-full sm:w-auto sm:order-3 py-3 text-sm sm:text-base font-semibold"
+                          className={
+                            mobileKeyboardOpen
+                              ? 'order-2 min-h-10 flex-1 py-2 text-xs font-semibold truncate'
+                              : 'w-full sm:w-auto sm:order-3 py-3 text-sm sm:text-base font-semibold'
+                          }
                         >
-                          <Icon3D name="check" size={18} />
-                          <span className="tabular-nums">
+                          <Icon3D name="check" size={mobileKeyboardOpen ? 16 : 18} />
+                          <span className={mobileKeyboardOpen ? 'truncate tabular-nums' : 'tabular-nums'}>
                             {submitting
                               ? t.common.saving
                               : `${t.pos.completePurchaseBtn} · ${formatMoney(cartFinalTotal, currency)}`}
                           </span>
                         </Button>
 
-                        <div className="grid grid-cols-2 sm:flex items-center gap-2 sm:order-1">
+                        {mobileKeyboardOpen ? (
                           <Button
+                            key="pos-hide-keyboard-btn"
                             tone="quiet"
-                            onClick={() => setCheckoutStep('items')}
-                            className="w-full sm:w-auto text-xs sm:text-sm"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              if (document.activeElement instanceof HTMLElement) {
+                                document.activeElement.blur();
+                              }
+                            }}
+                            className="order-1 min-h-10 px-3 text-xs shrink-0"
                           >
-                            {t.pos.backStepBtn}
+                            {t.pos.hideKeyboardBtn}
                           </Button>
+                        ) : (
+                          <div className="grid grid-cols-2 sm:flex items-center gap-2 sm:order-1">
+                            <Button
+                              tone="quiet"
+                              onClick={() => setCheckoutStep('items')}
+                              className="w-full sm:w-auto text-xs sm:text-sm"
+                            >
+                              {t.pos.backStepBtn}
+                            </Button>
 
-                          <Button
-                            tone="danger"
-                            disabled={readOnly}
-                            onClick={handleFlagProblemCustomer}
-                            className="w-full sm:w-auto text-xs sm:text-sm sm:order-2"
-                          >
-                            <Icon3D name="problem-customers" size={18} />
-                            <span className="truncate">{t.pos.flagProblemBtn}</span>
-                          </Button>
-                        </div>
+                            <Button
+                              tone="danger"
+                              disabled={readOnly}
+                              onClick={handleFlagProblemCustomer}
+                              className="w-full sm:w-auto text-xs sm:text-sm sm:order-2"
+                            >
+                              <Icon3D name="problem-customers" size={18} />
+                              <span className="truncate">{t.pos.flagProblemBtn}</span>
+                            </Button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}
