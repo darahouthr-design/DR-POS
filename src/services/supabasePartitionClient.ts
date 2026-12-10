@@ -1,6 +1,7 @@
 import { createClient, type RealtimeChannel, type SupabaseClient } from '@supabase/supabase-js';
 import { auth } from '../firebase';
 import type {
+  AdminProfile,
   Order,
   PriceRecordItem,
   PriceTier,
@@ -11,8 +12,11 @@ import type {
   SalePresence,
   StaffMember,
   StockLogEntry,
+  WorkspaceLicense,
+  WorkspaceSettings,
 } from '../types';
 import {
+  saveWorkspaceSettingsToMongo,
   syncOrdersToMongoBackground,
   syncStockLogsToMongoBackground,
   type MongoOrderDeleteScope,
@@ -50,6 +54,8 @@ export interface SupabaseDeltaPayload {
   deletedProblemIds?: string[];
   presence?: SalePresence;
   activity?: SaleActivityLog;
+  settings?: WorkspaceSettings;
+  license?: WorkspaceLicense;
   ts: number;
 }
 
@@ -391,6 +397,9 @@ export interface SupabaseBootstrapResult {
   serverNow: string;
   workspaceDeleted: boolean;
   realtimeTopic?: string;
+  settings?: WorkspaceSettings;
+  license?: WorkspaceLicense;
+  vaultSubAdmins?: AdminProfile[];
   products: Product[];
   orders: Order[];
   hasMoreOrders: boolean;
@@ -438,6 +447,8 @@ export interface SupabaseChangesResult {
   ok: boolean;
   serverNow: string;
   workspaceDeleted: boolean;
+  workspaceSettings?: WorkspaceSettings;
+  workspaceLicense?: WorkspaceLicense;
   products: Product[];
   orders: Order[];
   staff: StaffMember[];
@@ -918,4 +929,49 @@ export async function deleteWorkspaceFromSupabaseSync(): Promise<boolean> {
   if (!active) return true;
   const res = await callSupabaseApi('delete-workspace', {});
   return Boolean(res?.ok);
+}
+
+export async function saveWorkspaceSettingsSupabase(params: {
+  ownerEmail: string;
+  settings?: WorkspaceSettings | null;
+  license?: WorkspaceLicense | null;
+}): Promise<boolean> {
+  if (!params.settings && !params.license) return false;
+  const active = await ensureSupabaseAvailable();
+  let saved = false;
+  if (active) {
+    const res = await callSupabaseApi<{
+      settings?: WorkspaceSettings;
+      license?: WorkspaceLicense;
+    }>('save-settings', {
+      ownerEmail: params.ownerEmail,
+      ...(params.settings ? { settings: params.settings } : {}),
+      ...(params.license ? { license: params.license } : {}),
+    });
+    saved = Boolean(res?.ok);
+    if (saved) {
+      publishSupabaseLocalDelta({
+        kind: 'settings',
+        action: 'updated',
+        ...(res?.settings ? { settings: res.settings } : params.settings ? { settings: params.settings } : {}),
+        ...(res?.license ? { license: res.license } : params.license ? { license: params.license } : {}),
+      });
+    }
+  }
+  if (!saved) {
+    saved = await saveWorkspaceSettingsToMongo(
+      params.ownerEmail,
+      params.settings,
+      params.license
+    ).catch(() => false);
+    if (saved) {
+      publishSupabaseLocalDelta({
+        kind: 'settings',
+        action: 'updated',
+        ...(params.settings ? { settings: params.settings } : {}),
+        ...(params.license ? { license: params.license } : {}),
+      });
+    }
+  }
+  return saved;
 }

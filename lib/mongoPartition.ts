@@ -2,7 +2,19 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { MongoClient, type Collection, type Db, type Document } from 'mongodb';
-import type { Order, StockLogEntry } from '../src/types.js';
+import type {
+  AdminProfile,
+  CurrencyCode,
+  LanguageCode,
+  Order,
+  PageId,
+  SaleProfile,
+  StockLogEntry,
+  UserAccessRule,
+  WarehouseManagerProfile,
+  WorkspaceLicense,
+  WorkspaceSettings,
+} from '../src/types.js';
 import { normalizeEmail, readVaultState } from './developerRegistry.js';
 
 export interface FirebaseVerifiedUser {
@@ -365,6 +377,7 @@ async function ensureIndexes(db: Db): Promise<void> {
   const ordersCol = db.collection('drpos_orders');
   const stockLogsCol = db.collection('drpos_stock_logs');
   const tombstonesCol = db.collection('drpos_tombstones');
+  const settingsCol = db.collection('drpos_workspace_settings');
 
   await Promise.all([
     ordersCol.createIndex({ ownerUid: 1, id: 1 }, { unique: true, background: true }),
@@ -384,6 +397,7 @@ async function ensureIndexes(db: Db): Promise<void> {
     tombstonesCol.createIndex({ ownerUid: 1, kind: 1, docId: 1 }, { unique: true, background: true }),
     tombstonesCol.createIndex({ ownerUid: 1, kind: 1, deletedAt: -1 }, { background: true }),
     tombstonesCol.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0, background: true }),
+    settingsCol.createIndex({ ownerUid: 1 }, { unique: true, background: true }),
   ]);
 }
 
@@ -877,9 +891,11 @@ export async function runMongoSync(
           }
         : null;
 
+    const settingsCol = db.collection('drpos_workspace_settings');
     const [ordRes, stkRes] = await Promise.all([
       ordersCol.deleteMany({ ownerUid: user.uid }),
       stockLogsCol.deleteMany({ ownerUid: user.uid }),
+      settingsCol.deleteMany({ ownerUid: user.uid }).catch(() => ({ deletedCount: 0 })),
     ]);
     deletedOrders += ordRes.deletedCount || 0;
     deletedStockLogs += stkRes.deletedCount || 0;
@@ -1769,6 +1785,354 @@ export async function runMongoAnalytics(
       topStaff,
       topProducts,
       queryMs: Date.now() - started,
+    },
+  };
+}
+
+function normalizeCurrencyCode(raw: unknown, fallback: CurrencyCode = 'en'): CurrencyCode {
+  return raw === 'en' || raw === 'kh' || raw === 'kr' ? raw : fallback;
+}
+
+function normalizeLanguageCode(raw: unknown, fallback: LanguageCode = 'kh'): LanguageCode {
+  return raw === 'en' || raw === 'kh' || raw === 'kr' ? raw : fallback;
+}
+
+export function sanitizeWorkspaceLicenseForPartition(
+  raw: unknown
+): WorkspaceLicense | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const expireAt = String(obj.expireAt || '').trim().slice(0, 64);
+  const trialStartedAt = String(obj.trialStartedAt || '').trim().slice(0, 64);
+  if (!expireAt && !trialStartedAt) return undefined;
+  return {
+    trialStartedAt: trialStartedAt || expireAt,
+    expireAt: expireAt || trialStartedAt,
+    planType: obj.planType === 'paid' ? 'paid' : 'trial',
+    telegramUrl: String(obj.telegramUrl || 'https://t.me/houtdara').trim().slice(0, 500),
+    developerUpdatedAt: String(obj.developerUpdatedAt || '').trim().slice(0, 64),
+  };
+}
+
+export function sanitizeWorkspaceSettingsForPartition(
+  raw: unknown,
+  ownerEmail = '',
+  fallbackDisplayName = ''
+): WorkspaceSettings {
+  const cleanEmail = normalizeEmail(ownerEmail);
+  const src =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+
+  const adminCurrencies: Record<string, CurrencyCode> = {};
+  if (src.adminCurrencies && typeof src.adminCurrencies === 'object' && !Array.isArray(src.adminCurrencies)) {
+    for (const [k, v] of Object.entries(src.adminCurrencies as Record<string, unknown>)) {
+      const em = normalizeEmail(k);
+      if (em && (v === 'en' || v === 'kh' || v === 'kr')) {
+        adminCurrencies[em] = v;
+      }
+    }
+  }
+
+  const cleanAccessRules: UserAccessRule[] = [];
+  const whMap = new Map<string, WarehouseManagerProfile>();
+
+  if (Array.isArray(src.warehouseProfiles)) {
+    for (const item of src.warehouseProfiles as Array<Partial<WarehouseManagerProfile>>) {
+      if (!item || typeof item !== 'object') continue;
+      const wpUid = String(item.uid || '').trim().slice(0, 128);
+      const wpEmail = normalizeEmail(item.email);
+      if (!wpUid || !wpEmail) continue;
+      whMap.set(wpUid, {
+        id: String(item.id || `wh-${wpUid}`).slice(0, 128),
+        uid: wpUid,
+        name: String(item.name || wpEmail.split('@')[0] || 'Warehouse').trim().slice(0, 200),
+        email: wpEmail,
+        assignedAdminEmail: normalizeEmail(item.assignedAdminEmail || cleanEmail) || cleanEmail,
+        active: item.active !== false,
+        createdAt: String(item.createdAt || '').slice(0, 64),
+        ...(item.updatedAt ? { updatedAt: String(item.updatedAt).slice(0, 64) } : {}),
+      });
+    }
+  }
+
+  let extractedInvoiceLang = src.invoiceLanguage;
+  if (Array.isArray(src.accessRules)) {
+    for (const rawRule of src.accessRules) {
+      if (!rawRule || typeof rawRule !== 'object') continue;
+      const obj = rawRule as Record<string, unknown>;
+      if (obj.__whProfile === true) {
+        const wpUid = String(obj.uid || '').trim().slice(0, 128);
+        const wpEmail = normalizeEmail(obj.email);
+        if (!wpUid || !wpEmail) continue;
+        whMap.set(wpUid, {
+          id: String(obj.id || `wh-${wpUid}`).slice(0, 128),
+          uid: wpUid,
+          name: String(obj.name || wpEmail.split('@')[0] || 'Warehouse').trim().slice(0, 200),
+          email: wpEmail,
+          assignedAdminEmail: normalizeEmail(obj.assignedAdminEmail || cleanEmail) || cleanEmail,
+          active: obj.active !== false,
+          createdAt: String(obj.createdAt || '').slice(0, 64),
+          ...(obj.updatedAt ? { updatedAt: String(obj.updatedAt).slice(0, 64) } : {}),
+        });
+        continue;
+      }
+      if (obj.__invoicePrefs === true) {
+        if (obj.invoiceLanguage !== undefined) extractedInvoiceLang = obj.invoiceLanguage;
+        continue;
+      }
+      if (obj.__adminCurrencies === true) {
+        if (obj.currencies && typeof obj.currencies === 'object') {
+          for (const [k, v] of Object.entries(obj.currencies as Record<string, unknown>)) {
+            const em = normalizeEmail(k);
+            if (em && (v === 'en' || v === 'kh' || v === 'kr') && !adminCurrencies[em]) {
+              adminCurrencies[em] = v;
+            }
+          }
+        }
+        continue;
+      }
+      const ruleEmail = String(obj.email || '').trim().toLowerCase().slice(0, 200);
+      if (!ruleEmail) continue;
+      const blockedPages = Array.isArray(obj.blockedPages)
+        ? Array.from(
+            new Set(
+              obj.blockedPages
+                .map((p) => String(p || '').trim())
+                .filter(Boolean)
+            )
+          ).slice(0, 30) as PageId[]
+        : [];
+      cleanAccessRules.push({
+        email: ruleEmail,
+        hideOtherUsersSales: Boolean(obj.hideOtherUsersSales),
+        hideWarehouseReports: Boolean(obj.hideWarehouseReports),
+        blockedPages,
+      });
+      if (cleanAccessRules.length >= 100) break;
+    }
+  }
+
+  const adminSeen = new Set<string>();
+  const adminProfiles: AdminProfile[] = [];
+  if (Array.isArray(src.adminProfiles)) {
+    for (const rawAdm of src.adminProfiles as Array<Partial<AdminProfile>>) {
+      if (!rawAdm || typeof rawAdm !== 'object') continue;
+      const em = normalizeEmail(rawAdm.email);
+      if (!em || !em.includes('@') || adminSeen.has(em)) continue;
+      adminSeen.add(em);
+      const validCur =
+        rawAdm.currency === 'en' || rawAdm.currency === 'kh' || rawAdm.currency === 'kr'
+          ? rawAdm.currency
+          : undefined;
+      if (validCur && !adminCurrencies[em]) {
+        adminCurrencies[em] = validCur;
+      }
+      adminProfiles.push({
+        id: String(rawAdm.id || (rawAdm.isMaster || em === cleanEmail ? 'adm-master' : `adm-${em}`)).slice(0, 128),
+        name: String(rawAdm.name || em.split('@')[0] || 'Admin').trim().slice(0, 200),
+        email: em,
+        ...(rawAdm.isMaster || em === cleanEmail ? { isMaster: true } : {}),
+        ...(validCur ? { currency: validCur } : {}),
+        createdAt: String(rawAdm.createdAt || '').slice(0, 64),
+      });
+      if (adminProfiles.length >= 100) break;
+    }
+  }
+
+  const saleProfiles: SaleProfile[] = [];
+  if (Array.isArray(src.saleProfiles)) {
+    for (const rawSale of src.saleProfiles as Array<Partial<SaleProfile>>) {
+      if (!rawSale || typeof rawSale !== 'object') continue;
+      const sName = String(rawSale.name || '').trim().slice(0, 200);
+      if (!sName) continue;
+      const sOwner = normalizeEmail(rawSale.ownerAdminEmail || '');
+      saleProfiles.push({
+        id: String(rawSale.id || sName).slice(0, 128),
+        name: sName,
+        active: rawSale.active !== false,
+        ...(rawSale.phone ? { phone: String(rawSale.phone).trim().slice(0, 64) } : {}),
+        ...(rawSale.avatarUrl ? { avatarUrl: String(rawSale.avatarUrl).trim().slice(0, 2000) } : {}),
+        ...(sOwner ? { ownerAdminEmail: sOwner } : {}),
+        createdAt: String(rawSale.createdAt || '').slice(0, 64),
+        ...(rawSale.preferences && typeof rawSale.preferences === 'object'
+          ? { preferences: rawSale.preferences }
+          : {}),
+      });
+      if (saleProfiles.length >= 100) break;
+    }
+  }
+
+  const cleanStringList = (arr: unknown, fallback: string[]): string[] => {
+    if (!Array.isArray(arr)) return fallback;
+    return Array.from(
+      new Set(arr.map((x) => String(x || '').trim().slice(0, 120)).filter(Boolean))
+    ).slice(0, 100);
+  };
+
+  return {
+    personalName: String(src.personalName || fallbackDisplayName || '').slice(0, 200),
+    personalPhone: String(src.personalPhone || '').slice(0, 64),
+    businessName: String(src.businessName || 'DR-POS').slice(0, 200),
+    darkMode: Boolean(src.darkMode),
+    language: normalizeLanguageCode(src.language, 'kh'),
+    invoiceLanguage: normalizeLanguageCode(extractedInvoiceLang, 'kr'),
+    currency: normalizeCurrencyCode(src.currency, 'en'),
+    adminCurrencies,
+    soundEnabled: src.soundEnabled !== false,
+    warehouses: cleanStringList(src.warehouses, ['ឃ្លាំងគោល', 'ឃ្លាំង A', 'ឃ្លាំង B']),
+    stores: cleanStringList(src.stores, ['ហាងកណ្តាល', 'សាខាទី ២']),
+    groups: cleanStringList(src.groups, ['VIP', 'ទូទៅ', 'បោះដុំ']),
+    categories: cleanStringList(src.categories, ['ភេសជ្ជៈ', 'អាហារ', 'គ្រឿងប្រើប្រាស់', 'ផ្សេងៗ']),
+    accessRules: cleanAccessRules,
+    saleProfiles,
+    adminProfiles,
+    warehouseProfiles: Array.from(whMap.values()).slice(0, 100),
+  };
+}
+
+export async function saveWorkspaceSettingsToMongoDirect(
+  ownerUid: string,
+  ownerEmail: string,
+  settings?: WorkspaceSettings | null,
+  license?: WorkspaceLicense | null
+): Promise<boolean> {
+  if (!isMongoConfigured() || !ownerUid) return false;
+  try {
+    const db = await getMongoDb();
+    if (!db) return false;
+    const nowIso = new Date().toISOString();
+    const cleanEmail = normalizeEmail(ownerEmail);
+    const updateSet: Record<string, unknown> = {
+      ownerUid,
+      updatedAt: nowIso,
+    };
+    if (cleanEmail) {
+      updateSet.ownerEmail = cleanEmail;
+    }
+    if (settings) {
+      updateSet.settings = sanitizeWorkspaceSettingsForPartition(settings, cleanEmail);
+    }
+    if (license) {
+      const cleanLicense = sanitizeWorkspaceLicenseForPartition(license);
+      if (cleanLicense) {
+        updateSet.license = cleanLicense;
+      }
+    }
+    await db.collection('drpos_workspace_settings').updateOne(
+      { ownerUid },
+      { $set: updateSet },
+      { upsert: true }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function loadWorkspaceSettingsFromMongoDirect(ownerUid: string): Promise<{
+  settings?: WorkspaceSettings;
+  license?: WorkspaceLicense;
+  ownerEmail?: string;
+  updatedAt?: string;
+} | null> {
+  if (!isMongoConfigured() || !ownerUid) return null;
+  try {
+    const db = await getMongoDb();
+    if (!db) return null;
+    const doc = await db.collection('drpos_workspace_settings').findOne({ ownerUid });
+    if (!doc) return null;
+    const ownerEmail = normalizeEmail((doc as { ownerEmail?: string }).ownerEmail || '');
+    const rawSettings = (doc as { settings?: unknown }).settings;
+    const rawLicense = (doc as { license?: unknown }).license;
+    return {
+      ...(rawSettings && typeof rawSettings === 'object'
+        ? { settings: sanitizeWorkspaceSettingsForPartition(rawSettings, ownerEmail) }
+        : {}),
+      ...(rawLicense && typeof rawLicense === 'object'
+        ? { license: sanitizeWorkspaceLicenseForPartition(rawLicense) }
+        : {}),
+      ...(ownerEmail ? { ownerEmail } : {}),
+      ...(doc.updatedAt ? { updatedAt: String(doc.updatedAt) } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function runMongoGetWorkspaceSettings(
+  headers: Record<string, string | string[] | undefined>
+): Promise<ApiResult> {
+  if (!isMongoConfigured()) {
+    return { status: 200, body: { configured: false, ok: false } };
+  }
+  const user = await verifyFirebaseIdToken(headers);
+  if (!user) {
+    return { status: 401, body: { error: 'Unauthorized Firebase session' } };
+  }
+  const scope = await resolveMongoCallerScope(user);
+  if (scope.isWarehouse || scope.forbidden) {
+    return { status: 403, body: { error: 'Forbidden for warehouse manager role' } };
+  }
+  const loaded = await loadWorkspaceSettingsFromMongoDirect(user.uid);
+  return {
+    status: 200,
+    body: {
+      configured: true,
+      ok: true,
+      ...(loaded?.settings ? { settings: loaded.settings } : {}),
+      ...(loaded?.license ? { license: loaded.license } : {}),
+      ...(loaded?.updatedAt ? { updatedAt: loaded.updatedAt } : {}),
+    },
+  };
+}
+
+export async function runMongoSaveWorkspaceSettings(
+  headers: Record<string, string | string[] | undefined>,
+  payload: Record<string, unknown>
+): Promise<ApiResult> {
+  if (!isMongoConfigured()) {
+    return { status: 200, body: { configured: false, ok: false } };
+  }
+  const user = await verifyFirebaseIdToken(headers);
+  if (!user) {
+    return { status: 401, body: { error: 'Unauthorized Firebase session' } };
+  }
+  const scope = await resolveMongoCallerScope(user);
+  if (scope.isWarehouse || scope.forbidden) {
+    return { status: 403, body: { error: 'Forbidden for warehouse manager role' } };
+  }
+
+  const ownerEmail = normalizeEmail(payload.ownerEmail || user.email);
+  const cleanSettings =
+    payload.settings && typeof payload.settings === 'object'
+      ? sanitizeWorkspaceSettingsForPartition(payload.settings, ownerEmail)
+      : null;
+  const cleanLicense = payload.license
+    ? sanitizeWorkspaceLicenseForPartition(payload.license)
+    : undefined;
+
+  if (!cleanSettings && !cleanLicense) {
+    return { status: 400, body: { error: 'Missing settings or license payload' } };
+  }
+
+  const ok = await saveWorkspaceSettingsToMongoDirect(
+    user.uid,
+    ownerEmail,
+    cleanSettings,
+    cleanLicense
+  );
+  if (!ok) {
+    return { status: 503, body: { configured: true, ok: false, error: 'MongoDB save failed' } };
+  }
+  return {
+    status: 200,
+    body: {
+      configured: true,
+      ok: true,
+      ...(cleanSettings ? { settings: cleanSettings } : {}),
+      ...(cleanLicense ? { license: cleanLicense } : {}),
     },
   };
 }

@@ -56,6 +56,7 @@ import {
   runSupabaseSavePriceRecord,
   runSupabaseSaveProduct,
   runSupabaseSaveStaff,
+  runSupabaseSaveWorkspaceSettings,
   runSupabaseStatus,
   runSupabaseUpdateOrder,
   runSupabaseUpdateProductImage,
@@ -241,6 +242,7 @@ export default async function handler(
         'upsert-presence': runSupabaseUpsertPresence,
         'log-activity': runSupabaseLogActivity,
         'purge-expired-logs': runSupabasePurgeExpiredLogs,
+        'save-settings': runSupabaseSaveWorkspaceSettings,
         backfill: runSupabaseBackfill,
         'delete-workspace': (h) => runSupabaseDeleteWorkspace(h),
       };
@@ -300,7 +302,7 @@ export default async function handler(
         return;
       }
       case 'developer/sync-workspace': {
-        const result = await runSyncWorkspace(body);
+        const result = await runSyncWorkspace(body, undefined, headers);
         sendJson(res, result.status, result.body);
         return;
       }

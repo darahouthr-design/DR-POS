@@ -3,8 +3,10 @@ import { readJsonBody, sendJson } from '../lib/developerRegistry.js';
 import {
   runMongoAnalytics,
   runMongoChanges,
+  runMongoGetWorkspaceSettings,
   runMongoQueryOrders,
   runMongoQueryStockLogs,
+  runMongoSaveWorkspaceSettings,
   runMongoStatus,
   runMongoSync,
 } from '../lib/mongoPartition.js';
@@ -45,8 +47,20 @@ export default async function handler(req: IncomingMessage & { body?: unknown },
       return;
     }
 
+    if (action === 'workspace-settings') {
+      const result = await runMongoGetWorkspaceSettings(headers);
+      sendJson(res, result.status, result.body);
+      return;
+    }
+
     if (req.method !== 'POST') {
       sendJson(res, 405, { error: 'POST required for this action' });
+      return;
+    }
+
+    if (action === 'save-workspace-settings') {
+      const result = await runMongoSaveWorkspaceSettings(headers, body);
+      sendJson(res, result.status, result.body);
       return;
     }
 

@@ -1,5 +1,5 @@
 import { auth } from '../firebase';
-import type { Order, StockLogEntry } from '../types';
+import type { Order, StockLogEntry, WorkspaceLicense, WorkspaceSettings } from '../types';
 
 type MongoAvailability = 'unknown' | 'active' | 'transient-unavailable' | 'not-configured';
 
@@ -469,7 +469,14 @@ async function getFirebaseAuthHeaders(forceRefresh = false): Promise<Record<stri
 }
 
 async function postMongoAction<T extends { configured?: boolean }>(
-  action: 'sync' | 'changes' | 'orders' | 'stock-logs' | 'analytics',
+  action:
+    | 'sync'
+    | 'changes'
+    | 'orders'
+    | 'stock-logs'
+    | 'analytics'
+    | 'workspace-settings'
+    | 'save-workspace-settings',
   payload: Record<string, unknown>,
   options: {
     maxAttempts?: number;
@@ -1354,4 +1361,44 @@ export async function fetchMongoAnalyticsSummary(params: {
     topStaff: Array.isArray(data.topStaff) ? data.topStaff : [],
     topProducts: Array.isArray(data.topProducts) ? data.topProducts : [],
   };
+}
+
+export async function loadWorkspaceSettingsFromMongo(): Promise<{
+  usedMongo: boolean;
+  settings?: WorkspaceSettings;
+  license?: WorkspaceLicense;
+}> {
+  const data = await postMongoAction<{
+    configured?: boolean;
+    ok?: boolean;
+    settings?: WorkspaceSettings;
+    license?: WorkspaceLicense;
+  }>('workspace-settings', {}, { maxAttempts: 2, timeoutMs: 8000 });
+
+  if (!data || !data.configured || !data.ok) {
+    return { usedMongo: false };
+  }
+  return {
+    usedMongo: true,
+    ...(data.settings ? { settings: data.settings } : {}),
+    ...(data.license ? { license: data.license } : {}),
+  };
+}
+
+export async function saveWorkspaceSettingsToMongo(
+  ownerEmail: string,
+  settings?: WorkspaceSettings | null,
+  license?: WorkspaceLicense | null
+): Promise<boolean> {
+  if (!settings && !license) return false;
+  const data = await postMongoAction<{ configured?: boolean; ok?: boolean }>(
+    'save-workspace-settings',
+    {
+      ownerEmail,
+      ...(settings ? { settings } : {}),
+      ...(license ? { license } : {}),
+    },
+    { maxAttempts: 2, timeoutMs: 10000 }
+  );
+  return Boolean(data && data.configured && data.ok);
 }

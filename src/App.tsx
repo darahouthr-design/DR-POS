@@ -493,6 +493,7 @@ export function App() {
   const activityPurgeLastRunRef = useRef(0);
   const bootCacheSavedAtRef = useRef(0);
   const lastLicenseSyncAtRef = useRef(0);
+  const hasTrustedSettingsRef = useRef(false);
   const mobileNavRef = useRef<HTMLElement | null>(null);
   const mobileNavObserverRef = useRef<ResizeObserver | null>(null);
 
@@ -724,6 +725,7 @@ export function App() {
       notifiedOrderIdsRef.current.clear();
 
       if (!fbUser) {
+        hasTrustedSettingsRef.current = false;
         activeSalePresenceRef.current = null;
         clearSalePresenceSessionKeys();
         setSalePresenceList([]);
@@ -747,6 +749,7 @@ export function App() {
         return;
       }
 
+      hasTrustedSettingsRef.current = false;
       setBootStage('workspace');
       setCollectionsLoaded(EMPTY_COLLECTION_READINESS);
       setUsedBootCache(false);
@@ -883,6 +886,7 @@ export function App() {
         }
         if (cacheAllowed) {
           hydratedFromCache = true;
+          hasTrustedSettingsRef.current = true;
           setUsedBootCache(true);
           setWorkspace(cachedBoot.workspace);
           setProblemCustomers(cachedBoot.problemCustomers);
@@ -1003,10 +1007,16 @@ export function App() {
               newOrders,
               pagination: nextPag,
               rootFromCache,
+              hasTrustedSettings: nextTrustedSettings,
               operationalBackend: nextBackend,
               collectionsLoaded: nextCollections,
             }) => {
               if (currentRun !== activeRunId) return;
+              if (typeof nextTrustedSettings === 'boolean') {
+                hasTrustedSettingsRef.current = nextTrustedSettings;
+              } else if (!rootFromCache) {
+                hasTrustedSettingsRef.current = true;
+              }
               if (nextBackend) {
                 setOperationalBackend(nextBackend);
               }
@@ -1173,11 +1183,12 @@ export function App() {
             setPagination(nextPag);
             setInitializing(false);
 
-            // Persist compact boot snapshot (throttled to at most once every 2.5s)
+            // Persist compact boot snapshot (throttled to at most once every 2.5s; never persist untrusted empty defaults)
             const nowMs = Date.now();
             if (
               currentRole.role !== 'warehouse' &&
               !deletingAccountRef.current &&
+              hasTrustedSettingsRef.current &&
               (bootCacheSavedAtRef.current === 0 || nowMs - bootCacheSavedAtRef.current >= 2500)
             ) {
               bootCacheSavedAtRef.current = nowMs;
@@ -1445,7 +1456,6 @@ export function App() {
       const ws = latestWorkspaceRef.current;
       if (
         deletingAccountRef.current ||
-        firestoreSyncHalted ||
         !firebaseUser ||
         !ws ||
         activeRoleRef.current.role === 'warehouse' ||
@@ -1454,10 +1464,11 @@ export function App() {
         return;
       }
       const nowMs = Date.now();
-      if (!forceServer && nowMs - lastLicenseSyncAtRef.current < 4 * 60_000) {
+      const needsImmediateHydration = !ws.license?.expireAt || !hasTrustedSettingsRef.current;
+      if (!forceServer && !needsImmediateHydration && nowMs - lastLicenseSyncAtRef.current < 4 * 60_000) {
         return;
       }
-      if (forceServer && nowMs - lastLicenseSyncAtRef.current < 45_000) {
+      if ((forceServer || needsImmediateHydration) && nowMs - lastLicenseSyncAtRef.current < 25_000) {
         return;
       }
       lastLicenseSyncAtRef.current = nowMs;
@@ -1465,6 +1476,7 @@ export function App() {
       const cleanEmail = (firebaseUser.email || ws.email || `${firebaseUser.uid}@drpos.local`)
         .trim()
         .toLowerCase();
+      const trustedSettings = hasTrustedSettingsRef.current;
       const res = await syncWorkspaceLicenseWithServer(
         {
           uid: firebaseUser.uid,
@@ -1475,10 +1487,10 @@ export function App() {
             cleanEmail.split('@')[0] ||
             'DR-POS Admin',
           license: ws.license,
-          subAdmins: ws.settings.adminProfiles || [],
-          warehouseProfiles: ws.settings.warehouseProfiles || [],
+          subAdmins: trustedSettings ? ws.settings.adminProfiles || [] : [],
+          warehouseProfiles: trustedSettings ? ws.settings.warehouseProfiles || [] : [],
         },
-        { forceServer }
+        { forceServer, preserveExistingRegistry: !trustedSettings }
       );
       if (
         deletingAccountRef.current ||
@@ -1498,20 +1510,46 @@ export function App() {
         cur.developerUpdatedAt !== res.license.developerUpdatedAt ||
         cur.trialStartedAt !== res.license.trialStartedAt;
 
-      if (licenseChanged) {
+      const serverSubAdmins = Array.isArray(res.subAdmins) ? res.subAdmins : [];
+      const curAdmins = latestWorkspaceRef.current?.settings.adminProfiles || [];
+      const curAdminEmails = new Set(
+        curAdmins.map((a) => String(a?.email || '').trim().toLowerCase()).filter(Boolean)
+      );
+      const missingSubAdmins = serverSubAdmins.filter((sa) => {
+        const em = String(sa?.email || '').trim().toLowerCase();
+        return Boolean(em) && !curAdminEmails.has(em);
+      });
+
+      if (licenseChanged || missingSubAdmins.length > 0) {
         setWorkspace((prev) => {
           if (!prev) return prev;
-          const nextWs = { ...prev, license: res.license };
+          const nextAdminProfiles =
+            missingSubAdmins.length > 0
+              ? [...(prev.settings.adminProfiles || []), ...missingSubAdmins].slice(0, 100)
+              : prev.settings.adminProfiles;
+          const nextWs: WorkspaceData = {
+            ...prev,
+            ...(licenseChanged ? { license: res.license } : {}),
+            ...(missingSubAdmins.length > 0
+              ? {
+                  settings: {
+                    ...prev.settings,
+                    adminProfiles: nextAdminProfiles,
+                  },
+                }
+              : {}),
+          };
           latestWorkspaceRef.current = nextWs;
           return nextWs;
         });
-        if (!isWorkspaceExpired(res.license)) {
+        if (licenseChanged && !isWorkspaceExpired(res.license)) {
           setApiError((prev) => (prev.includes('Expired') ? '' : prev));
         }
       }
 
       if (
         !deletingAccountRef.current &&
+        !firestoreSyncHalted &&
         (res.shouldUpdateFirestore || licenseChanged) &&
         auth.currentUser?.uid === firebaseUser.uid
       ) {
@@ -1523,10 +1561,11 @@ export function App() {
 
   useEffect(() => {
     if (!firebaseUser || !hasWorkspace || session?.role === 'warehouse') return;
-    // Live onSnapshot handles realtime updates; periodic background sync runs every 5 min
+    const delayMs =
+      !latestWorkspaceRef.current?.license?.expireAt || !hasTrustedSettingsRef.current ? 700 : 3500;
     const bootTimer = window.setTimeout(() => {
       void revalidateLicenseInBackground(false);
-    }, 3500);
+    }, delayMs);
     const onOnline = () => void revalidateLicenseInBackground(true);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {

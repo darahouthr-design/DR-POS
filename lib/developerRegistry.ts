@@ -1004,13 +1004,15 @@ export async function runRegisterMaster(
 
 export async function runSyncWorkspace(
   payload: Record<string, unknown>,
-  onMirrorLocal?: (state: DeveloperVaultState) => void
+  onMirrorLocal?: (state: DeveloperVaultState) => void,
+  headers?: Record<string, string | string[] | undefined>
 ): Promise<ApiResult> {
   const email = normalizeEmail(payload?.email);
   const uid = String(payload?.uid || '').trim();
   const displayName =
     String(payload?.displayName || '').trim() || email.split('@')[0] || 'Admin';
   const incomingLicense = payload?.license as WorkspaceLicense | undefined;
+  const preserveExistingRegistry = payload?.preserveExistingRegistry === true;
   const subAdminsRaw = Array.isArray(payload?.subAdmins)
     ? (payload.subAdmins as Array<Partial<AdminProfile>>)
     : null;
@@ -1021,6 +1023,14 @@ export async function runSyncWorkspace(
   if (!email || !email.includes('@')) {
     return { status: 400, body: { error: 'Invalid master email' } };
   }
+
+  const verifiedCaller = headers
+    ? await verifyFirebaseIdToken(headers).catch(() => null)
+    : null;
+  const isAuthorizedMaster = Boolean(
+    verifiedCaller &&
+      (normalizeEmail(verifiedCaller.email) === email || (uid && verifiedCaller.uid === uid))
+  );
 
   const { value } = await mutateVaultState<ApiResult>((state) => {
     let changed = false;
@@ -1054,7 +1064,7 @@ export async function runSyncWorkspace(
       }
     }
 
-    if (subAdminsRaw !== null) {
+    if (subAdminsRaw !== null && !preserveExistingRegistry) {
       const prevForMaster = Object.entries(state.subAdminEmails)
         .filter(([, val]) => val.masterEmail === email)
         .map(([k, val]) => `${k}:${val.name}`)
@@ -1096,7 +1106,7 @@ export async function runSyncWorkspace(
       }
     }
 
-    if (warehouseProfilesRaw !== null) {
+    if (warehouseProfilesRaw !== null && !preserveExistingRegistry) {
       if (!state.warehouseEmails) state.warehouseEmails = {};
       const resolvedMasterUid = uid || rec.uid || '';
       const prevWhForMaster = Object.entries(state.warehouseEmails)
@@ -1159,6 +1169,29 @@ export async function runSyncWorkspace(
       developerUpdatedAt: rec.developerUpdatedAt || '',
     };
 
+    const reconstructedSubAdmins: AdminProfile[] = isAuthorizedMaster
+      ? [
+          {
+            id: 'adm-master',
+            name: String(rec.displayName || displayName || email.split('@')[0] || 'Admin').trim(),
+            email,
+            isMaster: true,
+            createdAt: rec.trialStartedAt || new Date().toISOString(),
+          },
+          ...Object.values(state.subAdminEmails)
+            .filter((val) => val && normalizeEmail(val.masterEmail) === email)
+            .map((val) => {
+              const subEmail = normalizeEmail(val.email);
+              return {
+                id: `adm-${subEmail}`,
+                name: String(val.name || subEmail.split('@')[0] || 'Admin').trim(),
+                email: subEmail,
+                createdAt: String(val.createdAt || new Date().toISOString()),
+              };
+            }),
+        ]
+      : [];
+
     const shouldUpdateFirestore =
       !incomingLicense ||
       incomingLicense.expireAt !== authoritativeLicense.expireAt ||
@@ -1174,6 +1207,7 @@ export async function runSyncWorkspace(
           license: authoritativeLicense,
           shouldUpdateFirestore,
           telegramUrl: authoritativeLicense.telegramUrl,
+          ...(isAuthorizedMaster ? { subAdmins: reconstructedSubAdmins } : {}),
         },
       },
     };

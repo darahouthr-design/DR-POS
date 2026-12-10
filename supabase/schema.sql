@@ -204,6 +204,16 @@ CREATE TABLE IF NOT EXISTS public.drpos_tombstones (
 CREATE INDEX IF NOT EXISTS idx_drpos_tombstones_lookup
   ON public.drpos_tombstones (owner_uid, kind, deleted_at DESC);
 
+-- 10. Workspace Settings, Admin Profiles (Switch Account), & License Sync
+CREATE TABLE IF NOT EXISTS public.drpos_workspace_settings (
+  owner_uid TEXT PRIMARY KEY,
+  owner_email TEXT NOT NULL DEFAULT '',
+  settings JSONB,
+  license JSONB,
+  updated_at TEXT NOT NULL DEFAULT '',
+  server_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- ============================================================================
 -- Strict Row Level Security (Server Service Role Only)
 -- Direct anon/authenticated PostgREST access is denied by default.
@@ -219,6 +229,7 @@ ALTER TABLE public.drpos_problem_customers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.drpos_sale_presence ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.drpos_sale_activity_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.drpos_tombstones ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.drpos_workspace_settings ENABLE ROW LEVEL SECURITY;
 
 GRANT USAGE ON SCHEMA public TO service_role;
 
@@ -231,7 +242,8 @@ REVOKE ALL ON TABLE
   public.drpos_problem_customers,
   public.drpos_sale_presence,
   public.drpos_sale_activity_logs,
-  public.drpos_tombstones
+  public.drpos_tombstones,
+  public.drpos_workspace_settings
 FROM PUBLIC, anon, authenticated;
 
 GRANT ALL PRIVILEGES ON TABLE
@@ -243,7 +255,8 @@ GRANT ALL PRIVILEGES ON TABLE
   public.drpos_problem_customers,
   public.drpos_sale_presence,
   public.drpos_sale_activity_logs,
-  public.drpos_tombstones
+  public.drpos_tombstones,
+  public.drpos_workspace_settings
 TO service_role;
 
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;

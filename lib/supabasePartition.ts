@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
+  AdminProfile,
   Order,
   OrderItem,
   PriceRecordItem,
@@ -12,10 +13,21 @@ import type {
   SalePresence,
   StaffMember,
   StockLogEntry,
+  WorkspaceLicense,
+  WorkspaceSettings,
 } from '../src/types.js';
-import { normalizeEmail, readVaultState, type ApiResult } from './developerRegistry.js';
+import {
+  DEFAULT_TELEGRAM_URL,
+  normalizeEmail,
+  readVaultState,
+  type ApiResult,
+} from './developerRegistry.js';
 import {
   getMongoDb,
+  loadWorkspaceSettingsFromMongoDirect,
+  sanitizeWorkspaceLicenseForPartition,
+  sanitizeWorkspaceSettingsForPartition,
+  saveWorkspaceSettingsToMongoDirect,
   verifyFirebaseIdToken,
   type FirebaseVerifiedUser,
 } from './mongoPartition.js';
@@ -217,6 +229,7 @@ export async function broadcastSupabaseDelta(
     | 'problem_customer'
     | 'presence'
     | 'activity'
+    | 'settings'
     | 'bulk',
   action: string,
   ids: string[] = []
@@ -802,6 +815,8 @@ export async function runSupabaseBootstrap(
     tombstonesRes,
     presenceRes,
     activityRes,
+    wsSettingsRes,
+    vaultSnapshot,
   ] = await Promise.all([
     client
       .from('drpos_products')
@@ -853,6 +868,10 @@ export async function runSupabaseBootstrap(
           .order('created_at', { ascending: false })
           .limit(120)
       : Promise.resolve({ data: [], error: null }),
+    scope.isWarehouse
+      ? Promise.resolve({ data: null, error: null })
+      : client.from('drpos_workspace_settings').select('*').eq('owner_uid', uid).maybeSingle(),
+    scope.isWarehouse ? Promise.resolve(null) : readVaultState().catch(() => null),
   ]);
 
   const firstErr =
@@ -929,6 +948,97 @@ export async function runSupabaseBootstrap(
   const delOrdSet = new Set(deletedOrderIds);
   const delStkSet = new Set(deletedStockLogIds);
 
+  let bootSettings: WorkspaceSettings | undefined;
+  let bootLicense: WorkspaceLicense | undefined;
+  const vaultSubAdmins: AdminProfile[] = [];
+
+  if (!scope.isWarehouse) {
+    const callerEmail = normalizeEmail(user.email || scope.masterEmail);
+    const wsRow =
+      !wsSettingsRes.error && wsSettingsRes.data
+        ? (wsSettingsRes.data as { owner_email?: string; settings?: unknown; license?: unknown })
+        : null;
+    if (wsRow?.settings && typeof wsRow.settings === 'object') {
+      bootSettings = sanitizeWorkspaceSettingsForPartition(
+        wsRow.settings,
+        normalizeEmail(wsRow.owner_email || callerEmail)
+      );
+    }
+    if (wsRow?.license && typeof wsRow.license === 'object') {
+      bootLicense = sanitizeWorkspaceLicenseForPartition(wsRow.license);
+    }
+
+    if (!bootSettings || !bootLicense) {
+      const mongoFallback = await loadWorkspaceSettingsFromMongoDirect(uid).catch(() => null);
+      if (mongoFallback) {
+        if (!bootSettings && mongoFallback.settings) {
+          bootSettings = mongoFallback.settings;
+        }
+        if (!bootLicense && mongoFallback.license) {
+          bootLicense = mongoFallback.license;
+        }
+      }
+    }
+
+    if (vaultSnapshot) {
+      const masterRec = vaultSnapshot.masterAdmins?.[callerEmail];
+      if (!bootLicense && masterRec) {
+        bootLicense = {
+          trialStartedAt: masterRec.trialStartedAt || '',
+          expireAt: masterRec.expireAt || '',
+          planType: masterRec.planType === 'paid' ? 'paid' : 'trial',
+          telegramUrl: vaultSnapshot.telegramUrl || DEFAULT_TELEGRAM_URL,
+          developerUpdatedAt: masterRec.developerUpdatedAt || '',
+        };
+      }
+      if (callerEmail) {
+        vaultSubAdmins.push({
+          id: 'adm-master',
+          name:
+            String(masterRec?.displayName || '').trim() ||
+            callerEmail.split('@')[0] ||
+            'Admin',
+          email: callerEmail,
+          isMaster: true,
+          createdAt: masterRec?.trialStartedAt || new Date().toISOString(),
+        });
+        for (const sa of Object.values(vaultSnapshot.subAdminEmails || {})) {
+          if (!sa) continue;
+          const saEmail = normalizeEmail(sa.email);
+          if (!saEmail || saEmail === callerEmail) continue;
+          if (normalizeEmail(sa.masterEmail) !== callerEmail) continue;
+          vaultSubAdmins.push({
+            id: `adm-${saEmail}`,
+            name: String(sa.name || saEmail.split('@')[0] || 'Admin').trim(),
+            email: saEmail,
+            createdAt: String(sa.createdAt || new Date().toISOString()),
+          });
+        }
+      }
+      if (bootSettings && vaultSubAdmins.length > 0) {
+        const existingMap = new Map<string, AdminProfile>();
+        for (const adm of bootSettings.adminProfiles || []) {
+          const em = normalizeEmail(adm.email);
+          if (em) existingMap.set(em, adm);
+        }
+        let mergedChanged = false;
+        for (const vsa of vaultSubAdmins) {
+          const em = normalizeEmail(vsa.email);
+          if (em && !existingMap.has(em)) {
+            existingMap.set(em, vsa);
+            mergedChanged = true;
+          }
+        }
+        if (mergedChanged) {
+          bootSettings = {
+            ...bootSettings,
+            adminProfiles: Array.from(existingMap.values()).slice(0, 100),
+          };
+        }
+      }
+    }
+  }
+
   return {
     status: 200,
     body: {
@@ -938,6 +1048,9 @@ export async function runSupabaseBootstrap(
       serverNow,
       workspaceDeleted,
       realtimeTopic: getRealtimeTopicForUid(uid),
+      ...(bootSettings ? { settings: bootSettings } : {}),
+      ...(bootLicense ? { license: bootLicense } : {}),
+      ...(vaultSubAdmins.length > 0 ? { vaultSubAdmins } : {}),
       products,
       orders: orders.filter((o) => !delOrdSet.has(o.id)),
       hasMoreOrders,
@@ -1007,6 +1120,7 @@ export async function runSupabaseChanges(
     tombstonesRes,
     presenceRes,
     activityRes,
+    wsSettingsRes,
   ] = await Promise.all([
     client
       .from('drpos_products')
@@ -1077,6 +1191,14 @@ export async function runSupabaseChanges(
           .order('created_at', { ascending: false })
           .limit(120)
       : Promise.resolve({ data: [], error: null }),
+    scope.isWarehouse
+      ? Promise.resolve({ data: null, error: null })
+      : client
+          .from('drpos_workspace_settings')
+          .select('*')
+          .eq('owner_uid', uid)
+          .gte('server_updated_at', sinceIso)
+          .maybeSingle(),
   ]);
 
   if (productsRes.error || ordersRes.error) {
@@ -1128,6 +1250,23 @@ export async function runSupabaseChanges(
     else if (t.kind === 'workspace') workspaceDeleted = true;
   }
 
+  let workspaceSettings: WorkspaceSettings | undefined;
+  let workspaceLicense: WorkspaceLicense | undefined;
+  if (!scope.isWarehouse && !wsSettingsRes.error && wsSettingsRes.data) {
+    const row = wsSettingsRes.data as {
+      owner_email?: string;
+      settings?: unknown;
+      license?: unknown;
+    };
+    const rowEmail = normalizeEmail(row.owner_email || user.email || scope.masterEmail);
+    if (row.settings && typeof row.settings === 'object') {
+      workspaceSettings = sanitizeWorkspaceSettingsForPartition(row.settings, rowEmail);
+    }
+    if (row.license && typeof row.license === 'object') {
+      workspaceLicense = sanitizeWorkspaceLicenseForPartition(row.license);
+    }
+  }
+
   return {
     status: 200,
     body: {
@@ -1135,6 +1274,8 @@ export async function runSupabaseChanges(
       ok: true,
       serverNow,
       workspaceDeleted,
+      ...(workspaceSettings ? { workspaceSettings } : {}),
+      ...(workspaceLicense ? { workspaceLicense } : {}),
       products,
       orders,
       staff: (staffRes.data || []).map((r) => rowToStaff(r as Record<string, unknown>)),
@@ -2522,7 +2663,12 @@ export async function runSupabaseDeleteWorkspace(
     'drpos_sale_activity_logs',
     'drpos_tombstones',
   ];
-  await Promise.all(tables.map((t) => client.from(t).delete().eq('owner_uid', uid)));
+  await Promise.all([
+    ...tables.map((t) => client.from(t).delete().eq('owner_uid', uid)),
+    Promise.resolve(
+      client.from('drpos_workspace_settings').delete().eq('owner_uid', uid)
+    ).catch(() => null),
+  ]);
   await client.from('drpos_tombstones').upsert(
     {
       owner_uid: uid,
@@ -2535,4 +2681,110 @@ export async function runSupabaseDeleteWorkspace(
   );
   void broadcastSupabaseDelta(uid, 'bulk', 'workspace_deleted', [uid]);
   return { status: 200, body: { ok: true } };
+}
+
+export async function runSupabaseSaveWorkspaceSettings(
+  headers: Record<string, string | string[] | undefined>,
+  payload: Record<string, unknown>
+): Promise<ApiResult> {
+  if (!isSupabaseConfigured()) {
+    return { status: 200, body: { configured: false, ok: false } };
+  }
+  const user = await verifyFirebaseIdToken(headers);
+  if (!user) return { status: 401, body: { error: 'Unauthorized Firebase session' } };
+  const scope = await resolveSupabaseCallerScope(user);
+  if (scope.isWarehouse || scope.forbidden) {
+    return { status: 403, body: { error: 'Forbidden for warehouse manager role' } };
+  }
+
+  const client = getSupabaseAdminClient();
+  if (!client) return { status: 503, body: { configured: true, ok: false, error: 'Supabase unavailable' } };
+
+  const ownerEmail = normalizeEmail(payload.ownerEmail || user.email || scope.masterEmail);
+  const cleanSettings =
+    payload.settings && typeof payload.settings === 'object'
+      ? sanitizeWorkspaceSettingsForPartition(payload.settings, ownerEmail)
+      : undefined;
+  const cleanLicense = payload.license
+    ? sanitizeWorkspaceLicenseForPartition(payload.license)
+    : undefined;
+
+  if (!cleanSettings && !cleanLicense) {
+    return { status: 400, body: { error: 'Missing settings or license payload' } };
+  }
+
+  const nowIso = new Date().toISOString();
+  let existingRow: { owner_email?: string; settings?: unknown; license?: unknown } | null = null;
+  if (!cleanSettings || !cleanLicense) {
+    const existingRes = await client
+      .from('drpos_workspace_settings')
+      .select('*')
+      .eq('owner_uid', user.uid)
+      .maybeSingle();
+    if (!existingRes.error && existingRes.data) {
+      existingRow = existingRes.data as {
+        owner_email?: string;
+        settings?: unknown;
+        license?: unknown;
+      };
+    }
+  }
+
+  const finalSettings =
+    cleanSettings ??
+    (existingRow?.settings && typeof existingRow.settings === 'object'
+      ? sanitizeWorkspaceSettingsForPartition(existingRow.settings, ownerEmail)
+      : undefined);
+  const finalLicense =
+    cleanLicense ??
+    (existingRow?.license ? sanitizeWorkspaceLicenseForPartition(existingRow.license) : undefined);
+
+  const upsertRow: Record<string, unknown> = {
+    owner_uid: user.uid,
+    owner_email: ownerEmail,
+    updated_at: nowIso,
+    server_updated_at: nowIso,
+  };
+  if (finalSettings !== undefined) {
+    upsertRow.settings = finalSettings;
+  }
+  if (finalLicense !== undefined) {
+    upsertRow.license = finalLicense;
+  }
+
+  const { error } = await client
+    .from('drpos_workspace_settings')
+    .upsert(upsertRow, { onConflict: 'owner_uid' });
+
+  const tableUnavailable = Boolean(
+    error && (isSchemaMissingError(error) || isPermissionDeniedError(error))
+  );
+
+  // Always mirror settings/license into MongoDB too (non-blocking if unconfigured)
+  const mongoOk = await saveWorkspaceSettingsToMongoDirect(
+    user.uid,
+    ownerEmail,
+    finalSettings ?? null,
+    finalLicense ?? null
+  ).catch(() => false);
+
+  if (error && !tableUnavailable) {
+    return { status: 500, body: { configured: true, ok: false, error: error.message } };
+  }
+
+  if (!tableUnavailable) {
+    void broadcastSupabaseDelta(user.uid, 'settings', 'updated', [user.uid]);
+  }
+
+  return {
+    status: 200,
+    body: {
+      configured: true,
+      ok: Boolean(!error || mongoOk),
+      supabaseSaved: !error,
+      mongoSaved: mongoOk,
+      ...(finalSettings ? { settings: finalSettings } : {}),
+      ...(finalLicense ? { license: finalLicense } : {}),
+    },
+  };
 }

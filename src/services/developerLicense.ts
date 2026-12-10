@@ -41,6 +41,7 @@ export interface SyncWorkspaceLicenseResult {
   license: WorkspaceLicense;
   shouldUpdateFirestore: boolean;
   telegramUrl: string;
+  subAdmins?: AdminProfile[];
 }
 
 export const DEFAULT_TELEGRAM_URL = 'https://t.me/houtdara';
@@ -663,21 +664,27 @@ export async function syncWorkspaceLicenseWithServer(
     subAdmins: AdminProfile[];
     warehouseProfiles?: WarehouseManagerProfile[];
   },
-  options?: { forceServer?: boolean }
+  options?: { forceServer?: boolean; preserveExistingRegistry?: boolean }
 ): Promise<SyncWorkspaceLicenseResult | null> {
   const forceServer = Boolean(options?.forceServer);
+  const preserveExistingRegistry = Boolean(options?.preserveExistingRegistry);
   const cleanEmail = payload.email.trim().toLowerCase();
 
   const fetchFromServerApi = async (): Promise<SyncWorkspaceLicenseResult | null> => {
     try {
+      const token = await auth.currentUser?.getIdToken().catch(() => '');
       const res = await fetch('/api/developer/sync-workspace', {
         method: 'POST',
         cache: 'no-store',
         headers: {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-cache',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          ...payload,
+          preserveExistingRegistry,
+        }),
       });
       const parsed = await tryJson<SyncWorkspaceLicenseResult>(res);
       if (res.ok && parsed.isJson && parsed.data?.license) {
@@ -714,7 +721,7 @@ export async function syncWorkspaceLicenseWithServer(
       changed = true;
     }
 
-    if (Array.isArray(payload.subAdmins)) {
+    if (Array.isArray(payload.subAdmins) && !preserveExistingRegistry) {
       const prevForMaster = Object.entries(vault.subAdminEmails)
         .filter(([, val]) => val.masterEmail === cleanEmail)
         .map(([k, val]) => `${k}:${val.name}`)
@@ -756,7 +763,7 @@ export async function syncWorkspaceLicenseWithServer(
       }
     }
 
-    if (Array.isArray(payload.warehouseProfiles)) {
+    if (Array.isArray(payload.warehouseProfiles) && !preserveExistingRegistry) {
       if (!vault.warehouseEmails) vault.warehouseEmails = {};
       const resolvedMasterUid = payload.uid || rec.uid || '';
       const prevWhForMaster = Object.entries(vault.warehouseEmails)
@@ -830,10 +837,32 @@ export async function syncWorkspaceLicenseWithServer(
       payload.license.planType !== authoritativeLicense.planType ||
       payload.license.developerUpdatedAt !== authoritativeLicense.developerUpdatedAt;
 
+    const reconstructedSubAdmins: AdminProfile[] = [
+      {
+        id: 'adm-master',
+        name: String(rec.displayName || payload.displayName || cleanEmail.split('@')[0] || 'Admin').trim(),
+        email: cleanEmail,
+        isMaster: true,
+        createdAt: rec.trialStartedAt || new Date().toISOString(),
+      },
+      ...Object.values(vault.subAdminEmails)
+        .filter((val) => val && val.masterEmail.trim().toLowerCase() === cleanEmail)
+        .map((val) => {
+          const subEm = val.email.trim().toLowerCase();
+          return {
+            id: `adm-${subEm}`,
+            name: String(val.name || subEm.split('@')[0] || 'Admin').trim(),
+            email: subEm,
+            createdAt: String(val.createdAt || new Date().toISOString()),
+          };
+        }),
+    ];
+
     return {
       license: authoritativeLicense,
       shouldUpdateFirestore,
       telegramUrl: authoritativeLicense.telegramUrl,
+      subAdmins: reconstructedSubAdmins,
     };
   } catch {
     return null;

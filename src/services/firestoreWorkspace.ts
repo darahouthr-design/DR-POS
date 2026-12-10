@@ -41,11 +41,13 @@ import {
   getLastMongoErrorDetail,
   fetchMongoChanges,
   flushAllPendingMongoOps,
+  loadWorkspaceSettingsFromMongo,
   markOrdersDeletedLocally,
   purgeExpiredStockLogsFromMongoSync,
   queryMoreOrdersFromMongo,
   queryMoreStockLogsFromMongo,
   queryOrdersByPeriodFromMongo,
+  saveWorkspaceSettingsToMongo,
   subscribeToLocalSyncBroadcast,
   syncOrdersToMongoBackground,
   syncOrdersToMongoSync,
@@ -80,6 +82,7 @@ import {
   savePriceRecordSupabase,
   saveProductSupabase,
   saveStaffSupabase,
+  saveWorkspaceSettingsSupabase,
   subscribeToSupabaseRealtimeBroadcast,
   updateOrderSupabase,
   updateProductImageSupabase,
@@ -861,6 +864,7 @@ export function subscribeToWorkspace(
       newOrders: Order[];
       pagination: WorkspacePaginationState;
       rootFromCache?: boolean;
+      hasTrustedSettings?: boolean;
       operationalBackend?: 'supabase' | 'firestore';
       collectionsLoaded?: WorkspaceCollectionReadiness;
     }) => void;
@@ -880,6 +884,7 @@ export function subscribeToWorkspace(
   const isWarehouseViewer = Boolean(options?.isWarehouseViewer && options?.warehouseUid);
   const warehouseViewerUid = String(options?.warehouseUid || '').trim();
   const hasFallbackSettings = Boolean(options?.fallbackSettings);
+  let hasTrustedSettings = hasFallbackSettings;
   let rootReady = false;
   let rootFromCache = true;
   let rootQuotaBlocked = false;
@@ -903,6 +908,34 @@ export function subscribeToWorkspace(
   let docLicense: WorkspaceLicense | undefined = options?.fallbackLicense;
   let vaultData: DeveloperVaultSnapshotData | null = null;
   let lastSyncedVaultLicenseSig = '';
+
+  const mergeAdminProfilesNonDestructive = (
+    settingsObj: WorkspaceSettings,
+    incomingAdmins: AdminProfile[] | undefined
+  ): WorkspaceSettings => {
+    if (!Array.isArray(incomingAdmins) || incomingAdmins.length === 0) {
+      return settingsObj;
+    }
+    const existingList = Array.isArray(settingsObj.adminProfiles) ? settingsObj.adminProfiles : [];
+    const byEmail = new Map<string, AdminProfile>();
+    for (const adm of existingList) {
+      const em = String(adm?.email || '').trim().toLowerCase();
+      if (em) byEmail.set(em, adm);
+    }
+    let added = false;
+    for (const adm of incomingAdmins) {
+      const em = String(adm?.email || '').trim().toLowerCase();
+      if (em && !byEmail.has(em)) {
+        byEmail.set(em, adm);
+        added = true;
+      }
+    }
+    if (!added) return settingsObj;
+    return {
+      ...settingsObj,
+      adminProfiles: Array.from(byEmail.values()).slice(0, 100),
+    };
+  };
   let products: Product[] = [];
   let liveOrders: Order[] = [];
   let olderOrders: Order[] = [];
@@ -1157,6 +1190,7 @@ export function subscribeToWorkspace(
         hasMoreStockLogs,
       },
       rootFromCache,
+      hasTrustedSettings,
       operationalBackend: supabaseModeActive ? 'supabase' : 'firestore',
       collectionsLoaded: {
         products: initialProductsLoaded,
@@ -1513,6 +1547,7 @@ export function subscribeToWorkspace(
         currentEmail = String(d.ownerEmail || email).toLowerCase();
         const rawSettings = (d.settings || {}) as Record<string, unknown>;
         currentSettings = unpackSettingsFromFirestore(rawSettings, currentEmail, displayName);
+        hasTrustedSettings = true;
         if (d.license && typeof d.license === 'object') {
           docLicense = {
             trialStartedAt: String(d.license.trialStartedAt || ''),
@@ -1525,6 +1560,48 @@ export function subscribeToWorkspace(
           docLicense = undefined;
         }
         rootReady = true;
+        if (!isWarehouseViewer && !rootFromCache && typeof window !== 'undefined') {
+          const effectiveLic = resolveEffectiveLicense();
+          const settingsSyncSig = JSON.stringify({
+            b: currentSettings.businessName,
+            p: currentSettings.personalName,
+            c: currentSettings.currency,
+            l: currentSettings.language,
+            il: currentSettings.invoiceLanguage,
+            ac: currentSettings.adminCurrencies || {},
+            ap: (currentSettings.adminProfiles || []).map((a) => `${a.email}:${a.name}:${a.currency || ''}`),
+            sp: (currentSettings.saleProfiles || []).map((s) => `${s.name}:${s.active}:${s.ownerAdminEmail || ''}`),
+            wp: (currentSettings.warehouseProfiles || []).map((w) => `${w.uid}:${w.email}:${w.active}:${w.assignedAdminEmail}`),
+            ar: currentSettings.accessRules.length,
+            st: currentSettings.stores,
+            wh: currentSettings.warehouses,
+            gr: currentSettings.groups,
+            ct: currentSettings.categories,
+            lic: effectiveLic ? `${effectiveLic.expireAt}:${effectiveLic.planType}:${effectiveLic.developerUpdatedAt}` : '',
+          });
+          const settingsSyncKey = `drpos_ws_settings_sync_v1_${uid}`;
+          let prevSig = '';
+          try {
+            prevSig = window.localStorage.getItem(settingsSyncKey) || '';
+          } catch {
+            // Ignore storage access errors
+          }
+          if (settingsSyncSig !== prevSig) {
+            void saveWorkspaceSettingsSupabase({
+              ownerEmail: currentEmail,
+              settings: currentSettings,
+              ...(effectiveLic ? { license: effectiveLic } : {}),
+            }).then((ok) => {
+              if (ok) {
+                try {
+                  window.localStorage.setItem(settingsSyncKey, settingsSyncSig);
+                } catch {
+                  // Ignore storage access errors
+                }
+              }
+            });
+          }
+        }
         if (!isWarehouseViewer && !legacyCleanupTriggered && !rootFromCache) {
           legacyCleanupTriggered = true;
           if (typeof window !== 'undefined') {
@@ -2060,6 +2137,21 @@ export function subscribeToWorkspace(
       mutated = true;
     }
 
+    if (ev.kind === 'settings' && !isWarehouseViewer) {
+      if (ev.settings) {
+        currentSettings = {
+          ...defaultSettings(currentEmail, displayName),
+          ...ev.settings,
+        };
+        hasTrustedSettings = true;
+        mutated = true;
+      }
+      if (ev.license) {
+        docLicense = ev.license;
+        mutated = true;
+      }
+    }
+
     if (mutated) {
       emit(newlyArrived);
     }
@@ -2201,6 +2293,21 @@ export function subscribeToWorkspace(
         mutated = true;
       }
 
+      if (!isWarehouseViewer) {
+        if (delta.workspaceSettings) {
+          currentSettings = {
+            ...defaultSettings(currentEmail, displayName),
+            ...delta.workspaceSettings,
+          };
+          hasTrustedSettings = true;
+          mutated = true;
+        }
+        if (delta.workspaceLicense) {
+          docLicense = delta.workspaceLicense;
+          mutated = true;
+        }
+      }
+
       if (mutated) {
         emit(newlyArrived);
       }
@@ -2251,27 +2358,60 @@ export function subscribeToWorkspace(
         if (!nonRetryableHalted) {
           attachFirestoreSubcollectionFallback();
         }
-        if (!isWarehouseViewer && liveOrders.length === 0) {
-          const [mongoOrd, mongoStk] = await Promise.all([
-            queryMoreOrdersFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: ORDERS_PAGE_SIZE }),
-            queryMoreStockLogsFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: STOCK_LOGS_PAGE_SIZE }),
+        if (!isWarehouseViewer && (liveOrders.length === 0 || !hasTrustedSettings)) {
+          const [mongoOrd, mongoStk, mongoWs] = await Promise.all([
+            liveOrders.length === 0
+              ? queryMoreOrdersFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: ORDERS_PAGE_SIZE })
+              : Promise.resolve({ usedMongo: false, orders: [] as Order[], hasMore: false, nextCursor: '' }),
+            liveStockLogs.length === 0
+              ? queryMoreStockLogsFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: STOCK_LOGS_PAGE_SIZE })
+              : Promise.resolve({ usedMongo: false, stockLogs: [] as StockLogEntry[], hasMore: false, nextCursor: '' }),
+            !hasTrustedSettings || !docLicense
+              ? loadWorkspaceSettingsFromMongo()
+              : Promise.resolve<{
+                  usedMongo: boolean;
+                  settings?: WorkspaceSettings;
+                  license?: WorkspaceLicense;
+                }>({ usedMongo: false }),
           ]);
-          if (!disposed && mongoOrd.usedMongo) {
-            if (mongoOrd.orders.length > 0) {
+          if (!disposed) {
+            let hydratedMongoAnything = false;
+            if (mongoOrd.usedMongo && mongoOrd.orders.length > 0 && liveOrders.length === 0) {
               liveOrders = mongoOrd.orders;
               hasMoreOrders = mongoOrd.hasMore;
               for (const o of liveOrders) if (o?.id) knownOrderIds.add(o.id);
               initialOrdersLoaded = true;
               ordersDirty = true;
+              hydratedMongoAnything = true;
             }
-            if (mongoStk.usedMongo && mongoStk.stockLogs.length > 0) {
+            if (mongoStk.usedMongo && mongoStk.stockLogs.length > 0 && liveStockLogs.length === 0) {
               liveStockLogs = mongoStk.stockLogs;
               hasMoreStockLogs = mongoStk.hasMore;
               initialStockLogsLoaded = true;
               stockLogsDirty = true;
+              hydratedMongoAnything = true;
             }
-            activateQuotaRootFallbackIfReady();
-            emit();
+            if (mongoWs.usedMongo) {
+              if (!hasTrustedSettings && mongoWs.settings) {
+                currentSettings = {
+                  ...defaultSettings(currentEmail, displayName),
+                  ...mongoWs.settings,
+                };
+                hasTrustedSettings = true;
+                hydratedMongoAnything = true;
+              }
+              if (!docLicense && mongoWs.license) {
+                docLicense = mongoWs.license;
+                hydratedMongoAnything = true;
+              }
+              if (hasFallbackSettings && !mongoWs.settings) {
+                void saveWorkspaceSettingsToMongo(currentEmail, currentSettings, docLicense || null);
+              }
+            }
+            if (hydratedMongoAnything) {
+              activateQuotaRootFallbackIfReady();
+              emit();
+            }
           }
         }
         return;
@@ -2415,6 +2555,49 @@ export function subscribeToWorkspace(
       if (o?.id) knownOrderIds.add(o.id);
     }
 
+    if (!isWarehouseViewer) {
+      if (boot.settings) {
+        if (!hasTrustedSettings || rootFromCache || rootQuotaBlocked) {
+          currentSettings = {
+            ...defaultSettings(currentEmail, displayName),
+            ...boot.settings,
+          };
+          hasTrustedSettings = true;
+        }
+      } else if (!hasTrustedSettings) {
+        const mongoWs = await loadWorkspaceSettingsFromMongo().catch(() => ({ usedMongo: false as const }));
+        if (!disposed && mongoWs.usedMongo) {
+          if (mongoWs.settings) {
+            currentSettings = {
+              ...defaultSettings(currentEmail, displayName),
+              ...mongoWs.settings,
+            };
+            hasTrustedSettings = true;
+          }
+          if (!docLicense && mongoWs.license) {
+            docLicense = mongoWs.license;
+          }
+        }
+      }
+      if (!boot.settings && hasFallbackSettings && !disposed) {
+        const effLic = resolveEffectiveLicense();
+        void saveWorkspaceSettingsSupabase({
+          ownerEmail: currentEmail,
+          settings: currentSettings,
+          ...(effLic ? { license: effLic } : {}),
+        }).catch(() => {});
+      }
+      if (Array.isArray(boot.vaultSubAdmins) && boot.vaultSubAdmins.length > 0) {
+        currentSettings = mergeAdminProfilesNonDestructive(currentSettings, boot.vaultSubAdmins);
+        if (boot.vaultSubAdmins.length > 1) {
+          hasTrustedSettings = true;
+        }
+      }
+      if (boot.license && !docLicense) {
+        docLicense = boot.license;
+      }
+    }
+
     initialProductsLoaded = true;
     initialOrdersLoaded = true;
     initialStaffLoaded = true;
@@ -2443,6 +2626,8 @@ export function subscribeToWorkspace(
           ev.staff ||
           ev.priceRecord ||
           ev.problemCustomer ||
+          ev.settings ||
+          ev.license ||
           ev.updatedProducts?.length ||
           ev.deletedOrderIds?.length ||
           ev.deletedProductIds?.length ||
@@ -4445,12 +4630,21 @@ export async function updateSettingsFs(
       }))
       .filter((wp) => Boolean(wp.uid && wp.email)),
   };
+  const ownerEmail = (auth.currentUser.email || '').trim().toLowerCase();
+  const backendSaved = await saveWorkspaceSettingsSupabase({
+    ownerEmail,
+    settings: merged,
+  }).catch(() => false);
+
   try {
     await updateDoc(doc(db, 'workspaces', uid), {
       settings: packSettingsForFirestore(merged),
       serverUpdatedAt: serverTimestamp(),
     });
   } catch (err) {
+    if (backendSaved && isQuotaFirestoreError(err)) {
+      return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
@@ -4570,6 +4764,12 @@ export async function updateWorkspaceLicenseFs(
     telegramUrl: String(license.telegramUrl || 'https://t.me/houtdara').slice(0, 500),
     developerUpdatedAt: String(license.developerUpdatedAt || '').slice(0, 64),
   };
+  const ownerEmail = (auth.currentUser.email || '').trim().toLowerCase();
+  const backendSaved = await saveWorkspaceSettingsSupabase({
+    ownerEmail,
+    license: cleanLicense,
+  }).catch(() => false);
+
   try {
     await updateDoc(doc(db, 'workspaces', uid), {
       license: cleanLicense,
@@ -4577,6 +4777,7 @@ export async function updateWorkspaceLicenseFs(
     });
   } catch (err) {
     if (!auth.currentUser || auth.currentUser.uid !== uid) return;
+    if (backendSaved && isQuotaFirestoreError(err)) return;
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
