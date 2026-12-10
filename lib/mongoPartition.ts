@@ -150,7 +150,11 @@ function buildEncodedCredentialFallbackUri(uri: string): string | null {
 export function getMongoUri(): string {
   return stripWrappingQuotes(
     String(
-      process.env.MONGODB_URI || process.env.MONGO_URL || process.env.DATABASE_URL_MONGODB || ''
+      process.env.MONGODB_URI ||
+        process.env.MONGODB_URL ||
+        process.env.MONGO_URL ||
+        process.env.DATABASE_URL_MONGODB ||
+        ''
     )
   );
 }

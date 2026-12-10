@@ -1813,7 +1813,7 @@ export function App() {
       !firebaseUser?.uid ||
       !hasWorkspace ||
       session?.role === 'warehouse' ||
-      !pagination.hasMoreOrders
+      (!pagination.hasMoreOrders && !firestoreSyncHalted)
     ) {
       return;
     }

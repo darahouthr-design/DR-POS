@@ -2251,6 +2251,29 @@ export function subscribeToWorkspace(
         if (!nonRetryableHalted) {
           attachFirestoreSubcollectionFallback();
         }
+        if (!isWarehouseViewer && liveOrders.length === 0) {
+          const [mongoOrd, mongoStk] = await Promise.all([
+            queryMoreOrdersFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: ORDERS_PAGE_SIZE }),
+            queryMoreStockLogsFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: STOCK_LOGS_PAGE_SIZE }),
+          ]);
+          if (!disposed && mongoOrd.usedMongo) {
+            if (mongoOrd.orders.length > 0) {
+              liveOrders = mongoOrd.orders;
+              hasMoreOrders = mongoOrd.hasMore;
+              for (const o of liveOrders) if (o?.id) knownOrderIds.add(o.id);
+              initialOrdersLoaded = true;
+              ordersDirty = true;
+            }
+            if (mongoStk.usedMongo && mongoStk.stockLogs.length > 0) {
+              liveStockLogs = mongoStk.stockLogs;
+              hasMoreStockLogs = mongoStk.hasMore;
+              initialStockLogsLoaded = true;
+              stockLogsDirty = true;
+            }
+            activateQuotaRootFallbackIfReady();
+            emit();
+          }
+        }
         return;
       }
 
@@ -2366,6 +2389,25 @@ export function subscribeToWorkspace(
         }
       } catch {
         // Non-fatal: proceed with empty Supabase workspace if Firestore quota is already exhausted
+      }
+    }
+
+    if (liveOrders.length === 0 && !isWarehouseViewer) {
+      const [mongoOrd, mongoStk] = await Promise.all([
+        queryMoreOrdersFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: ORDERS_PAGE_SIZE }),
+        liveStockLogs.length === 0
+          ? queryMoreStockLogsFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: STOCK_LOGS_PAGE_SIZE })
+          : Promise.resolve({ usedMongo: false, stockLogs: [] as StockLogEntry[], hasMore: false, nextCursor: '' }),
+      ]);
+      if (!disposed && mongoOrd.usedMongo) {
+        if (mongoOrd.orders.length > 0) {
+          liveOrders = mongoOrd.orders;
+          hasMoreOrders = mongoOrd.hasMore;
+        }
+        if (mongoStk.usedMongo && mongoStk.stockLogs.length > 0 && liveStockLogs.length === 0) {
+          liveStockLogs = mongoStk.stockLogs;
+          hasMoreStockLogs = mongoStk.hasMore;
+        }
       }
     }
 
@@ -3128,7 +3170,7 @@ export function subscribeToWorkspace(
     if (disposed || retryProbeInFlight) return;
     if (supabaseModeActive) {
       void runSupabaseDeltaCheck();
-    } else if (isSupabaseConfiguredOnServer()) {
+    } else {
       void initOperationalBackend(true);
     }
     if (!nonRetryableHalted) {
