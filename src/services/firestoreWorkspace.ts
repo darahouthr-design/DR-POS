@@ -375,15 +375,23 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
   };
 }
 
+let saleProfilesQuotaCooldownUntil = 0;
+
 export async function fetchLatestWorkspaceSaleProfilesFromServer(
   uid: string
 ): Promise<SaleProfile[] | null> {
+  if (Date.now() < saleProfilesQuotaCooldownUntil) {
+    return null;
+  }
   try {
     const snap = await getDocFromServer(doc(db, 'workspaces', uid));
     if (!snap.exists()) return [];
     const rawSettings = snap.data()?.settings || {};
     return Array.isArray(rawSettings.saleProfiles) ? (rawSettings.saleProfiles as SaleProfile[]) : [];
-  } catch {
+  } catch (err) {
+    if (isQuotaFirestoreError(err)) {
+      saleProfilesQuotaCooldownUntil = Date.now() + 60_000;
+    }
     return null;
   }
 }
@@ -808,17 +816,26 @@ function isFailedPreconditionError(err: unknown): boolean {
   );
 }
 
-function isNonRetryableFirestoreError(err: unknown): boolean {
+function isQuotaFirestoreError(err: unknown): boolean {
   const code = String((err as { code?: string })?.code || '').toLowerCase();
   const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
   return (
     code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('free daily read units')
+  );
+}
+
+function isNonRetryableFirestoreError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    isQuotaFirestoreError(err) ||
     code === 'permission-denied' ||
     code === 'unauthenticated' ||
     code === 'invalid-argument' ||
-    msg.includes('resource-exhausted') ||
-    msg.includes('quota exceeded') ||
-    msg.includes('free daily read units') ||
     msg.includes('missing or insufficient permissions') ||
     msg.includes('permission-denied')
   );
@@ -844,6 +861,7 @@ export function subscribeToWorkspace(
       newOrders: Order[];
       pagination: WorkspacePaginationState;
       rootFromCache?: boolean;
+      operationalBackend?: 'supabase' | 'firestore';
       collectionsLoaded?: WorkspaceCollectionReadiness;
     }) => void;
     onDeleted: () => void;
@@ -854,12 +872,18 @@ export function subscribeToWorkspace(
     isWarehouseViewer?: boolean;
     warehouseUid?: string;
     assignedAdminEmail?: string;
+    fallbackSettings?: WorkspaceSettings;
+    fallbackLicense?: WorkspaceLicense;
+    allowQuotaRootFallback?: boolean;
   }
 ): WorkspaceSubscription {
   const isWarehouseViewer = Boolean(options?.isWarehouseViewer && options?.warehouseUid);
   const warehouseViewerUid = String(options?.warehouseUid || '').trim();
+  const hasFallbackSettings = Boolean(options?.fallbackSettings);
   let rootReady = false;
   let rootFromCache = true;
+  let rootQuotaBlocked = false;
+  let pendingRootQuotaError: Error | null = null;
   let disposed = false;
   let initialProductsLoaded = false;
   let initialOrdersLoaded = false;
@@ -873,8 +897,10 @@ export function subscribeToWorkspace(
 
   let currentEmail = email.toLowerCase();
   const normalizedLoginEmail = email.trim().toLowerCase();
-  let currentSettings: WorkspaceSettings = defaultSettings(currentEmail, displayName);
-  let docLicense: WorkspaceLicense | undefined = undefined;
+  let currentSettings: WorkspaceSettings = options?.fallbackSettings
+    ? options.fallbackSettings
+    : defaultSettings(currentEmail, displayName);
+  let docLicense: WorkspaceLicense | undefined = options?.fallbackLicense;
   let vaultData: DeveloperVaultSnapshotData | null = null;
   let lastSyncedVaultLicenseSig = '';
   let products: Product[] = [];
@@ -1049,7 +1075,7 @@ export function subscribeToWorkspace(
   };
 
   const syncEffectiveLicenseToWorkspaceDoc = () => {
-    if (isWarehouseViewer || !rootReady || disposed || !vaultData?.exists) return;
+    if (isWarehouseViewer || !rootReady || disposed || nonRetryableHalted || !vaultData?.exists) return;
     if (!auth.currentUser || auth.currentUser.uid !== uid) return;
     const effective = resolveEffectiveLicense();
     if (!effective) return;
@@ -1064,7 +1090,7 @@ export function subscribeToWorkspace(
     if (sig === lastSyncedVaultLicenseSig) return;
     lastSyncedVaultLicenseSig = sig;
     queueMicrotask(() => {
-      if (disposed || !auth.currentUser || auth.currentUser.uid !== uid) return;
+      if (disposed || nonRetryableHalted || !auth.currentUser || auth.currentUser.uid !== uid) return;
       updateWorkspaceLicenseFs(uid, effective).catch(() => {
         lastSyncedVaultLicenseSig = '';
       });
@@ -1131,6 +1157,7 @@ export function subscribeToWorkspace(
         hasMoreStockLogs,
       },
       rootFromCache,
+      operationalBackend: supabaseModeActive ? 'supabase' : 'firestore',
       collectionsLoaded: {
         products: initialProductsLoaded,
         orders: initialOrdersLoaded,
@@ -1390,6 +1417,20 @@ export function subscribeToWorkspace(
     }
   };
 
+  let legacyCleanupTimer: number | null = null;
+  let initOperationalInFlight = false;
+
+  const activateQuotaRootFallbackIfReady = (): boolean => {
+    if (disposed || !rootQuotaBlocked || rootReady) return rootReady;
+    if (!hasFallbackSettings && !(supabaseModeActive && options?.allowQuotaRootFallback)) {
+      return false;
+    }
+    rootFromCache = true;
+    rootReady = true;
+    emit();
+    return true;
+  };
+
   const handleListenerFailure = (
     key: string,
     op: OperationType,
@@ -1409,9 +1450,17 @@ export function subscribeToWorkspace(
 
     if (isNonRetryableFirestoreError(err)) {
       nonRetryableHalted = true;
-      syncErrorReported = true;
       clearAllRetryTimers();
       detachAllListeners();
+      if (key === 'root' && isQuotaFirestoreError(err)) {
+        rootQuotaBlocked = true;
+        activateQuotaRootFallbackIfReady();
+        if (!hasFallbackSettings && options?.allowQuotaRootFallback && initOperationalInFlight) {
+          pendingRootQuotaError = wrappedErr;
+          return;
+        }
+      }
+      syncErrorReported = true;
       callbacks.onError(wrappedErr);
       return;
     }
@@ -1457,6 +1506,8 @@ export function subscribeToWorkspace(
           return;
         }
         rootFromCache = Boolean(snap.metadata.fromCache);
+        rootQuotaBlocked = false;
+        pendingRootQuotaError = null;
         markListenerHealthy('root', !rootFromCache);
         const d = snap.data();
         currentEmail = String(d.ownerEmail || email).toLowerCase();
@@ -1476,7 +1527,20 @@ export function subscribeToWorkspace(
         rootReady = true;
         if (!isWarehouseViewer && !legacyCleanupTriggered && !rootFromCache) {
           legacyCleanupTriggered = true;
-          void cleanupLegacySampleDataIfNeeded(uid, d, db).catch(() => {});
+          if (typeof window !== 'undefined') {
+            legacyCleanupTimer = window.setTimeout(() => {
+              legacyCleanupTimer = null;
+              if (
+                disposed ||
+                nonRetryableHalted ||
+                supabaseModeActive ||
+                isSupabaseConfiguredOnServer()
+              ) {
+                return;
+              }
+              void cleanupLegacySampleDataIfNeeded(uid, d, db).catch(() => {});
+            }, 4000);
+          }
         }
         syncEffectiveLicenseToWorkspaceDoc();
         emit();
@@ -2169,7 +2233,6 @@ export function subscribeToWorkspace(
     }, 15_000);
   };
 
-  let initOperationalInFlight = false;
   const initOperationalBackend = async (forceStatusCheck = false) => {
     if (disposed || supabaseModeActive || initOperationalInFlight) return;
     initOperationalInFlight = true;
@@ -2179,6 +2242,7 @@ export function subscribeToWorkspace(
       if (!supaReady) {
         if (isSupabaseConfiguredOnServer()) {
           // Supabase is configured on the server (e.g. missing GRANT or schema); do NOT burn Firestore quota
+          pendingRootQuotaError = null;
           syncErrorReported = true;
           callbacks.onError(new Error(getSupabaseDiagnosticMessage()));
           scheduleSupabaseRecoveryRetry();
@@ -2199,6 +2263,7 @@ export function subscribeToWorkspace(
 
       if (!boot || !boot.ok) {
         if (isSupabaseConfiguredOnServer()) {
+          pendingRootQuotaError = null;
           syncErrorReported = true;
           callbacks.onError(new Error(getSupabaseDiagnosticMessage()));
           scheduleSupabaseRecoveryRetry();
@@ -2214,7 +2279,7 @@ export function subscribeToWorkspace(
         window.clearInterval(supabaseRecoveryTimer);
         supabaseRecoveryTimer = null;
       }
-      if (syncErrorReported) {
+      if (syncErrorReported && !rootQuotaBlocked) {
         syncErrorReported = false;
         callbacks.onRecovered?.();
       }
@@ -2250,7 +2315,7 @@ export function subscribeToWorkspace(
     const alreadyBackfilled =
       typeof window !== 'undefined' && window.localStorage.getItem(backfillKey) === '1';
 
-    if (supaIsEmpty && !alreadyBackfilled && !isWarehouseViewer) {
+    if (supaIsEmpty && !alreadyBackfilled && !isWarehouseViewer && !nonRetryableHalted) {
       try {
         const [pSnap, oSnap, sSnap, prSnap, stkSnap, pcSnap] = await Promise.all([
           getDocs(query(collection(db, 'workspaces', uid, 'products'), where('ownerUid', '==', uid))),
@@ -2321,6 +2386,7 @@ export function subscribeToWorkspace(
     stockLogsDirty = true;
     problemsDirty = true;
 
+    activateQuotaRootFallbackIfReady();
     emit();
     if (!isWarehouseViewer) {
       triggerMongoBackfillIfReady();
@@ -2362,13 +2428,21 @@ export function subscribeToWorkspace(
       }
     } finally {
       initOperationalInFlight = false;
+      if (pendingRootQuotaError && !disposed) {
+        const errToReport = pendingRootQuotaError;
+        pendingRootQuotaError = null;
+        if (!syncErrorReported) {
+          syncErrorReported = true;
+          callbacks.onError(errToReport);
+        }
+      }
     }
   };
 
   void initOperationalBackend();
 
   const loadMoreOrders = async (): Promise<boolean> => {
-    if (disposed || nonRetryableHalted || loadingOrdersPage || !hasMoreOrders) return false;
+    if (disposed || loadingOrdersPage || !hasMoreOrders) return false;
 
     loadingOrdersPage = true;
     try {
@@ -2439,7 +2513,7 @@ export function subscribeToWorkspace(
         }
       }
 
-      if (isSupabaseConfiguredOnServer()) {
+      if (nonRetryableHalted || isSupabaseConfiguredOnServer()) {
         return false;
       }
 
@@ -2514,7 +2588,7 @@ export function subscribeToWorkspace(
   };
 
   const loadMoreStockLogs = async (): Promise<boolean> => {
-    if (disposed || nonRetryableHalted || loadingStockLogsPage || !hasMoreStockLogs) return false;
+    if (disposed || loadingStockLogsPage || !hasMoreStockLogs) return false;
 
     loadingStockLogsPage = true;
     try {
@@ -2577,7 +2651,7 @@ export function subscribeToWorkspace(
         }
       }
 
-      if (isSupabaseConfiguredOnServer()) {
+      if (nonRetryableHalted || isSupabaseConfiguredOnServer()) {
         return false;
       }
 
@@ -3072,6 +3146,8 @@ export function subscribeToWorkspace(
       .then(() => {
         if (disposed) return;
         nonRetryableHalted = false;
+        rootQuotaBlocked = false;
+        pendingRootQuotaError = null;
         syncErrorReported = false;
         clearAllRetryTimers();
         for (const [key, fn] of listenerReattachers.entries()) {
@@ -3138,6 +3214,10 @@ export function subscribeToWorkspace(
         if (initialDeltaTimerId !== null) {
           window.clearTimeout(initialDeltaTimerId);
           initialDeltaTimerId = null;
+        }
+        if (legacyCleanupTimer !== null) {
+          window.clearTimeout(legacyCleanupTimer);
+          legacyCleanupTimer = null;
         }
       }
       detachAllListeners();

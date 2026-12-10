@@ -252,8 +252,10 @@ export function handleFirestoreError(
     path,
   };
   const serialized = JSON.stringify(errInfo);
+  const errCode = String((error as { code?: string })?.code || '').toLowerCase();
   const isQuotaBurst =
-    /quota limit exceeded|free daily read units|resource-exhausted/i.test(errMsg);
+    errCode === 'resource-exhausted' ||
+    /quota(?: limit)? exceeded|free daily read units|resource-exhausted/i.test(errMsg);
   if (isQuotaBurst) {
     const now = Date.now();
     if (now - lastQuotaConsoleLogAt >= 60_000) {

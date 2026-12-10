@@ -429,6 +429,8 @@ export function App() {
     'none' | 'quota' | 'permission' | 'transient'
   >('none');
   const [firestoreSyncHalted, setFirestoreSyncHalted] = useState(false);
+  const [operationalBackend, setOperationalBackend] = useState<'supabase' | 'firestore'>('firestore');
+  const operationalSyncHalted = firestoreSyncHalted && operationalBackend !== 'supabase';
   const [pagination, setPagination] = useState<WorkspacePaginationState>({
     hasMoreOrders: false,
     hasMoreStockLogs: false,
@@ -739,6 +741,7 @@ export function App() {
         setCollectionsLoaded(EMPTY_COLLECTION_READINESS);
         setUsedBootCache(false);
         setDbCardHolding(false);
+        setOperationalBackend('firestore');
         setBootStage('ready');
         setInitializing(false);
         return;
@@ -748,6 +751,7 @@ export function App() {
       setCollectionsLoaded(EMPTY_COLLECTION_READINESS);
       setUsedBootCache(false);
       setDbCardHolding(false);
+      setOperationalBackend('firestore');
       setFirestoreSyncHalted(false);
       setFirestoreSyncErrorKind('none');
       setApiError('');
@@ -971,14 +975,22 @@ export function App() {
           resolvedRole.role === 'warehouse' && whDir
             ? whDir.name || displayName
             : displayName;
-        const wsSubOptions =
-          resolvedRole.role === 'warehouse' && whDir
+        const wsSubOptions = {
+          ...(resolvedRole.role === 'warehouse' && whDir
             ? {
                 isWarehouseViewer: true,
                 warehouseUid: fbUser.uid,
                 assignedAdminEmail: whDir.assignedAdminEmail,
               }
-            : undefined;
+            : {}),
+          ...(cachedBoot?.workspace?.settings
+            ? {
+                fallbackSettings: cachedBoot.workspace.settings,
+                fallbackLicense: cachedBoot.workspace.license,
+              }
+            : {}),
+          allowQuotaRootFallback: resolvedRole.role === 'admin' || Boolean(cachedBoot),
+        };
 
         wsSubRef.current = subscribeToWorkspace(
           targetWsUid,
@@ -991,13 +1003,17 @@ export function App() {
               newOrders,
               pagination: nextPag,
               rootFromCache,
+              operationalBackend: nextBackend,
               collectionsLoaded: nextCollections,
             }) => {
               if (currentRun !== activeRunId) return;
+              if (nextBackend) {
+                setOperationalBackend(nextBackend);
+              }
               if (!rootFromCache) {
                 setFirestoreSyncHalted(false);
                 setFirestoreSyncErrorKind((prev) => {
-                  if (prev === 'transient') {
+                  if (prev === 'transient' || prev === 'quota') {
                     setApiError('');
                     return 'none';
                   }
@@ -1830,7 +1846,7 @@ export function App() {
     if (
       !firebaseUser?.uid ||
       !hasWorkspace ||
-      firestoreSyncHalted ||
+      operationalSyncHalted ||
       session?.role !== 'sale' ||
       !session.saleName
     ) {
@@ -1907,7 +1923,7 @@ export function App() {
   }, [
     firebaseUser?.uid,
     hasWorkspace,
-    firestoreSyncHalted,
+    operationalSyncHalted,
     session?.role,
     session?.saleName,
     effectiveAdminEmail,
@@ -1919,7 +1935,7 @@ export function App() {
     if (
       !firebaseUser?.uid ||
       !hasWorkspace ||
-      firestoreSyncHalted ||
+      operationalSyncHalted ||
       session?.role !== 'sale' ||
       !session.saleName ||
       !activeSalePresenceRef.current
@@ -1946,7 +1962,7 @@ export function App() {
     activePage,
     firebaseUser?.uid,
     hasWorkspace,
-    firestoreSyncHalted,
+    operationalSyncHalted,
     session?.role,
     session?.saleName,
     effectiveAdminEmail,
@@ -1955,7 +1971,7 @@ export function App() {
 
   // Real-time Sale Presence Subscription (Strictly Master Admin ONLY)
   useEffect(() => {
-    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin || firestoreSyncHalted) {
+    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin || operationalSyncHalted) {
       if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin) {
         setSalePresenceList([]);
       }
@@ -1969,11 +1985,11 @@ export function App() {
       }
     );
     return () => unsub();
-  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, firestoreSyncHalted]);
+  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, operationalSyncHalted]);
 
   // Real-time Sale Staff Activity Log Subscription (Strictly Master Admin ONLY)
   useEffect(() => {
-    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin || firestoreSyncHalted) {
+    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin || operationalSyncHalted) {
       if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin) {
         setSaleActivityLogs([]);
       }
@@ -1992,7 +2008,7 @@ export function App() {
       }
     );
     return () => unsub();
-  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, firestoreSyncHalted]);
+  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, operationalSyncHalted]);
 
   const recordSaleActivity = useCallback(
     (payload: {
@@ -2028,7 +2044,7 @@ export function App() {
       if (
         !uid ||
         !hasWorkspace ||
-        firestoreSyncHalted ||
+        operationalSyncHalted ||
         session?.role === 'sale' ||
         session?.role === 'warehouse' ||
         deletingAccountRef.current ||
@@ -2077,7 +2093,7 @@ export function App() {
         stockPurgeInFlightRef.current = false;
       }
     },
-    [firebaseUser?.uid, hasWorkspace, firestoreSyncHalted, session?.role]
+    [firebaseUser?.uid, hasWorkspace, operationalSyncHalted, session?.role]
   );
 
   const runActivityLogAutoPurge = useCallback(
@@ -2087,7 +2103,7 @@ export function App() {
         !uid ||
         !hasWorkspace ||
         !isMasterAdmin ||
-        firestoreSyncHalted ||
+        operationalSyncHalted ||
         deletingAccountRef.current ||
         auth.currentUser?.uid !== uid ||
         activityPurgeInFlightRef.current
@@ -2135,7 +2151,7 @@ export function App() {
         activityPurgeInFlightRef.current = false;
       }
     },
-    [firebaseUser?.uid, hasWorkspace, isMasterAdmin, firestoreSyncHalted]
+    [firebaseUser?.uid, hasWorkspace, isMasterAdmin, operationalSyncHalted]
   );
 
   // Automatic 30-day cleanup scheduler for Stock Logs (deferred on mount with 6h persistent cooldown)
@@ -2143,7 +2159,7 @@ export function App() {
     if (
       !firebaseUser?.uid ||
       !hasWorkspace ||
-      firestoreSyncHalted ||
+      operationalSyncHalted ||
       session?.role === 'sale' ||
       session?.role === 'warehouse'
     ) {
@@ -2159,11 +2175,11 @@ export function App() {
       window.clearTimeout(bootTimer);
       window.clearInterval(timer);
     };
-  }, [firebaseUser?.uid, hasWorkspace, firestoreSyncHalted, session?.role, runStockLogAutoPurge]);
+  }, [firebaseUser?.uid, hasWorkspace, operationalSyncHalted, session?.role, runStockLogAutoPurge]);
 
   // Automatic 30-day cleanup scheduler for Sale Activity Logs (deferred on mount with 6h persistent cooldown)
   useEffect(() => {
-    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin || firestoreSyncHalted) {
+    if (!firebaseUser?.uid || !hasWorkspace || !isMasterAdmin || operationalSyncHalted) {
       return;
     }
     const bootTimer = window.setTimeout(() => {
@@ -2176,7 +2192,7 @@ export function App() {
       window.clearTimeout(bootTimer);
       window.clearInterval(timer);
     };
-  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, firestoreSyncHalted, runActivityLogAutoPurge]);
+  }, [firebaseUser?.uid, hasWorkspace, isMasterAdmin, operationalSyncHalted, runActivityLogAutoPurge]);
 
   // Master Admin, Sub-Admins, Sales, and Warehouse Managers remain strictly isolated
   // to their own operatorEmail scope (never mixing Master Admin & Sub-Admin reports).
@@ -2378,7 +2394,7 @@ export function App() {
   const activePageDbDeps = PAGE_DB_DEPS[activePage] || [];
   const activePageLoadedCount = activePageDbDeps.filter((k) => collectionsLoaded[k]).length;
   const isActivePageDbFetching =
-    !firestoreSyncHalted &&
+    !operationalSyncHalted &&
     !apiError &&
     activePageDbDeps.length > 0 &&
     activePageLoadedCount < activePageDbDeps.length;
@@ -2390,10 +2406,10 @@ export function App() {
   useEffect(() => {
     if (!usedBootCache && isActivePageDbFetching) {
       setDbCardHolding(true);
-    } else if (firestoreSyncHalted || apiError) {
+    } else if (operationalSyncHalted || apiError) {
       setDbCardHolding(false);
     }
-  }, [usedBootCache, isActivePageDbFetching, firestoreSyncHalted, apiError]);
+  }, [usedBootCache, isActivePageDbFetching, operationalSyncHalted, apiError]);
 
   const t = TRANSLATIONS[effectiveLanguage] || TRANSLATIONS.kh;
 
