@@ -48,6 +48,7 @@ import {
   type WorkspaceCollectionReadiness,
   type WorkspaceSubscription,
 } from './services/firestoreWorkspace';
+import { isSupabaseConfiguredOnServer } from './services/supabasePartitionClient';
 import {
   clearRolePref,
   consumePendingOperatorEmail,
@@ -1554,7 +1555,7 @@ export function App() {
 
       if (
         !deletingAccountRef.current &&
-        (res.shouldUpdateFirestore || licenseChanged) &&
+        (licenseChanged || (res.shouldUpdateFirestore && !isSupabaseConfiguredOnServer())) &&
         auth.currentUser?.uid === firebaseUser.uid
       ) {
         await updateWorkspaceLicenseFs(firebaseUser.uid, res.license).catch(() => {});

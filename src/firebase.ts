@@ -226,6 +226,59 @@ export interface FirestoreErrorInfo {
   };
 }
 
+const FS_QUOTA_COOLDOWN_KEY = 'drpos_fs_quota_cooldown_until_v1';
+let fsWriteQuotaCooldownUntil = (() => {
+  try {
+    if (typeof window !== 'undefined') {
+      const raw = Number(window.localStorage.getItem(FS_QUOTA_COOLDOWN_KEY) || '0');
+      if (Number.isFinite(raw) && raw > Date.now()) return raw;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 0;
+})();
+
+export function isQuotaFirestoreError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('free daily read units') ||
+    msg.includes('free daily write units')
+  );
+}
+
+export function markFirestoreWriteQuotaExhausted(ms = 60 * 60 * 1000): void {
+  fsWriteQuotaCooldownUntil = Math.max(fsWriteQuotaCooldownUntil, Date.now() + ms);
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(FS_QUOTA_COOLDOWN_KEY, String(fsWriteQuotaCooldownUntil));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function isFirestoreWriteQuotaCooldownActive(): boolean {
+  if (Date.now() < fsWriteQuotaCooldownUntil) return true;
+  try {
+    if (typeof window !== 'undefined') {
+      const raw = Number(window.localStorage.getItem(FS_QUOTA_COOLDOWN_KEY) || '0');
+      if (Number.isFinite(raw) && Date.now() < raw) {
+        fsWriteQuotaCooldownUntil = raw;
+        return true;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return false;
+}
+
 let lastQuotaConsoleLogAt = 0;
 
 export function handleFirestoreError(
@@ -252,11 +305,9 @@ export function handleFirestoreError(
     path,
   };
   const serialized = JSON.stringify(errInfo);
-  const errCode = String((error as { code?: string })?.code || '').toLowerCase();
-  const isQuotaBurst =
-    errCode === 'resource-exhausted' ||
-    /quota(?: limit)? exceeded|free daily read units|resource-exhausted/i.test(errMsg);
+  const isQuotaBurst = isQuotaFirestoreError(error);
   if (isQuotaBurst) {
+    markFirestoreWriteQuotaExhausted();
     const now = Date.now();
     if (now - lastQuotaConsoleLogAt >= 60_000) {
       lastQuotaConsoleLogAt = now;
@@ -270,9 +321,16 @@ export function handleFirestoreError(
 
 async function testConnection() {
   await firestorePersistenceReady;
+  if (isFirestoreWriteQuotaCooldownActive()) {
+    return;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
+    if (isQuotaFirestoreError(error)) {
+      markFirestoreWriteQuotaExhausted();
+      return;
+    }
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');
     }

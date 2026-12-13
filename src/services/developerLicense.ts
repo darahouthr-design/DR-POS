@@ -7,7 +7,15 @@ import {
   setDoc,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  isFirestoreWriteQuotaCooldownActive,
+  isQuotaFirestoreError,
+  markFirestoreWriteQuotaExhausted,
+  OperationType,
+} from '../firebase';
 import type { AdminProfile, WarehouseManagerProfile, WorkspaceLicense } from '../types';
 
 export interface MasterAdminLicenseRecord {
@@ -176,6 +184,9 @@ async function fetchClientVault(forceServer = false): Promise<ClientVaultState> 
   try {
     snap = forceServer ? await getDocFromServer(vaultRef) : await getDoc(vaultRef);
   } catch (err) {
+    if (isQuotaFirestoreError(err)) {
+      markFirestoreWriteQuotaExhausted();
+    }
     const code = (err as { code?: string })?.code || '';
     if (code === 'permission-denied') {
       handleFirestoreError(err, OperationType.GET, vaultPath);
@@ -184,6 +195,9 @@ async function fetchClientVault(forceServer = false): Promise<ClientVaultState> 
       try {
         snap = await getDoc(vaultRef);
       } catch (fallbackErr) {
+        if (isQuotaFirestoreError(fallbackErr)) {
+          markFirestoreWriteQuotaExhausted();
+        }
         const fbCode = (fallbackErr as { code?: string })?.code || '';
         if (fbCode === 'permission-denied') {
           handleFirestoreError(fallbackErr, OperationType.GET, vaultPath);
@@ -248,15 +262,26 @@ async function saveClientVault(next: ClientVaultState): Promise<void> {
     };
   }
 
-  await setDoc(doc(db, 'developerVault', CLIENT_VAULT_DOC_ID), {
-    vaultId: CLIENT_VAULT_DOC_ID,
-    telegramUrl: next.telegramUrl || DEFAULT_TELEGRAM_URL,
-    masterAdmins: next.masterAdmins || {},
-    subAdminEmails: packedSubAdmins,
-    ...(next.otpChallenges ? { otpChallenges: next.otpChallenges } : {}),
-    updatedAt: new Date().toISOString(),
-    serverUpdatedAt: serverTimestamp(),
-  });
+  if (isFirestoreWriteQuotaCooldownActive()) {
+    throw new Error('Quota exceeded.');
+  }
+
+  try {
+    await setDoc(doc(db, 'developerVault', CLIENT_VAULT_DOC_ID), {
+      vaultId: CLIENT_VAULT_DOC_ID,
+      telegramUrl: next.telegramUrl || DEFAULT_TELEGRAM_URL,
+      masterAdmins: next.masterAdmins || {},
+      subAdminEmails: packedSubAdmins,
+      ...(next.otpChallenges ? { otpChallenges: next.otpChallenges } : {}),
+      updatedAt: new Date().toISOString(),
+      serverUpdatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    if (isQuotaFirestoreError(err)) {
+      markFirestoreWriteQuotaExhausted();
+    }
+    throw err;
+  }
 }
 
 export interface DeveloperVaultSnapshotData {

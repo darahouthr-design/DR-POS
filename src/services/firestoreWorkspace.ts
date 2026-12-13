@@ -424,18 +424,58 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
   };
 }
 
-let firestoreQuotaCooldownUntil = 0;
+const FS_QUOTA_COOLDOWN_STORAGE_KEY = 'drpos_fs_quota_cooldown_until_v1';
+let firestoreQuotaCooldownUntil = (() => {
+  try {
+    if (typeof window !== 'undefined') {
+      const raw = Number(window.localStorage.getItem(FS_QUOTA_COOLDOWN_STORAGE_KEY) || '0');
+      if (Number.isFinite(raw) && raw > Date.now()) return raw;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 0;
+})();
 
-export function markFirestoreQuotaExhausted(ms = 10 * 60 * 1000): void {
+export function markFirestoreQuotaExhausted(ms = 60 * 60 * 1000): void {
   firestoreQuotaCooldownUntil = Math.max(firestoreQuotaCooldownUntil, Date.now() + ms);
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(
+        FS_QUOTA_COOLDOWN_STORAGE_KEY,
+        String(firestoreQuotaCooldownUntil)
+      );
+    }
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function clearFirestoreQuotaExhausted(): void {
   firestoreQuotaCooldownUntil = 0;
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(FS_QUOTA_COOLDOWN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function isFirestoreQuotaCooldownActive(): boolean {
-  return Date.now() < firestoreQuotaCooldownUntil;
+  if (Date.now() < firestoreQuotaCooldownUntil) return true;
+  try {
+    if (typeof window !== 'undefined') {
+      const raw = Number(window.localStorage.getItem(FS_QUOTA_COOLDOWN_STORAGE_KEY) || '0');
+      if (Number.isFinite(raw) && Date.now() < raw) {
+        firestoreQuotaCooldownUntil = raw;
+        return true;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return false;
 }
 
 export async function fetchLatestWorkspaceSaleProfilesFromServer(
@@ -781,8 +821,8 @@ export async function seedWorkspaceIfNeeded(
         }).catch(() => false)
       : false;
 
-  if (backendSeeded) {
-    if (!isFirestoreQuotaCooldownActive()) {
+  if (backendSeeded || isFirestoreQuotaCooldownActive() || isSupabaseConfiguredOnServer()) {
+    if (backendSeeded && !isFirestoreQuotaCooldownActive() && !isSupabaseConfiguredOnServer()) {
       void (async () => {
         const batch = writeBatch(targetDb);
         batch.set(wsRef, {
@@ -1247,12 +1287,18 @@ export function subscribeToWorkspace(
     };
   };
 
+  let supabaseStatusChecked = false;
+
   const syncEffectiveLicenseToWorkspaceDoc = () => {
     if (
       isWarehouseViewer ||
       !rootReady ||
       disposed ||
-      (!supabaseModeActive && nonRetryableHalted) ||
+      !supabaseStatusChecked ||
+      supabaseModeActive ||
+      isSupabaseConfiguredOnServer() ||
+      isFirestoreQuotaCooldownActive() ||
+      nonRetryableHalted ||
       !vaultData?.exists
     ) {
       return;
@@ -1704,9 +1750,6 @@ export function subscribeToWorkspace(
           return;
         }
         rootFromCache = Boolean(snap.metadata.fromCache);
-        if (!rootFromCache) {
-          clearFirestoreQuotaExhausted();
-        }
         rootQuotaBlocked = false;
         pendingRootQuotaError = null;
         markListenerHealthy('root', !rootFromCache);
@@ -1800,10 +1843,15 @@ export function subscribeToWorkspace(
     );
   };
   listenerReattachers.set('root', attachRootListener);
-  attachRootListener();
+  if (!isFirestoreQuotaCooldownActive()) {
+    attachRootListener();
+  } else {
+    rootQuotaBlocked = true;
+    activateQuotaRootFallbackIfReady();
+  }
 
   const attachDeveloperVaultListener = () => {
-    if (disposed || nonRetryableHalted) return;
+    if (disposed || nonRetryableHalted || isFirestoreQuotaCooldownActive()) return;
     unsubDeveloperVault();
     unsubDeveloperVault = subscribeToDeveloperVault(
       (nextVault) => {
@@ -1812,13 +1860,19 @@ export function subscribeToWorkspace(
         syncEffectiveLicenseToWorkspaceDoc();
         emit();
       },
-      () => {
+      (err) => {
+        if (isQuotaFirestoreError(err)) {
+          markFirestoreQuotaExhausted();
+          unsubDeveloperVault();
+        }
         // Non-fatal fallback; periodic server sync remains active
       }
     );
   };
   listenerReattachers.set('developerVault', attachDeveloperVaultListener);
-  attachDeveloperVaultListener();
+  if (!isFirestoreQuotaCooldownActive()) {
+    attachDeveloperVaultListener();
+  }
 
   const productsCol = collection(db, 'workspaces', uid, 'products');
   const productsQuery = isWarehouseViewer
@@ -2519,6 +2573,7 @@ export function subscribeToWorkspace(
     initOperationalInFlight = true;
     try {
       const supaReady = await ensureSupabaseAvailable(forceStatusCheck);
+      supabaseStatusChecked = true;
       if (disposed) return;
       if (!supaReady) {
         if (isSupabaseConfiguredOnServer()) {
@@ -2776,7 +2831,7 @@ export function subscribeToWorkspace(
             hasTrustedSettings = true;
           }
         }
-        if (boot.license && !docLicense) {
+        if (boot.license) {
           docLicense = boot.license;
         }
         if (!hasTrustedSettings) {
@@ -4858,7 +4913,7 @@ export async function updateSettingsFs(
   }).catch(() => false);
 
   if (backendSaved) {
-    if (!isFirestoreQuotaCooldownActive()) {
+    if (!isFirestoreQuotaCooldownActive() && !isSupabaseConfiguredOnServer()) {
       void (async () => {
         try {
           await updateDoc(doc(db, 'workspaces', uid), {
@@ -4890,6 +4945,10 @@ export async function updateSettingsFs(
       })();
     }
     return;
+  }
+
+  if (isFirestoreQuotaCooldownActive() || isSupabaseConfiguredOnServer()) {
+    throw new Error('មិនអាចរក្សាទុកការកំណត់ទៅម៉ាស៊ីនមេបានទេនៅពេលនេះ។ សូមព្យាយាមម្ដងទៀត។');
   }
 
   try {
@@ -5092,8 +5151,8 @@ export async function updateWorkspaceLicenseFs(
     license: cleanLicense,
   }).catch(() => false);
 
-  if (backendSaved) {
-    if (!isFirestoreQuotaCooldownActive()) {
+  if (backendSaved || isFirestoreQuotaCooldownActive() || isSupabaseConfiguredOnServer()) {
+    if (backendSaved && !isFirestoreQuotaCooldownActive() && !isSupabaseConfiguredOnServer()) {
       void (async () => {
         try {
           await updateDoc(doc(db, 'workspaces', uid), {
@@ -5334,7 +5393,7 @@ export async function upsertSalePresenceFs(
       });
       if (ok) return;
     }
-    if (isSupabaseConfiguredOnServer()) return;
+    if (isSupabaseConfiguredOnServer() || isFirestoreQuotaCooldownActive()) return;
 
     const ref = doc(db, 'workspaces', uid, 'salePresence', cleanId);
     const nowIso = new Date().toISOString();
@@ -5401,7 +5460,7 @@ export async function markSalePresenceOfflineFs(
       const ok = await markSalePresenceOfflineSupabase(cleanId);
       if (ok) return;
     }
-    if (isSupabaseConfiguredOnServer()) return;
+    if (isSupabaseConfiguredOnServer() || isFirestoreQuotaCooldownActive()) return;
     try {
       await updateDoc(doc(db, 'workspaces', uid, 'salePresence', cleanId), {
         online: false,
@@ -5699,7 +5758,7 @@ export async function logSaleActivityFs(
     });
     if (ok) return;
   }
-  if (isSupabaseConfiguredOnServer()) return;
+  if (isSupabaseConfiguredOnServer() || isFirestoreQuotaCooldownActive()) return;
 
   const id = makeDocId('act');
   const path = `workspaces/${uid}/activityLogs/${id}`;
