@@ -45,6 +45,7 @@ import {
   getCurrencyMeta,
   normalizeSaleKey,
   resolveAdminCurrency,
+  resolveAdminInvoiceLanguage,
   uploadImageToCloudinary,
   uploadProductPhotoUrl,
 } from '../utils/helpers';
@@ -145,7 +146,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const { t } = useI18n();
   const isAdminRole = session.role === 'admin';
-  const canManageAdmins = isDesktop && isAdminRole;
+  const canManageAdmins = isAdminRole;
 
   // 1. Personal Info
   const [personalName, setPersonalName] = useState(settings.personalName);
@@ -319,9 +320,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (!canManageAdmins || isExpired) return;
     setAdminActionFeedback(null);
 
+    const masterEmailNorm = session.email.trim().toLowerCase();
     const cleanEmail = newAdminEmail.trim().toLowerCase();
     const cleanName = newAdminName.trim() || cleanEmail.split('@')[0] || t.common.subAdmin;
-    if (!cleanEmail || !cleanEmail.includes('@')) {
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       setAdminActionFeedback({
         type: 'error',
         message: t.settings.errInvalidSubAdminEmail,
@@ -329,7 +331,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       return;
     }
 
-    if (cleanEmail === session.email.trim().toLowerCase()) {
+    if (cleanEmail === masterEmailNorm) {
       setAdminActionFeedback({
         type: 'error',
         message: t.settings.errAlreadyMasterEmail,
@@ -372,31 +374,54 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         });
         return;
       }
+      if (
+        gate.isSubAdmin &&
+        gate.masterEmail &&
+        gate.masterEmail.trim().toLowerCase() !== masterEmailNorm
+      ) {
+        setAdminActionFeedback({
+          type: 'error',
+          message: t.settings.errSubAdminExists.replace('{email}', cleanEmail),
+        });
+        return;
+      }
 
-      const masterCurrency = resolveAdminCurrency(
+      const masterCurrency = resolveAdminCurrency(settings, masterEmailNorm, masterEmailNorm);
+      const masterInvoiceLang = resolveAdminInvoiceLanguage(
         settings,
-        session.email.trim().toLowerCase(),
-        session.email.trim().toLowerCase()
+        masterEmailNorm,
+        masterEmailNorm
       );
-      const masterIncluded: AdminProfile[] = existingAdmins.some(
-        (a) => a.email.trim().toLowerCase() === session.email.trim().toLowerCase()
-      )
-        ? existingAdmins.map((a) =>
-            a.email.trim().toLowerCase() === session.email.trim().toLowerCase()
-              ? { ...a, isMaster: true, currency: masterCurrency }
-              : a
-          )
-        : [
-            {
-              id: `adm-master-${session.email.replace(/[^a-z0-9]/gi, '').slice(0, 8)}`,
-              name: settings.personalName || session.displayName || t.common.masterAdmin,
-              email: session.email.trim().toLowerCase(),
-              isMaster: true,
-              currency: masterCurrency,
-              createdAt: session.createdAt || new Date().toISOString(),
-            },
-            ...existingAdmins,
-          ];
+      const normalizedByEmail = new Map<string, AdminProfile>();
+      for (const adm of existingAdmins) {
+        const em = String(adm?.email || '').trim().toLowerCase();
+        if (!em || normalizedByEmail.has(em)) continue;
+        const admCur = resolveAdminCurrency(settings, em, masterEmailNorm);
+        const admInvLang = resolveAdminInvoiceLanguage(settings, em, masterEmailNorm);
+        normalizedByEmail.set(em, {
+          ...adm,
+          email: em,
+          isMaster: adm.isMaster || em === masterEmailNorm,
+          currency: admCur,
+          invoiceLanguage: admInvLang,
+        });
+      }
+      if (!normalizedByEmail.has(masterEmailNorm)) {
+        const masterEntry: AdminProfile = {
+          id: `adm-master-${masterEmailNorm.replace(/[^a-z0-9]/gi, '').slice(0, 8)}`,
+          name: settings.personalName || session.displayName || t.common.masterAdmin,
+          email: masterEmailNorm,
+          isMaster: true,
+          currency: masterCurrency,
+          invoiceLanguage: masterInvoiceLang,
+          createdAt: session.createdAt || new Date().toISOString(),
+        };
+        const ordered = [masterEntry, ...Array.from(normalizedByEmail.values())];
+        normalizedByEmail.clear();
+        for (const entry of ordered) {
+          normalizedByEmail.set(entry.email, entry);
+        }
+      }
 
       const nextAdmin: AdminProfile = {
         id: `adm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
@@ -404,17 +429,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         email: cleanEmail,
         isMaster: false,
         currency: newAdminCurrency,
+        invoiceLanguage: masterInvoiceLang,
         createdAt: new Date().toISOString(),
       };
+      normalizedByEmail.set(cleanEmail, nextAdmin);
 
-      await onSaveSettings({
-        adminProfiles: [...masterIncluded, nextAdmin],
+      const nextAdminProfiles = Array.from(normalizedByEmail.values()).slice(0, 100);
+      const savedRes = await onSaveSettings({
+        adminProfiles: nextAdminProfiles,
         adminCurrencies: {
           ...(settings.adminCurrencies || {}),
-          [session.email.trim().toLowerCase()]: masterCurrency,
+          [masterEmailNorm]: masterCurrency,
           [cleanEmail]: newAdminCurrency,
         },
+        adminInvoiceLanguages: {
+          ...(settings.adminInvoiceLanguages || {}),
+          [masterEmailNorm]: masterInvoiceLang,
+          [cleanEmail]: masterInvoiceLang,
+        },
       });
+      if (savedRes === false) {
+        setAdminActionFeedback({
+          type: 'error',
+          message:
+            'មិនអាចរក្សាទុក Admin រងថ្មីបានទេ។ សូមពិនិត្យសុពលភាពគណនី ឬការតភ្ជាប់អ៊ីនធឺណិត រួចព្យាយាមម្ដងទៀត។',
+        });
+        return;
+      }
 
       setNewAdminName('');
       setNewAdminEmail('');
@@ -424,6 +465,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         message: t.settings.subAdminCreatedMsg
           .replace('{name}', cleanName)
           .replace('{email}', cleanEmail),
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'មានបញ្ហាក្នុងការបង្កើត Admin រង។ សូមព្យាយាមម្ដងទៀត។';
+      setAdminActionFeedback({
+        type: 'error',
+        message: msg,
       });
     } finally {
       setCreatingAdminBusy(false);
@@ -1211,6 +1261,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onClick={() => {
                   setPersonalSavedFeedback(false);
                   setInvoiceLangSavedFeedback(false);
+                  setAdminActionFeedback(null);
                   setActiveModal(item.id);
                 }}
                 className={`group flex w-full items-center justify-between gap-3 rounded-control border border-border/80 bg-background/60 p-3.5 sm:p-4 text-left shadow-xs hover:border-primary/65 hover:bg-primary/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary transition-colors cursor-pointer ${

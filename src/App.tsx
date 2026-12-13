@@ -1455,7 +1455,7 @@ export function App() {
   const hasWorkspace = Boolean(workspace);
 
   const revalidateLicenseInBackground = useCallback(
-    async (forceServer = false) => {
+    async (forceServer = false, bypassCooldown = false) => {
       const ws = latestWorkspaceRef.current;
       if (
         deletingAccountRef.current ||
@@ -1468,11 +1468,13 @@ export function App() {
       }
       const nowMs = Date.now();
       const needsImmediateHydration = !ws.license?.expireAt || !hasTrustedSettingsRef.current;
-      if (!forceServer && !needsImmediateHydration && nowMs - lastLicenseSyncAtRef.current < 4 * 60_000) {
-        return;
-      }
-      if ((forceServer || needsImmediateHydration) && nowMs - lastLicenseSyncAtRef.current < 25_000) {
-        return;
+      if (!bypassCooldown) {
+        if (!forceServer && !needsImmediateHydration && nowMs - lastLicenseSyncAtRef.current < 4 * 60_000) {
+          return;
+        }
+        if ((forceServer || needsImmediateHydration) && nowMs - lastLicenseSyncAtRef.current < 25_000) {
+          return;
+        }
       }
       lastLicenseSyncAtRef.current = nowMs;
       const seqId = ++licenseSyncSeqRef.current;
@@ -4039,17 +4041,34 @@ export function App() {
                     updateSettingsFs(firebaseUser.uid, baseSettings, nextPatch)
                   );
                   if (ok) {
+                    const updatedSettings: WorkspaceSettings = {
+                      ...(latestWorkspaceRef.current?.settings || workspace.settings),
+                      ...nextPatch,
+                    };
                     if (latestWorkspaceRef.current) {
-                      latestWorkspaceRef.current = {
+                      const nextWs: WorkspaceData = {
                         ...latestWorkspaceRef.current,
-                        settings: {
-                          ...latestWorkspaceRef.current.settings,
-                          ...nextPatch,
-                        },
+                        settings: updatedSettings,
                       };
+                      latestWorkspaceRef.current = nextWs;
+                      saveWorkspaceBootSnapshot(firebaseUser.uid, nextWs, problemCustomers, pagination);
                     }
-                    if (nextPatch.adminProfiles !== undefined) {
-                      void revalidateLicenseInBackground(true);
+                    setWorkspace((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            settings: {
+                              ...prev.settings,
+                              ...nextPatch,
+                            },
+                          }
+                        : prev
+                    );
+                    if (
+                      nextPatch.adminProfiles !== undefined ||
+                      nextPatch.warehouseProfiles !== undefined
+                    ) {
+                      void revalidateLicenseInBackground(true, true);
                     }
                   }
                   return ok;

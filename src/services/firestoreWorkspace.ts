@@ -4843,7 +4843,27 @@ export async function updateSettingsFs(
   } catch (err) {
     if (isQuotaFirestoreError(err)) {
       markFirestoreQuotaExhausted();
-      if (backendSaved) return;
+    }
+    if (backendSaved) {
+      return;
+    }
+    const errCode = String((err as { code?: string })?.code || '').toLowerCase();
+    if (errCode === 'not-found') {
+      try {
+        await setDoc(doc(db, 'workspaces', uid), {
+          ownerUid: uid,
+          ownerEmail: ownerEmail || `${uid}@drpos.local`,
+          settings: packSettingsForFirestore(merged),
+          serverCreatedAt: serverTimestamp(),
+          serverUpdatedAt: serverTimestamp(),
+        });
+        return;
+      } catch (seedErr) {
+        if (isQuotaFirestoreError(seedErr)) {
+          markFirestoreQuotaExhausted();
+        }
+        handleFirestoreError(seedErr, OperationType.WRITE, path);
+      }
     }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -5031,8 +5051,8 @@ export async function updateWorkspaceLicenseFs(
     if (!auth.currentUser || auth.currentUser.uid !== uid) return;
     if (isQuotaFirestoreError(err)) {
       markFirestoreQuotaExhausted();
-      if (backendSaved) return;
     }
+    if (backendSaved) return;
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
