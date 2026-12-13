@@ -163,11 +163,14 @@ import {
   formatMoney,
   getCurrencyMeta,
   normalizeCurrencyCode,
+  normalizeInvoiceLanguageCode,
   normalizeSaleKey,
   playNewOrderNotification,
   primeNewOrderNotificationAudio,
   resolveAdminCurrency,
+  resolveAdminInvoiceLanguage,
   sanitizeAdminCurrenciesMap,
+  sanitizeAdminInvoiceLanguagesMap,
   todayLocalISO,
 } from './utils/helpers';
 import { TRANSLATIONS } from './utils/i18n';
@@ -993,7 +996,7 @@ export function App() {
                 fallbackLicense: cachedBoot.workspace.license,
               }
             : {}),
-          allowQuotaRootFallback: resolvedRole.role === 'admin' || Boolean(cachedBoot),
+          allowQuotaRootFallback: true,
         };
 
         wsSubRef.current = subscribeToWorkspace(
@@ -1549,14 +1552,13 @@ export function App() {
 
       if (
         !deletingAccountRef.current &&
-        !firestoreSyncHalted &&
         (res.shouldUpdateFirestore || licenseChanged) &&
         auth.currentUser?.uid === firebaseUser.uid
       ) {
         await updateWorkspaceLicenseFs(firebaseUser.uid, res.license).catch(() => {});
       }
     },
-    [firebaseUser, firestoreSyncHalted]
+    [firebaseUser]
   );
 
   useEffect(() => {
@@ -1852,7 +1854,7 @@ export function App() {
       !firebaseUser?.uid ||
       !hasWorkspace ||
       session?.role === 'warehouse' ||
-      (!pagination.hasMoreOrders && !firestoreSyncHalted)
+      (!pagination.hasMoreOrders && !operationalSyncHalted)
     ) {
       return;
     }
@@ -1877,6 +1879,7 @@ export function App() {
     session?.operatorEmail,
     effectiveAdminEmail,
     pagination.hasMoreOrders,
+    operationalSyncHalted,
     handleLoadPeriodOrders,
   ]);
 
@@ -2337,10 +2340,15 @@ export function App() {
     );
   }, [workspace, isMasterAdmin, saleActivityLogs, effectiveAdminEmail]);
 
-  const effectiveInvoiceLanguage: LanguageCode = useMemo(() => {
-    const raw = workspace?.settings.invoiceLanguage;
-    return raw === 'en' || raw === 'kh' || raw === 'kr' ? raw : 'kr';
-  }, [workspace?.settings.invoiceLanguage]);
+  const effectiveInvoiceLanguage: LanguageCode = useMemo(
+    () =>
+      resolveAdminInvoiceLanguage(
+        workspace?.settings,
+        effectiveAdminEmail,
+        masterEmailLowerComputed
+      ),
+    [workspace?.settings, effectiveAdminEmail, masterEmailLowerComputed]
+  );
 
   const effectiveCurrency: CurrencyCode = useMemo(
     () =>
@@ -2673,8 +2681,13 @@ export function App() {
   void licenseClockTick;
   const isExpired = isWorkspaceExpired(workspace.license);
   const telegramUrl = workspace.license?.telegramUrl || DEFAULT_TELEGRAM_URL;
+  const hasQuotaBellAlert = Boolean(apiError && firestoreSyncErrorKind === 'quota');
+  const showTopApiErrorBanner = Boolean(apiError && !hasQuotaBellAlert);
   const totalBellAlerts =
-    todayOrdersForBell.length + lowStockItems.length + duePaymentItems.length;
+    todayOrdersForBell.length +
+    lowStockItems.length +
+    duePaymentItems.length +
+    (hasQuotaBellAlert ? 1 : 0);
 
   const isSaleRole = session.role === 'sale';
   const isWarehouseRole = session.role === 'warehouse';
@@ -2695,6 +2708,7 @@ export function App() {
         ...a,
         isMaster: a.isMaster || a.email.trim().toLowerCase() === masterEmailLower,
         currency: resolveAdminCurrency(workspace.settings, a.email, masterEmailLower),
+        invoiceLanguage: resolveAdminInvoiceLanguage(workspace.settings, a.email, masterEmailLower),
       }))
     : [
         {
@@ -2703,11 +2717,17 @@ export function App() {
           email: masterEmailLower,
           isMaster: true,
           currency: resolveAdminCurrency(workspace.settings, masterEmailLower, masterEmailLower),
+          invoiceLanguage: resolveAdminInvoiceLanguage(
+            workspace.settings,
+            masterEmailLower,
+            masterEmailLower
+          ),
           createdAt: session.createdAt,
         },
         ...rawAdminProfiles.map((a) => ({
           ...a,
           currency: resolveAdminCurrency(workspace.settings, a.email, masterEmailLower),
+          invoiceLanguage: resolveAdminInvoiceLanguage(workspace.settings, a.email, masterEmailLower),
         })),
       ];
 
@@ -2809,6 +2829,55 @@ export function App() {
                 onEnablePush={handleEnableBackgroundPush}
                 onTestPushAndVoice={handleTestPushAndVoice}
               />
+
+              {/* System Firestore Quota Notification (Shown inside Notifications Bell on Mobile & PC) */}
+              {hasQuotaBellAlert && (
+                <div
+                  role="alert"
+                  className="rounded-control border border-danger/40 bg-danger/10 p-3 text-xs text-danger space-y-2"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 text-danger shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-1.5 leading-relaxed">
+                      <span className="block font-medium">{apiError}</span>
+                      <a
+                        href="https://console.firebase.google.com/project/device-streaming-82b54df4/firestore/databases/ai-studio-drpos-9cabd018-5fb5-407d-9beb-49c30ba87234/data?openUpgradeDialog=true"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-block font-semibold underline hover:opacity-80"
+                      >
+                        បើក Firebase Console ដើម្បីពិនិត្យ ឬ Upgrade ផែនការ Firestore →
+                      </a>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-0.5">
+                    {wsSubRef.current?.retry && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setApiError('');
+                          setFirestoreSyncHalted(false);
+                          setFirestoreSyncErrorKind('none');
+                          wsSubRef.current?.retry?.();
+                        }}
+                        className="min-h-8 rounded-control border border-danger/35 bg-surface px-2.5 text-[11px] font-semibold text-danger hover:bg-danger/10 cursor-pointer"
+                      >
+                        ព្យាយាមម្ដងទៀត
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setApiError('');
+                        setFirestoreSyncErrorKind('none');
+                      }}
+                      className="min-h-8 px-2 text-[11px] font-semibold cursor-pointer hover:underline"
+                    >
+                      {t.common.close}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* 1. Daily Sales Reports (Strict today-only reset each day) */}
               <div className="space-y-1.5">
@@ -2954,24 +3023,14 @@ export function App() {
           />
         )}
 
-      {/* Error Banner */}
-      {apiError && (
+      {/* Error Banner (Non-quota errors only; quota warnings live in Notifications Bell) */}
+      {showTopApiErrorBanner && (
         <div
           role="alert"
           className="mx-3 sm:mx-6 mt-3 sm:mt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-control border border-danger/40 bg-danger/10 px-3.5 sm:px-4 py-2.5 text-xs sm:text-sm text-danger"
         >
           <div className="min-w-0 space-y-1">
             <span className="block">{apiError}</span>
-            {firestoreSyncErrorKind === 'quota' && (
-              <a
-                href="https://console.firebase.google.com/project/device-streaming-82b54df4/firestore/databases/ai-studio-drpos-9cabd018-5fb5-407d-9beb-49c30ba87234/data?openUpgradeDialog=true"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-block text-xs font-semibold underline hover:opacity-80"
-              >
-                បើក Firebase Console ដើម្បីពិនិត្យ ឬ Upgrade ផែនការ Firestore →
-              </a>
-            )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             {firestoreSyncErrorKind !== 'none' && wsSubRef.current?.retry && (
@@ -3019,7 +3078,7 @@ export function App() {
             bellPopover={bellPopoverNode}
             banners={
               (isExpired ||
-                apiError ||
+                showTopApiErrorBanner ||
                 (!isExpired &&
                   !pushBannerDismissed &&
                   effectiveSoundEnabled &&
@@ -3824,9 +3883,6 @@ export function App() {
                   if (isSaleRole) return false;
                   const baseSettings = latestWorkspaceRef.current?.settings || workspace.settings;
                   let nextPatch: Partial<WorkspaceSettings> = { ...patch };
-                  if (!isMasterAdmin && 'invoiceLanguage' in nextPatch) {
-                    delete nextPatch.invoiceLanguage;
-                  }
                   if (Object.keys(nextPatch).length === 0) return false;
 
                   const targetAdminEmail = (effectiveAdminEmail || masterEmailLower)
@@ -3865,6 +3921,39 @@ export function App() {
                     }
                   }
 
+                  const nextAdminInvoiceLanguages = sanitizeAdminInvoiceLanguagesMap(
+                    baseSettings.adminInvoiceLanguages
+                  );
+                  let adminInvoiceLanguagesTouched = false;
+
+                  if ('invoiceLanguage' in nextPatch) {
+                    const chosenInvoiceLang = normalizeInvoiceLanguageCode(
+                      nextPatch.invoiceLanguage,
+                      effectiveInvoiceLanguage
+                    );
+                    nextAdminInvoiceLanguages[targetAdminEmail] = chosenInvoiceLang;
+                    adminInvoiceLanguagesTouched = true;
+                    if (!isMasterAdmin) {
+                      delete nextPatch.invoiceLanguage;
+                    } else {
+                      nextPatch.invoiceLanguage = chosenInvoiceLang;
+                    }
+                    const sourceProfiles = Array.isArray(nextPatch.adminProfiles)
+                      ? nextPatch.adminProfiles
+                      : baseSettings.adminProfiles || [];
+                    if (
+                      sourceProfiles.some(
+                        (adm) => adm.email.trim().toLowerCase() === targetAdminEmail
+                      )
+                    ) {
+                      nextPatch.adminProfiles = sourceProfiles.map((adm) =>
+                        adm.email.trim().toLowerCase() === targetAdminEmail
+                          ? { ...adm, invoiceLanguage: chosenInvoiceLang }
+                          : adm
+                      );
+                    }
+                  }
+
                   if (Array.isArray(nextPatch.adminProfiles)) {
                     for (const adm of nextPatch.adminProfiles) {
                       const em = String(adm.email || '').trim().toLowerCase();
@@ -3883,6 +3972,20 @@ export function App() {
                             : 'en';
                         adminCurrenciesTouched = true;
                       }
+                      if (
+                        adm.invoiceLanguage === 'en' ||
+                        adm.invoiceLanguage === 'kh' ||
+                        adm.invoiceLanguage === 'kr'
+                      ) {
+                        nextAdminInvoiceLanguages[em] = adm.invoiceLanguage;
+                        adminInvoiceLanguagesTouched = true;
+                      } else if (!nextAdminInvoiceLanguages[em]) {
+                        nextAdminInvoiceLanguages[em] = normalizeInvoiceLanguageCode(
+                          baseSettings.invoiceLanguage,
+                          'kr'
+                        );
+                        adminInvoiceLanguagesTouched = true;
+                      }
                     }
                   }
 
@@ -3898,6 +4001,21 @@ export function App() {
                     nextPatch = {
                       ...nextPatch,
                       adminCurrencies: nextAdminCurrencies,
+                    };
+                  }
+
+                  if (nextPatch.adminInvoiceLanguages) {
+                    Object.assign(
+                      nextAdminInvoiceLanguages,
+                      sanitizeAdminInvoiceLanguagesMap(nextPatch.adminInvoiceLanguages)
+                    );
+                    adminInvoiceLanguagesTouched = true;
+                  }
+
+                  if (adminInvoiceLanguagesTouched) {
+                    nextPatch = {
+                      ...nextPatch,
+                      adminInvoiceLanguages: nextAdminInvoiceLanguages,
                     };
                   }
 

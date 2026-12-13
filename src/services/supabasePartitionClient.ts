@@ -10,6 +10,7 @@ import type {
   SaleActivityActionType,
   SaleActivityLog,
   SalePresence,
+  SaleUserPreferences,
   StaffMember,
   StockLogEntry,
   WorkspaceLicense,
@@ -69,6 +70,32 @@ let browserSupaClient: SupabaseClient | null = null;
 let browserSupaKey = '';
 let activeRealtimeChannel: RealtimeChannel | null = null;
 let activeRealtimeTopic = '';
+let realtimeSubscribed = false;
+let realtimeReconnectTimer: number | null = null;
+const realtimeStatusListeners = new Set<(subscribed: boolean) => void>();
+
+function setRealtimeSubscribedState(next: boolean): void {
+  if (realtimeSubscribed === next) return;
+  realtimeSubscribed = next;
+  for (const cb of realtimeStatusListeners) {
+    try {
+      cb(next);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+export function isSupabaseRealtimeSubscribed(): boolean {
+  return realtimeSubscribed;
+}
+
+export function subscribeRealtimeStatusChange(cb: (subscribed: boolean) => void): () => void {
+  realtimeStatusListeners.add(cb);
+  return () => {
+    realtimeStatusListeners.delete(cb);
+  };
+}
 
 const RECHECK_ACTIVE_MS = 5 * 60 * 1000;
 const NOT_CONFIGURED_TTL_MS = 5 * 60 * 1000;
@@ -290,6 +317,48 @@ function getBrowserRealtimeClient(url: string, anonKey: string): SupabaseClient 
   return browserSupaClient;
 }
 
+function attachBrowserRealtimeChannel(url: string, anonKey: string, topic: string): void {
+  const client = getBrowserRealtimeClient(url, anonKey);
+  if (activeRealtimeChannel) {
+    void client.removeChannel(activeRealtimeChannel).catch(() => {});
+    activeRealtimeChannel = null;
+  }
+  setRealtimeSubscribedState(false);
+  activeRealtimeTopic = topic;
+  const ch = client
+    .channel(topic)
+    .on('broadcast', { event: 'pos_delta' }, (msg) => {
+      const payload = (msg?.payload || {}) as Partial<SupabaseDeltaPayload>;
+      emitLocalDeltaListeners({
+        kind: payload.kind,
+        action: payload.action,
+        ids: Array.isArray(payload.ids) ? payload.ids : [],
+        ts: Number(payload.ts) || Date.now(),
+      });
+    })
+    .subscribe((status) => {
+      if (activeRealtimeChannel !== ch) return;
+      if (status === 'SUBSCRIBED') {
+        if (realtimeReconnectTimer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(realtimeReconnectTimer);
+          realtimeReconnectTimer = null;
+        }
+        setRealtimeSubscribedState(true);
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        setRealtimeSubscribedState(false);
+        if (localDeltaListeners.size > 0 && typeof window !== 'undefined' && realtimeReconnectTimer === null) {
+          realtimeReconnectTimer = window.setTimeout(() => {
+            realtimeReconnectTimer = null;
+            if (localDeltaListeners.size > 0 && activeRealtimeTopic) {
+              attachBrowserRealtimeChannel(url, anonKey, activeRealtimeTopic);
+            }
+          }, 3500);
+        }
+      }
+    });
+  activeRealtimeChannel = ch;
+}
+
 export function subscribeToSupabaseRealtimeBroadcast(
   topicOverride: string | undefined,
   onDelta: (ev: SupabaseDeltaPayload) => void
@@ -307,36 +376,24 @@ export function subscribeToSupabaseRealtimeBroadcast(
     if (topicOverride && cachedRealtimeCfg) {
       cachedRealtimeCfg = { ...cachedRealtimeCfg, topic: topicOverride };
     }
-    const client = getBrowserRealtimeClient(url, anonKey);
-    if (activeRealtimeChannel && activeRealtimeTopic !== topic) {
-      void client.removeChannel(activeRealtimeChannel).catch(() => {});
-      activeRealtimeChannel = null;
-      activeRealtimeTopic = '';
-    }
-    if (!activeRealtimeChannel) {
-      activeRealtimeTopic = topic;
-      const ch = client
-        .channel(topic)
-        .on('broadcast', { event: 'pos_delta' }, (msg) => {
-          const payload = (msg?.payload || {}) as Partial<SupabaseDeltaPayload>;
-          emitLocalDeltaListeners({
-            kind: payload.kind,
-            action: payload.action,
-            ids: Array.isArray(payload.ids) ? payload.ids : [],
-            ts: Number(payload.ts) || Date.now(),
-          });
-        })
-        .subscribe();
-      activeRealtimeChannel = ch;
+    if (!activeRealtimeChannel || activeRealtimeTopic !== topic) {
+      attachBrowserRealtimeChannel(url, anonKey, topic);
     }
   }
 
   return () => {
     localDeltaListeners.delete(onDelta);
-    if (localDeltaListeners.size === 0 && activeRealtimeChannel && browserSupaClient) {
-      void browserSupaClient.removeChannel(activeRealtimeChannel).catch(() => {});
-      activeRealtimeChannel = null;
-      activeRealtimeTopic = '';
+    if (localDeltaListeners.size === 0) {
+      if (realtimeReconnectTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(realtimeReconnectTimer);
+        realtimeReconnectTimer = null;
+      }
+      if (activeRealtimeChannel && browserSupaClient) {
+        void browserSupaClient.removeChannel(activeRealtimeChannel).catch(() => {});
+        activeRealtimeChannel = null;
+        activeRealtimeTopic = '';
+      }
+      setRealtimeSubscribedState(false);
     }
   };
 }
@@ -974,4 +1031,30 @@ export async function saveWorkspaceSettingsSupabase(params: {
     }
   }
   return saved;
+}
+
+export async function saveSalePreferencesSupabase(params: {
+  ownerEmail: string;
+  saleName: string;
+  preferences: Partial<SaleUserPreferences>;
+}): Promise<{ ok: boolean; preferences?: SaleUserPreferences; settings?: WorkspaceSettings }> {
+  const active = await ensureSupabaseAvailable();
+  if (!active) return { ok: false };
+  const res = await callSupabaseApi<{
+    preferences?: SaleUserPreferences;
+    settings?: WorkspaceSettings;
+  }>('save-sale-preferences', params);
+  if (!res?.ok) return { ok: false };
+  if (res.settings) {
+    publishSupabaseLocalDelta({
+      kind: 'settings',
+      action: 'updated',
+      settings: res.settings,
+    });
+  }
+  return {
+    ok: true,
+    ...(res.preferences ? { preferences: res.preferences } : {}),
+    ...(res.settings ? { settings: res.settings } : {}),
+  };
 }

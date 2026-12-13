@@ -2355,7 +2355,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         />
                       )}
 
-                      {/* Workspace Invoice Print & Invoice (PNG) Language (Master Admin Only -> Auto-syncs to all Sales) */}
+                      {/* Workspace Invoice Print & Invoice (PNG) Language (Per Admin -> Auto-syncs to assigned Sales) */}
                       <div className="rounded-control border border-border/80 bg-background/60 p-4 space-y-3">
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                           <div className="min-w-0 space-y-0.5">
@@ -2372,7 +2372,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               {t.settings.invoiceLanguageHint}
                             </p>
                           </div>
-                          {invoiceLangSavedFeedback && isMasterAdmin && (
+                          {invoiceLangSavedFeedback && isAdminRole && (
                             <p role="status" className="text-xs font-medium text-primary flex items-center gap-1.5 shrink-0">
                               <CheckCircle2 className="h-4 w-4 shrink-0" />
                               <span>{t.settings.invoiceLanguageSaved}</span>
@@ -2380,7 +2380,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           )}
                         </div>
 
-                        {isMasterAdmin ? (
+                        {isAdminRole ? (
                           <div className="grid grid-cols-3 gap-2.5">
                             {(
                               [

@@ -1835,6 +1835,20 @@ export function sanitizeWorkspaceSettingsForPartition(
     }
   }
 
+  const adminInvoiceLanguages: Record<string, LanguageCode> = {};
+  if (
+    src.adminInvoiceLanguages &&
+    typeof src.adminInvoiceLanguages === 'object' &&
+    !Array.isArray(src.adminInvoiceLanguages)
+  ) {
+    for (const [k, v] of Object.entries(src.adminInvoiceLanguages as Record<string, unknown>)) {
+      const em = normalizeEmail(k);
+      if (em && (v === 'en' || v === 'kh' || v === 'kr')) {
+        adminInvoiceLanguages[em] = v;
+      }
+    }
+  }
+
   const cleanAccessRules: UserAccessRule[] = [];
   const whMap = new Map<string, WarehouseManagerProfile>();
 
@@ -1893,6 +1907,17 @@ export function sanitizeWorkspaceSettingsForPartition(
         }
         continue;
       }
+      if (obj.__adminInvoiceLanguages === true) {
+        if (obj.languages && typeof obj.languages === 'object') {
+          for (const [k, v] of Object.entries(obj.languages as Record<string, unknown>)) {
+            const em = normalizeEmail(k);
+            if (em && (v === 'en' || v === 'kh' || v === 'kr') && !adminInvoiceLanguages[em]) {
+              adminInvoiceLanguages[em] = v;
+            }
+          }
+        }
+        continue;
+      }
       const ruleEmail = String(obj.email || '').trim().toLowerCase().slice(0, 200);
       if (!ruleEmail) continue;
       const blockedPages = Array.isArray(obj.blockedPages)
@@ -1929,12 +1954,22 @@ export function sanitizeWorkspaceSettingsForPartition(
       if (validCur && !adminCurrencies[em]) {
         adminCurrencies[em] = validCur;
       }
+      const validInvLang =
+        rawAdm.invoiceLanguage === 'en' ||
+        rawAdm.invoiceLanguage === 'kh' ||
+        rawAdm.invoiceLanguage === 'kr'
+          ? rawAdm.invoiceLanguage
+          : undefined;
+      if (validInvLang && !adminInvoiceLanguages[em]) {
+        adminInvoiceLanguages[em] = validInvLang;
+      }
       adminProfiles.push({
         id: String(rawAdm.id || (rawAdm.isMaster || em === cleanEmail ? 'adm-master' : `adm-${em}`)).slice(0, 128),
         name: String(rawAdm.name || em.split('@')[0] || 'Admin').trim().slice(0, 200),
         email: em,
         ...(rawAdm.isMaster || em === cleanEmail ? { isMaster: true } : {}),
         ...(validCur ? { currency: validCur } : {}),
+        ...(validInvLang ? { invoiceLanguage: validInvLang } : {}),
         createdAt: String(rawAdm.createdAt || '').slice(0, 64),
       });
       if (adminProfiles.length >= 100) break;
@@ -1978,6 +2013,7 @@ export function sanitizeWorkspaceSettingsForPartition(
     darkMode: Boolean(src.darkMode),
     language: normalizeLanguageCode(src.language, 'kh'),
     invoiceLanguage: normalizeLanguageCode(extractedInvoiceLang, 'kr'),
+    adminInvoiceLanguages,
     currency: normalizeCurrencyCode(src.currency, 'en'),
     adminCurrencies,
     soundEnabled: src.soundEnabled !== false,

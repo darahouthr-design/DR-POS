@@ -55,6 +55,7 @@ import {
   runSupabaseReorderProducts,
   runSupabaseSavePriceRecord,
   runSupabaseSaveProduct,
+  runSupabaseSaveSalePreferences,
   runSupabaseSaveStaff,
   runSupabaseSaveWorkspaceSettings,
   runSupabaseStatus,
@@ -243,6 +244,7 @@ export default async function handler(
         'log-activity': runSupabaseLogActivity,
         'purge-expired-logs': runSupabasePurgeExpiredLogs,
         'save-settings': runSupabaseSaveWorkspaceSettings,
+        'save-sale-preferences': runSupabaseSaveSalePreferences,
         backfill: runSupabaseBackfill,
         'delete-workspace': (h) => runSupabaseDeleteWorkspace(h),
       };

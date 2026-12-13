@@ -85,6 +85,66 @@ export function resolveAdminCurrency(
   return 'en';
 }
 
+export function normalizeInvoiceLanguageCode(
+  raw: unknown,
+  fallback: LanguageCode = 'kr'
+): LanguageCode {
+  if (raw === 'en' || raw === 'kh' || raw === 'kr') return raw;
+  return fallback;
+}
+
+export function sanitizeAdminInvoiceLanguagesMap(
+  raw: unknown
+): Record<string, LanguageCode> {
+  const result: Record<string, LanguageCode> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return result;
+  }
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= 100) break;
+    const emailKey = String(k || '').trim().toLowerCase().slice(0, 200);
+    if (!emailKey) continue;
+    if (v === 'en' || v === 'kh' || v === 'kr') {
+      result[emailKey] = v;
+      count += 1;
+    }
+  }
+  return result;
+}
+
+export function resolveAdminInvoiceLanguage(
+  settings:
+    | Pick<WorkspaceSettings, 'invoiceLanguage' | 'adminInvoiceLanguages' | 'adminProfiles'>
+    | null
+    | undefined,
+  adminEmail?: string,
+  masterEmail?: string
+): LanguageCode {
+  const target = String(adminEmail || '').trim().toLowerCase();
+  const master = String(masterEmail || '').trim().toLowerCase();
+  if (target && settings?.adminInvoiceLanguages && settings.adminInvoiceLanguages[target]) {
+    const lang = settings.adminInvoiceLanguages[target];
+    if (lang === 'en' || lang === 'kh' || lang === 'kr') return lang;
+  }
+  if (target && Array.isArray(settings?.adminProfiles)) {
+    const matched = settings.adminProfiles.find(
+      (a) => String(a?.email || '').trim().toLowerCase() === target
+    );
+    if (
+      matched?.invoiceLanguage === 'en' ||
+      matched?.invoiceLanguage === 'kh' ||
+      matched?.invoiceLanguage === 'kr'
+    ) {
+      return matched.invoiceLanguage;
+    }
+  }
+  if (!target || !master || target === master) {
+    return normalizeInvoiceLanguageCode(settings?.invoiceLanguage, 'kr');
+  }
+  return normalizeInvoiceLanguageCode(settings?.invoiceLanguage, 'kr');
+}
+
 export function formatMoney(usdAmount: number, currency: CurrencyCode): string {
   const safe = Number.isFinite(usdAmount) ? usdAmount : 0;
   if (currency === 'kh') {

@@ -25,10 +25,12 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
+  normalizeInvoiceLanguageCode,
   normalizePhone,
   normalizeSaleKey,
   roundUsdPrecision,
   sanitizeAdminCurrenciesMap,
+  sanitizeAdminInvoiceLanguagesMap,
 } from '../utils/helpers';
 import {
   backfillWorkspaceToMongoOnce,
@@ -71,8 +73,8 @@ import {
   ensureSupabaseOrThrowIfConfigured,
   fetchSupabaseChanges,
   getSupabaseDiagnosticMessage,
-  hasRealtimeClientConfig,
   isSupabaseConfiguredOnServer,
+  isSupabaseRealtimeSubscribed,
   logSaleActivitySupabase,
   markSalePresenceOfflineSupabase,
   purgeExpiredLogsSupabase,
@@ -81,8 +83,10 @@ import {
   reorderProductsSupabase,
   savePriceRecordSupabase,
   saveProductSupabase,
+  saveSalePreferencesSupabase,
   saveStaffSupabase,
   saveWorkspaceSettingsSupabase,
+  subscribeRealtimeStatusChange,
   subscribeToSupabaseRealtimeBroadcast,
   updateOrderSupabase,
   updateProductImageSupabase,
@@ -98,6 +102,7 @@ import {
 } from './developerLicense';
 import type {
   AdminProfile,
+  LanguageCode,
   Order,
   OrderItem,
   PriceRecordItem,
@@ -211,6 +216,8 @@ function unpackSettingsFromFirestore(
   let extractedInvoiceLang: unknown = src.invoiceLanguage;
   let extractedAdminCurrencies: Record<string, WorkspaceSettings['currency']> =
     sanitizeAdminCurrenciesMap(src.adminCurrencies);
+  let extractedAdminInvoiceLanguages: Record<string, LanguageCode> =
+    sanitizeAdminInvoiceLanguagesMap(src.adminInvoiceLanguages);
 
   for (const item of rawAccess) {
     if (!item || typeof item !== 'object') continue;
@@ -238,6 +245,11 @@ function unpackSettingsFromFirestore(
         ...extractedAdminCurrencies,
         ...sanitizeAdminCurrenciesMap(obj.currencies),
       };
+    } else if (obj.__adminInvoiceLanguages === true) {
+      extractedAdminInvoiceLanguages = {
+        ...extractedAdminInvoiceLanguages,
+        ...sanitizeAdminInvoiceLanguagesMap(obj.languages),
+      };
     } else {
       cleanAccessRules.push(item as UserAccessRule);
     }
@@ -251,22 +263,26 @@ function unpackSettingsFromFirestore(
         if (em && validCur && !extractedAdminCurrencies[em]) {
           extractedAdminCurrencies[em] = validCur;
         }
+        const rawInv = adm?.invoiceLanguage;
+        const validInv = rawInv === 'en' || rawInv === 'kh' || rawInv === 'kr' ? rawInv : undefined;
+        if (em && validInv && !extractedAdminInvoiceLanguages[em]) {
+          extractedAdminInvoiceLanguages[em] = validInv;
+        }
         return {
           ...adm,
           ...(validCur ? { currency: validCur } : {}),
+          ...(validInv ? { invoiceLanguage: validInv } : {}),
         };
       })
     : [];
 
-  const normalizedInvoiceLang: WorkspaceSettings['invoiceLanguage'] =
-    extractedInvoiceLang === 'en' || extractedInvoiceLang === 'kh' || extractedInvoiceLang === 'kr'
-      ? extractedInvoiceLang
-      : 'kr';
+  const normalizedInvoiceLang = normalizeInvoiceLanguageCode(extractedInvoiceLang, 'kr');
 
   return {
     ...base,
     ...(src as Partial<WorkspaceSettings>),
     invoiceLanguage: normalizedInvoiceLang,
+    adminInvoiceLanguages: extractedAdminInvoiceLanguages,
     adminCurrencies: extractedAdminCurrencies,
     saleProfiles: Array.isArray(src.saleProfiles) ? (src.saleProfiles as SaleProfile[]) : [],
     adminProfiles: unpackedAdminProfiles,
@@ -280,9 +296,14 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
     .filter((r) => {
       if (!r || typeof r !== 'object') return false;
       const obj = r as unknown as Record<string, unknown>;
-      return !obj.__whProfile && !obj.__invoicePrefs && !obj.__adminCurrencies;
+      return (
+        !obj.__whProfile &&
+        !obj.__invoicePrefs &&
+        !obj.__adminCurrencies &&
+        !obj.__adminInvoiceLanguages
+      );
     })
-    .slice(0, 58);
+    .slice(0, 56);
 
   const packedWh = (Array.isArray(settings.warehouseProfiles) ? settings.warehouseProfiles : [])
     .filter((wp) => Boolean(wp && wp.uid && wp.email))
@@ -302,10 +323,7 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
       ...(wp.updatedAt ? { updatedAt: String(wp.updatedAt).slice(0, 64) } : {}),
     }));
 
-  const normalizedInvoiceLang =
-    settings.invoiceLanguage === 'en' || settings.invoiceLanguage === 'kh'
-      ? settings.invoiceLanguage
-      : 'kr';
+  const normalizedInvoiceLang = normalizeInvoiceLanguageCode(settings.invoiceLanguage, 'kr');
   const packedInvoicePrefs = [
     {
       __invoicePrefs: true,
@@ -314,6 +332,7 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
   ];
 
   const cleanCurrencies = sanitizeAdminCurrenciesMap(settings.adminCurrencies);
+  const cleanInvoiceLangs = sanitizeAdminInvoiceLanguagesMap(settings.adminInvoiceLanguages);
   const packedAdminProfiles = (Array.isArray(settings.adminProfiles)
     ? settings.adminProfiles
     : []
@@ -331,12 +350,23 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
       if (em && resolvedProfileCur && !cleanCurrencies[em]) {
         cleanCurrencies[em] = resolvedProfileCur;
       }
+      const rawInv = adm?.invoiceLanguage;
+      const resolvedProfileInvLang =
+        rawInv === 'en' || rawInv === 'kh' || rawInv === 'kr'
+          ? rawInv
+          : em && cleanInvoiceLangs[em]
+          ? cleanInvoiceLangs[em]
+          : undefined;
+      if (em && resolvedProfileInvLang && !cleanInvoiceLangs[em]) {
+        cleanInvoiceLangs[em] = resolvedProfileInvLang;
+      }
       const nextAdm: AdminProfile = {
         id: String(adm?.id || ''),
         name: String(adm?.name || ''),
         email: String(adm?.email || ''),
         ...(adm?.isMaster ? { isMaster: true } : {}),
         ...(resolvedProfileCur ? { currency: resolvedProfileCur } : {}),
+        ...(resolvedProfileInvLang ? { invoiceLanguage: resolvedProfileInvLang } : {}),
         createdAt: String(adm?.createdAt || ''),
       };
       return nextAdm;
@@ -348,6 +378,16 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
           {
             __adminCurrencies: true,
             currencies: cleanCurrencies,
+          },
+        ]
+      : [];
+
+  const packedAdminInvoiceLanguages =
+    Object.keys(cleanInvoiceLangs).length > 0
+      ? [
+          {
+            __adminInvoiceLanguages: true,
+            languages: cleanInvoiceLangs,
           },
         ]
       : [];
@@ -372,31 +412,65 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
     categories: (Array.isArray(settings.categories) ? settings.categories : [])
       .map((x) => String(x || ''))
       .slice(0, 100),
-    accessRules: [...cleanAccess, ...packedWh, ...packedInvoicePrefs, ...packedAdminCurrencies],
+    accessRules: [
+      ...cleanAccess,
+      ...packedWh,
+      ...packedInvoicePrefs,
+      ...packedAdminCurrencies,
+      ...packedAdminInvoiceLanguages,
+    ],
     saleProfiles: (Array.isArray(settings.saleProfiles) ? settings.saleProfiles : []).slice(0, 100),
     adminProfiles: packedAdminProfiles,
   };
 }
 
-let saleProfilesQuotaCooldownUntil = 0;
+let firestoreQuotaCooldownUntil = 0;
+
+export function markFirestoreQuotaExhausted(ms = 10 * 60 * 1000): void {
+  firestoreQuotaCooldownUntil = Math.max(firestoreQuotaCooldownUntil, Date.now() + ms);
+}
+
+export function clearFirestoreQuotaExhausted(): void {
+  firestoreQuotaCooldownUntil = 0;
+}
+
+export function isFirestoreQuotaCooldownActive(): boolean {
+  return Date.now() < firestoreQuotaCooldownUntil;
+}
 
 export async function fetchLatestWorkspaceSaleProfilesFromServer(
   uid: string
 ): Promise<SaleProfile[] | null> {
-  if (Date.now() < saleProfilesQuotaCooldownUntil) {
-    return null;
-  }
-  try {
-    const snap = await getDocFromServer(doc(db, 'workspaces', uid));
-    if (!snap.exists()) return [];
-    const rawSettings = snap.data()?.settings || {};
-    return Array.isArray(rawSettings.saleProfiles) ? (rawSettings.saleProfiles as SaleProfile[]) : [];
-  } catch (err) {
-    if (isQuotaFirestoreError(err)) {
-      saleProfilesQuotaCooldownUntil = Date.now() + 60_000;
+  if (await ensureSupabaseAvailable()) {
+    const boot = await bootstrapSupabaseWorkspace({
+      ordersLimit: 20,
+      stockLogsLimit: 15,
+      includeMonitoring: false,
+    }).catch(() => null);
+    if (boot?.ok && boot.settings?.saleProfiles) {
+      return boot.settings.saleProfiles;
     }
-    return null;
   }
+  if (!isFirestoreQuotaCooldownActive() && !isSupabaseConfiguredOnServer()) {
+    try {
+      const snap = await getDocFromServer(doc(db, 'workspaces', uid));
+      if (snap.exists()) {
+        const rawSettings = snap.data()?.settings || {};
+        return Array.isArray(rawSettings.saleProfiles)
+          ? (rawSettings.saleProfiles as SaleProfile[])
+          : [];
+      }
+    } catch (err) {
+      if (isQuotaFirestoreError(err)) {
+        markFirestoreQuotaExhausted();
+      }
+    }
+  }
+  const mongoWs = await loadWorkspaceSettingsFromMongo().catch(() => ({ usedMongo: false as const }));
+  if (mongoWs.usedMongo && mongoWs.settings?.saleProfiles) {
+    return mongoWs.settings.saleProfiles;
+  }
+  return null;
 }
 
 export const ORDERS_PAGE_SIZE = 40;
@@ -527,6 +601,7 @@ function defaultSettings(email: string, displayName: string): WorkspaceSettings 
     darkMode: false,
     language: 'kh',
     invoiceLanguage: 'kr',
+    adminInvoiceLanguages: {},
     currency: 'en',
     adminCurrencies: {},
     soundEnabled: true,
@@ -633,12 +708,22 @@ export async function seedWorkspaceIfNeeded(
 
   let existingSnapData: DocumentData | undefined;
   let exists = false;
-  try {
-    const snap = await getDoc(wsRef);
-    exists = snap.exists();
-    existingSnapData = snap.exists() ? snap.data() : undefined;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, wsPath);
+  let firestoreReadQuotaBlocked = false;
+  if (isFirestoreQuotaCooldownActive()) {
+    firestoreReadQuotaBlocked = true;
+  } else {
+    try {
+      const snap = await getDoc(wsRef);
+      exists = snap.exists();
+      existingSnapData = snap.exists() ? snap.data() : undefined;
+    } catch (err) {
+      if (isQuotaFirestoreError(err)) {
+        markFirestoreQuotaExhausted();
+        firestoreReadQuotaBlocked = true;
+      } else {
+        handleFirestoreError(err, OperationType.GET, wsPath);
+      }
+    }
   }
 
   if (exists) {
@@ -650,6 +735,24 @@ export async function seedWorkspaceIfNeeded(
     return;
   }
 
+  if (firestoreReadQuotaBlocked && auth.currentUser?.uid === uid) {
+    const supaOk = await ensureSupabaseAvailable().catch(() => false);
+    if (supaOk) {
+      const boot = await bootstrapSupabaseWorkspace({
+        ordersLimit: 20,
+        stockLogsLimit: 15,
+        includeMonitoring: false,
+      }).catch(() => null);
+      if (boot?.ok && boot.settings) {
+        return;
+      }
+    }
+    const mongoWs = await loadWorkspaceSettingsFromMongo().catch(() => ({ usedMongo: false as const }));
+    if (mongoWs.usedMongo && mongoWs.settings) {
+      return;
+    }
+  }
+
   const now = new Date();
 
   const initialLicense = await registerMasterAdminLicense({
@@ -657,8 +760,6 @@ export async function seedWorkspaceIfNeeded(
     email,
     displayName,
   });
-
-  const batch = writeBatch(targetDb);
 
   const initialSettings = defaultSettings(email, displayName);
   initialSettings.adminProfiles = [
@@ -670,6 +771,21 @@ export async function seedWorkspaceIfNeeded(
       createdAt: now.toISOString(),
     },
   ];
+
+  const backendSeeded =
+    auth.currentUser?.uid === uid
+      ? await saveWorkspaceSettingsSupabase({
+          ownerEmail: email,
+          settings: initialSettings,
+          license: initialLicense,
+        }).catch(() => false)
+      : false;
+
+  if (isFirestoreQuotaCooldownActive() && backendSeeded) {
+    return;
+  }
+
+  const batch = writeBatch(targetDb);
 
   batch.set(wsRef, {
     ownerUid: uid,
@@ -683,6 +799,10 @@ export async function seedWorkspaceIfNeeded(
   try {
     await batch.commit();
   } catch (err) {
+    if (isQuotaFirestoreError(err)) {
+      markFirestoreQuotaExhausted();
+      if (backendSeeded) return;
+    }
     handleFirestoreError(err, OperationType.WRITE, wsPath);
   }
 }
@@ -1108,7 +1228,15 @@ export function subscribeToWorkspace(
   };
 
   const syncEffectiveLicenseToWorkspaceDoc = () => {
-    if (isWarehouseViewer || !rootReady || disposed || nonRetryableHalted || !vaultData?.exists) return;
+    if (
+      isWarehouseViewer ||
+      !rootReady ||
+      disposed ||
+      (!supabaseModeActive && nonRetryableHalted) ||
+      !vaultData?.exists
+    ) {
+      return;
+    }
     if (!auth.currentUser || auth.currentUser.uid !== uid) return;
     const effective = resolveEffectiveLicense();
     if (!effective) return;
@@ -1123,7 +1251,14 @@ export function subscribeToWorkspace(
     if (sig === lastSyncedVaultLicenseSig) return;
     lastSyncedVaultLicenseSig = sig;
     queueMicrotask(() => {
-      if (disposed || nonRetryableHalted || !auth.currentUser || auth.currentUser.uid !== uid) return;
+      if (
+        disposed ||
+        (!supabaseModeActive && nonRetryableHalted) ||
+        !auth.currentUser ||
+        auth.currentUser.uid !== uid
+      ) {
+        return;
+      }
       updateWorkspaceLicenseFs(uid, effective).catch(() => {
         lastSyncedVaultLicenseSig = '';
       });
@@ -1456,7 +1591,7 @@ export function subscribeToWorkspace(
 
   const activateQuotaRootFallbackIfReady = (): boolean => {
     if (disposed || !rootQuotaBlocked || rootReady) return rootReady;
-    if (!hasFallbackSettings && !(supabaseModeActive && options?.allowQuotaRootFallback)) {
+    if (!hasFallbackSettings && !hasTrustedSettings && !supabaseModeActive) {
       return false;
     }
     rootFromCache = true;
@@ -1486,13 +1621,22 @@ export function subscribeToWorkspace(
       nonRetryableHalted = true;
       clearAllRetryTimers();
       detachAllListeners();
+      if (isQuotaFirestoreError(err)) {
+        markFirestoreQuotaExhausted();
+      }
       if (key === 'root' && isQuotaFirestoreError(err)) {
         rootQuotaBlocked = true;
         activateQuotaRootFallbackIfReady();
-        if (!hasFallbackSettings && options?.allowQuotaRootFallback && initOperationalInFlight) {
+        if (supabaseModeActive) {
+          pendingRootQuotaError = null;
+          return;
+        }
+        if (initOperationalInFlight) {
           pendingRootQuotaError = wrappedErr;
           return;
         }
+      } else if (isQuotaFirestoreError(err) && (supabaseModeActive || initOperationalInFlight)) {
+        return;
       }
       syncErrorReported = true;
       callbacks.onError(wrappedErr);
@@ -1540,6 +1684,9 @@ export function subscribeToWorkspace(
           return;
         }
         rootFromCache = Boolean(snap.metadata.fromCache);
+        if (!rootFromCache) {
+          clearFirestoreQuotaExhausted();
+        }
         rootQuotaBlocked = false;
         pendingRootQuotaError = null;
         markListenerHealthy('root', !rootFromCache);
@@ -1568,8 +1715,11 @@ export function subscribeToWorkspace(
             c: currentSettings.currency,
             l: currentSettings.language,
             il: currentSettings.invoiceLanguage,
+            ail: currentSettings.adminInvoiceLanguages || {},
             ac: currentSettings.adminCurrencies || {},
-            ap: (currentSettings.adminProfiles || []).map((a) => `${a.email}:${a.name}:${a.currency || ''}`),
+            ap: (currentSettings.adminProfiles || []).map(
+              (a) => `${a.email}:${a.name}:${a.currency || ''}:${a.invoiceLanguage || ''}`
+            ),
             sp: (currentSettings.saleProfiles || []).map((s) => `${s.name}:${s.active}:${s.ownerAdminEmail || ''}`),
             wp: (currentSettings.warehouseProfiles || []).map((w) => `${w.uid}:${w.email}:${w.active}:${w.assignedAdminEmail}`),
             ar: currentSettings.accessRules.length,
@@ -2442,226 +2592,264 @@ export function subscribeToWorkspace(
         window.clearInterval(supabaseRecoveryTimer);
         supabaseRecoveryTimer = null;
       }
-      if (syncErrorReported && !rootQuotaBlocked) {
+
+      supabaseModeActive = true;
+      pendingRootQuotaError = null;
+      lastSupabaseDeltaCursor = boot.serverNow;
+      if (syncErrorReported) {
         syncErrorReported = false;
         callbacks.onRecovered?.();
       }
 
-      supabaseModeActive = true;
-      lastSupabaseDeltaCursor = boot.serverNow;
+      for (const id of boot.tombstones.orders) deletedOrderIds.add(id);
+      for (const id of boot.tombstones.stockLogs) deletedStockLogIds.add(id);
+      for (const id of boot.tombstones.products) deletedProductIds.add(id);
+      for (const id of boot.tombstones.staff) deletedStaffIds.add(id);
+      for (const id of boot.tombstones.priceRecords) deletedPriceIds.add(id);
+      for (const id of boot.tombstones.problemCustomers) deletedProblemIds.add(id);
 
-    for (const id of boot.tombstones.orders) deletedOrderIds.add(id);
-    for (const id of boot.tombstones.stockLogs) deletedStockLogIds.add(id);
-    for (const id of boot.tombstones.products) deletedProductIds.add(id);
-    for (const id of boot.tombstones.staff) deletedStaffIds.add(id);
-    for (const id of boot.tombstones.priceRecords) deletedPriceIds.add(id);
-    for (const id of boot.tombstones.problemCustomers) deletedProblemIds.add(id);
+      products = boot.products;
+      liveOrders = boot.orders;
+      staff = boot.staff;
+      priceRecords = boot.priceRecords;
+      liveStockLogs = boot.stockLogs;
+      problemCustomers = boot.problemCustomers;
+      hasMoreOrders = boot.hasMoreOrders;
+      hasMoreStockLogs = boot.hasMoreStockLogs;
 
-    products = boot.products;
-    liveOrders = boot.orders;
-    staff = boot.staff;
-    priceRecords = boot.priceRecords;
-    liveStockLogs = boot.stockLogs;
-    problemCustomers = boot.problemCustomers;
-    hasMoreOrders = boot.hasMoreOrders;
-    hasMoreStockLogs = boot.hasMoreStockLogs;
+      // One-time seamless Firestore -> Supabase backfill if Supabase workspace is empty
+      const supaIsEmpty =
+        products.length === 0 &&
+        liveOrders.length === 0 &&
+        staff.length === 0 &&
+        priceRecords.length === 0 &&
+        liveStockLogs.length === 0 &&
+        problemCustomers.length === 0;
+      const backfillKey = `drpos_supa_backfilled_v1_${uid}`;
+      const alreadyBackfilled =
+        typeof window !== 'undefined' && window.localStorage.getItem(backfillKey) === '1';
 
-    // One-time seamless Firestore -> Supabase backfill if Supabase workspace is empty
-    const supaIsEmpty =
-      products.length === 0 &&
-      liveOrders.length === 0 &&
-      staff.length === 0 &&
-      priceRecords.length === 0 &&
-      liveStockLogs.length === 0 &&
-      problemCustomers.length === 0;
-    const backfillKey = `drpos_supa_backfilled_v1_${uid}`;
-    const alreadyBackfilled =
-      typeof window !== 'undefined' && window.localStorage.getItem(backfillKey) === '1';
+      if (
+        supaIsEmpty &&
+        !alreadyBackfilled &&
+        !isWarehouseViewer &&
+        !nonRetryableHalted &&
+        !isFirestoreQuotaCooldownActive()
+      ) {
+        try {
+          const [pSnap, oSnap, sSnap, prSnap, stkSnap, pcSnap] = await Promise.all([
+            getDocs(query(collection(db, 'workspaces', uid, 'products'), where('ownerUid', '==', uid))),
+            getDocs(query(collection(db, 'workspaces', uid, 'orders'), where('ownerUid', '==', uid), limit(250))),
+            getDocs(query(collection(db, 'workspaces', uid, 'staff'), where('ownerUid', '==', uid))),
+            getDocs(query(collection(db, 'workspaces', uid, 'priceRecords'), where('ownerUid', '==', uid))),
+            getDocs(query(collection(db, 'workspaces', uid, 'stockLogs'), where('ownerUid', '==', uid), limit(150))),
+            getDocs(query(collection(db, 'workspaces', uid, 'problemCustomers'), where('ownerUid', '==', uid))),
+          ]);
+          if (!disposed) {
+            const fsProducts = pSnap.docs.map((d) => stripProduct(d.data())).filter((p) => !deletedProductIds.has(p.id));
+            const fsOrders = oSnap.docs.map((d) => stripOrder(d.data())).filter((o) => !deletedOrderIds.has(o.id));
+            const fsStaff = sSnap.docs.map((d) => stripStaff(d.data())).filter((s) => !deletedStaffIds.has(s.id));
+            const fsPrices = prSnap.docs.map((d) => stripPriceRecord(d.data())).filter((p) => !deletedPriceIds.has(p.id));
+            const fsLogs = stkSnap.docs.map((d) => stripStockLog(d.data())).filter((l) => !deletedStockLogIds.has(l.id));
+            const fsProblems = pcSnap.docs.map((d) => stripProblemCustomer(d.data())).filter((c) => !deletedProblemIds.has(c.id));
 
-    if (supaIsEmpty && !alreadyBackfilled && !isWarehouseViewer && !nonRetryableHalted) {
-      try {
-        const [pSnap, oSnap, sSnap, prSnap, stkSnap, pcSnap] = await Promise.all([
-          getDocs(query(collection(db, 'workspaces', uid, 'products'), where('ownerUid', '==', uid))),
-          getDocs(query(collection(db, 'workspaces', uid, 'orders'), where('ownerUid', '==', uid), limit(250))),
-          getDocs(query(collection(db, 'workspaces', uid, 'staff'), where('ownerUid', '==', uid))),
-          getDocs(query(collection(db, 'workspaces', uid, 'priceRecords'), where('ownerUid', '==', uid))),
-          getDocs(query(collection(db, 'workspaces', uid, 'stockLogs'), where('ownerUid', '==', uid), limit(150))),
-          getDocs(query(collection(db, 'workspaces', uid, 'problemCustomers'), where('ownerUid', '==', uid))),
+            if (
+              fsProducts.length > 0 ||
+              fsOrders.length > 0 ||
+              fsStaff.length > 0 ||
+              fsPrices.length > 0 ||
+              fsLogs.length > 0 ||
+              fsProblems.length > 0
+            ) {
+              products = fsProducts;
+              liveOrders = fsOrders.slice(0, ORDERS_PAGE_SIZE);
+              olderOrders = fsOrders.slice(ORDERS_PAGE_SIZE);
+              staff = fsStaff;
+              priceRecords = fsPrices;
+              liveStockLogs = fsLogs.slice(0, STOCK_LOGS_PAGE_SIZE);
+              olderStockLogs = fsLogs.slice(STOCK_LOGS_PAGE_SIZE);
+              problemCustomers = fsProblems;
+              hasMoreOrders = fsOrders.length >= ORDERS_PAGE_SIZE;
+              hasMoreStockLogs = fsLogs.length >= STOCK_LOGS_PAGE_SIZE;
+
+              void backfillWorkspaceToSupabaseOnce(uid, {
+                products: fsProducts,
+                orders: fsOrders,
+                staff: fsStaff,
+                priceRecords: fsPrices,
+                stockLogs: fsLogs,
+                problemCustomers: fsProblems,
+              });
+            } else if (typeof window !== 'undefined') {
+              window.localStorage.setItem(backfillKey, '1');
+            }
+          }
+        } catch {
+          // Non-fatal: proceed with empty Supabase workspace if Firestore quota is already exhausted
+        }
+      }
+
+      if (liveOrders.length === 0 && !isWarehouseViewer) {
+        const [mongoOrd, mongoStk] = await Promise.all([
+          queryMoreOrdersFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: ORDERS_PAGE_SIZE }),
+          liveStockLogs.length === 0
+            ? queryMoreStockLogsFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: STOCK_LOGS_PAGE_SIZE })
+            : Promise.resolve({ usedMongo: false, stockLogs: [] as StockLogEntry[], hasMore: false, nextCursor: '' }),
         ]);
-        if (!disposed) {
-          const fsProducts = pSnap.docs.map((d) => stripProduct(d.data())).filter((p) => !deletedProductIds.has(p.id));
-          const fsOrders = oSnap.docs.map((d) => stripOrder(d.data())).filter((o) => !deletedOrderIds.has(o.id));
-          const fsStaff = sSnap.docs.map((d) => stripStaff(d.data())).filter((s) => !deletedStaffIds.has(s.id));
-          const fsPrices = prSnap.docs.map((d) => stripPriceRecord(d.data())).filter((p) => !deletedPriceIds.has(p.id));
-          const fsLogs = stkSnap.docs.map((d) => stripStockLog(d.data())).filter((l) => !deletedStockLogIds.has(l.id));
-          const fsProblems = pcSnap.docs.map((d) => stripProblemCustomer(d.data())).filter((c) => !deletedProblemIds.has(c.id));
-
-          if (
-            fsProducts.length > 0 ||
-            fsOrders.length > 0 ||
-            fsStaff.length > 0 ||
-            fsPrices.length > 0 ||
-            fsLogs.length > 0 ||
-            fsProblems.length > 0
-          ) {
-            products = fsProducts;
-            liveOrders = fsOrders.slice(0, ORDERS_PAGE_SIZE);
-            olderOrders = fsOrders.slice(ORDERS_PAGE_SIZE);
-            staff = fsStaff;
-            priceRecords = fsPrices;
-            liveStockLogs = fsLogs.slice(0, STOCK_LOGS_PAGE_SIZE);
-            olderStockLogs = fsLogs.slice(STOCK_LOGS_PAGE_SIZE);
-            problemCustomers = fsProblems;
-            hasMoreOrders = fsOrders.length >= ORDERS_PAGE_SIZE;
-            hasMoreStockLogs = fsLogs.length >= STOCK_LOGS_PAGE_SIZE;
-
-            void backfillWorkspaceToSupabaseOnce(uid, {
-              products: fsProducts,
-              orders: fsOrders,
-              staff: fsStaff,
-              priceRecords: fsPrices,
-              stockLogs: fsLogs,
-              problemCustomers: fsProblems,
-            });
-          } else if (typeof window !== 'undefined') {
-            window.localStorage.setItem(backfillKey, '1');
+        if (!disposed && mongoOrd.usedMongo) {
+          if (mongoOrd.orders.length > 0) {
+            liveOrders = mongoOrd.orders;
+            hasMoreOrders = mongoOrd.hasMore;
+          }
+          if (mongoStk.usedMongo && mongoStk.stockLogs.length > 0 && liveStockLogs.length === 0) {
+            liveStockLogs = mongoStk.stockLogs;
+            hasMoreStockLogs = mongoStk.hasMore;
           }
         }
-      } catch {
-        // Non-fatal: proceed with empty Supabase workspace if Firestore quota is already exhausted
       }
-    }
 
-    if (liveOrders.length === 0 && !isWarehouseViewer) {
-      const [mongoOrd, mongoStk] = await Promise.all([
-        queryMoreOrdersFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: ORDERS_PAGE_SIZE }),
-        liveStockLogs.length === 0
-          ? queryMoreStockLogsFromMongo({ cursorCreatedAt: '', excludeIds: [], limit: STOCK_LOGS_PAGE_SIZE })
-          : Promise.resolve({ usedMongo: false, stockLogs: [] as StockLogEntry[], hasMore: false, nextCursor: '' }),
-      ]);
-      if (!disposed && mongoOrd.usedMongo) {
-        if (mongoOrd.orders.length > 0) {
-          liveOrders = mongoOrd.orders;
-          hasMoreOrders = mongoOrd.hasMore;
-        }
-        if (mongoStk.usedMongo && mongoStk.stockLogs.length > 0 && liveStockLogs.length === 0) {
-          liveStockLogs = mongoStk.stockLogs;
-          hasMoreStockLogs = mongoStk.hasMore;
-        }
+      for (const o of [...liveOrders, ...olderOrders]) {
+        if (o?.id) knownOrderIds.add(o.id);
       }
-    }
 
-    for (const o of [...liveOrders, ...olderOrders]) {
-      if (o?.id) knownOrderIds.add(o.id);
-    }
-
-    if (!isWarehouseViewer) {
-      if (boot.settings) {
-        if (!hasTrustedSettings || rootFromCache || rootQuotaBlocked) {
-          currentSettings = {
-            ...defaultSettings(currentEmail, displayName),
-            ...boot.settings,
-          };
-          hasTrustedSettings = true;
-        }
-      } else if (!hasTrustedSettings) {
-        const mongoWs = await loadWorkspaceSettingsFromMongo().catch(() => ({ usedMongo: false as const }));
-        if (!disposed && mongoWs.usedMongo) {
-          if (mongoWs.settings) {
+      if (!isWarehouseViewer) {
+        if (boot.settings) {
+          if (!hasTrustedSettings || rootFromCache || rootQuotaBlocked) {
             currentSettings = {
               ...defaultSettings(currentEmail, displayName),
-              ...mongoWs.settings,
+              ...boot.settings,
             };
             hasTrustedSettings = true;
           }
-          if (!docLicense && mongoWs.license) {
-            docLicense = mongoWs.license;
+        } else if (!hasTrustedSettings) {
+          const mongoWs = await loadWorkspaceSettingsFromMongo().catch(() => ({ usedMongo: false as const }));
+          if (!disposed && mongoWs.usedMongo) {
+            if (mongoWs.settings) {
+              currentSettings = {
+                ...defaultSettings(currentEmail, displayName),
+                ...mongoWs.settings,
+              };
+              hasTrustedSettings = true;
+            }
+            if (!docLicense && mongoWs.license) {
+              docLicense = mongoWs.license;
+            }
           }
         }
-      }
-      if (!boot.settings && hasFallbackSettings && !disposed) {
-        const effLic = resolveEffectiveLicense();
-        void saveWorkspaceSettingsSupabase({
-          ownerEmail: currentEmail,
-          settings: currentSettings,
-          ...(effLic ? { license: effLic } : {}),
-        }).catch(() => {});
-      }
-      if (Array.isArray(boot.vaultSubAdmins) && boot.vaultSubAdmins.length > 0) {
-        currentSettings = mergeAdminProfilesNonDestructive(currentSettings, boot.vaultSubAdmins);
-        if (boot.vaultSubAdmins.length > 1) {
+        if (!boot.settings && hasFallbackSettings && !disposed) {
+          const effLic = resolveEffectiveLicense();
+          void saveWorkspaceSettingsSupabase({
+            ownerEmail: currentEmail,
+            settings: currentSettings,
+            ...(effLic ? { license: effLic } : {}),
+          }).catch(() => {});
+        }
+        if (Array.isArray(boot.vaultSubAdmins) && boot.vaultSubAdmins.length > 0) {
+          currentSettings = mergeAdminProfilesNonDestructive(currentSettings, boot.vaultSubAdmins);
+          if (boot.vaultSubAdmins.length > 1) {
+            hasTrustedSettings = true;
+          }
+        }
+        if (boot.license && !docLicense) {
+          docLicense = boot.license;
+        }
+        if (!hasTrustedSettings) {
           hasTrustedSettings = true;
         }
       }
-      if (boot.license && !docLicense) {
-        docLicense = boot.license;
+
+      initialProductsLoaded = true;
+      initialOrdersLoaded = true;
+      initialStaffLoaded = true;
+      initialPricesLoaded = true;
+      initialStockLogsLoaded = true;
+      initialProblemsLoaded = true;
+      productsDirty = true;
+      ordersDirty = true;
+      staffDirty = true;
+      pricesDirty = true;
+      stockLogsDirty = true;
+      problemsDirty = true;
+
+      activateQuotaRootFallbackIfReady();
+      emit();
+      if (!isWarehouseViewer) {
+        triggerMongoBackfillIfReady();
       }
-    }
 
-    initialProductsLoaded = true;
-    initialOrdersLoaded = true;
-    initialStaffLoaded = true;
-    initialPricesLoaded = true;
-    initialStockLogsLoaded = true;
-    initialProblemsLoaded = true;
-    productsDirty = true;
-    ordersDirty = true;
-    staffDirty = true;
-    pricesDirty = true;
-    stockLogsDirty = true;
-    problemsDirty = true;
+      supabaseRealtimeUnsub();
+      const rawBroadcastUnsub = subscribeToSupabaseRealtimeBroadcast(boot.realtimeTopic, (ev) => {
+        if (disposed || !supabaseModeActive) return;
+        const hasInlinePayload = Boolean(
+          ev.order ||
+            ev.product ||
+            ev.stockLog ||
+            ev.staff ||
+            ev.priceRecord ||
+            ev.problemCustomer ||
+            ev.settings ||
+            ev.license ||
+            ev.updatedProducts?.length ||
+            ev.deletedOrderIds?.length ||
+            ev.deletedProductIds?.length ||
+            ev.deletedStaffIds?.length ||
+            ev.deletedPriceIds?.length ||
+            ev.deletedProblemIds?.length
+        );
+        if (hasInlinePayload) {
+          applyLocalSupabaseDelta(ev);
+        } else if (ev.kind !== 'presence' && ev.kind !== 'activity') {
+          scheduleSupabaseDeltaCheck();
+        }
+      });
 
-    activateQuotaRootFallbackIfReady();
-    emit();
-    if (!isWarehouseViewer) {
-      triggerMongoBackfillIfReady();
-    }
-
-    supabaseRealtimeUnsub = subscribeToSupabaseRealtimeBroadcast(boot.realtimeTopic, (ev) => {
-      if (disposed || !supabaseModeActive) return;
-      const hasInlinePayload = Boolean(
-        ev.order ||
-          ev.product ||
-          ev.stockLog ||
-          ev.staff ||
-          ev.priceRecord ||
-          ev.problemCustomer ||
-          ev.settings ||
-          ev.license ||
-          ev.updatedProducts?.length ||
-          ev.deletedOrderIds?.length ||
-          ev.deletedProductIds?.length ||
-          ev.deletedStaffIds?.length ||
-          ev.deletedPriceIds?.length ||
-          ev.deletedProblemIds?.length
-      );
-      if (hasInlinePayload) {
-        applyLocalSupabaseDelta(ev);
-      } else if (
-        ev.kind !== 'presence' &&
-        ev.kind !== 'activity'
-      ) {
-        scheduleSupabaseDeltaCheck();
-      }
-    });
-
-      if (typeof window !== 'undefined') {
-        const pollIntervalMs = hasRealtimeClientConfig() ? 22_000 : 4_500;
-        supabasePollTimer = window.setInterval(() => {
+      const scheduleNextSupaPoll = () => {
+        if (disposed || !supabaseModeActive || typeof window === 'undefined') return;
+        if (supabasePollTimer !== null) {
+          window.clearTimeout(supabasePollTimer);
+          supabasePollTimer = null;
+        }
+        const pollMs = isSupabaseRealtimeSubscribed() ? 15_000 : 2_800;
+        supabasePollTimer = window.setTimeout(() => {
+          supabasePollTimer = null;
           if (disposed || !supabaseModeActive) return;
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-          void runSupabaseDeltaCheck();
-        }, pollIntervalMs);
-      }
+          if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+            void runSupabaseDeltaCheck();
+          }
+          scheduleNextSupaPoll();
+        }, pollMs);
+      };
+
+      const unsubRealtimeStatus = subscribeRealtimeStatusChange(() => {
+        if (!disposed && supabaseModeActive) {
+          scheduleNextSupaPoll();
+        }
+      });
+
+      supabaseRealtimeUnsub = () => {
+        rawBroadcastUnsub();
+        unsubRealtimeStatus();
+      };
+
+      scheduleNextSupaPoll();
     } finally {
       initOperationalInFlight = false;
-      if (pendingRootQuotaError && !disposed) {
+      if (emitQueued && rootReady && !disposed) {
+        if (emitTimerId !== null && typeof window !== 'undefined') {
+          window.clearTimeout(emitTimerId);
+          emitTimerId = null;
+        }
+        flushEmit();
+      }
+      if (pendingRootQuotaError && !disposed && !supabaseModeActive && !rootReady) {
         const errToReport = pendingRootQuotaError;
         pendingRootQuotaError = null;
         if (!syncErrorReported) {
           syncErrorReported = true;
           callbacks.onError(errToReport);
         }
+      } else {
+        pendingRootQuotaError = null;
       }
     }
   };
@@ -3353,11 +3541,16 @@ export function subscribeToWorkspace(
   let retryProbeInFlight = false;
   const retryListeners = () => {
     if (disposed || retryProbeInFlight) return;
+    clearFirestoreQuotaExhausted();
     if (supabaseModeActive) {
       void runSupabaseDeltaCheck();
-    } else {
-      void initOperationalBackend(true);
+      if (syncErrorReported) {
+        syncErrorReported = false;
+        callbacks.onRecovered?.();
+      }
+      return;
     }
+    void initOperationalBackend(true);
     if (!nonRetryableHalted) {
       syncErrorReported = false;
       clearAllRetryTimers();
@@ -3384,6 +3577,7 @@ export function subscribeToWorkspace(
       })
       .catch((err) => {
         if (disposed) return;
+        if (supabaseModeActive) return;
         let wrappedErr: Error;
         try {
           handleFirestoreError(err, OperationType.GET, wsPath);
@@ -3394,6 +3588,9 @@ export function subscribeToWorkspace(
         if (isNonRetryableFirestoreError(err)) {
           nonRetryableHalted = true;
           syncErrorReported = true;
+          if (isQuotaFirestoreError(err)) {
+            markFirestoreQuotaExhausted();
+          }
         }
         callbacks.onError(wrappedErr);
       })
@@ -3419,7 +3616,7 @@ export function subscribeToWorkspace(
           mongoPollTimer = null;
         }
         if (supabasePollTimer !== null) {
-          window.clearInterval(supabasePollTimer);
+          window.clearTimeout(supabasePollTimer);
           supabasePollTimer = null;
         }
         if (supabaseRecoveryTimer !== null) {
@@ -4582,10 +4779,8 @@ export async function updateSettingsFs(
     darkMode: Boolean(rawMerged.darkMode),
     language:
       rawMerged.language === 'en' || rawMerged.language === 'kr' ? rawMerged.language : 'kh',
-    invoiceLanguage:
-      rawMerged.invoiceLanguage === 'en' || rawMerged.invoiceLanguage === 'kh'
-        ? rawMerged.invoiceLanguage
-        : 'kr',
+    invoiceLanguage: normalizeInvoiceLanguageCode(rawMerged.invoiceLanguage, 'kr'),
+    adminInvoiceLanguages: sanitizeAdminInvoiceLanguagesMap(rawMerged.adminInvoiceLanguages),
     currency:
       rawMerged.currency === 'kh' || rawMerged.currency === 'kr' ? rawMerged.currency : 'en',
     adminCurrencies: sanitizeAdminCurrenciesMap(rawMerged.adminCurrencies),
@@ -4636,14 +4831,19 @@ export async function updateSettingsFs(
     settings: merged,
   }).catch(() => false);
 
+  if (backendSaved && isFirestoreQuotaCooldownActive()) {
+    return;
+  }
+
   try {
     await updateDoc(doc(db, 'workspaces', uid), {
       settings: packSettingsForFirestore(merged),
       serverUpdatedAt: serverTimestamp(),
     });
   } catch (err) {
-    if (backendSaved && isQuotaFirestoreError(err)) {
-      return;
+    if (isQuotaFirestoreError(err)) {
+      markFirestoreQuotaExhausted();
+      if (backendSaved) return;
     }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -4661,6 +4861,50 @@ export async function updateSalePreferencesFs(
   if (!targetSaleKey) {
     return {};
   }
+
+  const ownerEmail = (auth.currentUser.email || '').trim().toLowerCase();
+  const supaRes = await saveSalePreferencesSupabase({
+    ownerEmail,
+    saleName,
+    preferences: patch,
+  }).catch(() => ({ ok: false as const }));
+  if (supaRes.ok) {
+    return supaRes.preferences || {};
+  }
+
+  if (isFirestoreQuotaCooldownActive() || isSupabaseConfiguredOnServer()) {
+    const mongoWs = await loadWorkspaceSettingsFromMongo().catch(() => ({ usedMongo: false as const }));
+    if (mongoWs.usedMongo && mongoWs.settings) {
+      const profiles = Array.isArray(mongoWs.settings.saleProfiles) ? mongoWs.settings.saleProfiles : [];
+      const matching = profiles.filter((sp) => normalizeSaleKey(sp?.name || '') === targetSaleKey);
+      let prevPrefs: SaleUserPreferences = {};
+      for (const mp of matching) {
+        if (mp.preferences) prevPrefs = mp.preferences;
+      }
+      const nextPrefs: SaleUserPreferences = {
+        ...(typeof patch.darkMode === 'boolean' ? { darkMode: patch.darkMode } : typeof prevPrefs.darkMode === 'boolean' ? { darkMode: prevPrefs.darkMode } : {}),
+        ...(typeof patch.soundEnabled === 'boolean' ? { soundEnabled: patch.soundEnabled } : typeof prevPrefs.soundEnabled === 'boolean' ? { soundEnabled: prevPrefs.soundEnabled } : {}),
+        ...(patch.language === 'kh' || patch.language === 'en' || patch.language === 'kr'
+          ? { language: patch.language }
+          : prevPrefs.language === 'kh' || prevPrefs.language === 'en' || prevPrefs.language === 'kr'
+            ? { language: prevPrefs.language }
+            : {}),
+        updatedAt: new Date().toISOString().slice(0, 64),
+      };
+      if (matching.length > 0) {
+        const nextProfiles = profiles.map((sp) =>
+          normalizeSaleKey(sp?.name || '') === targetSaleKey ? { ...sp, preferences: nextPrefs } : sp
+        );
+        await saveWorkspaceSettingsToMongo(ownerEmail, {
+          ...mongoWs.settings,
+          saleProfiles: nextProfiles,
+        }).catch(() => false);
+      }
+      return nextPrefs;
+    }
+    return {};
+  }
+
   const path = `workspaces/${uid}`;
   const wsRef = doc(db, 'workspaces', uid);
 
@@ -4746,6 +4990,10 @@ export async function updateSalePreferencesFs(
       return nextPrefs;
     });
   } catch (err) {
+    if (isQuotaFirestoreError(err)) {
+      markFirestoreQuotaExhausted();
+      return {};
+    }
     handleFirestoreError(err, OperationType.UPDATE, path);
     return {};
   }
@@ -4770,6 +5018,10 @@ export async function updateWorkspaceLicenseFs(
     license: cleanLicense,
   }).catch(() => false);
 
+  if (backendSaved && isFirestoreQuotaCooldownActive()) {
+    return;
+  }
+
   try {
     await updateDoc(doc(db, 'workspaces', uid), {
       license: cleanLicense,
@@ -4777,7 +5029,10 @@ export async function updateWorkspaceLicenseFs(
     });
   } catch (err) {
     if (!auth.currentUser || auth.currentUser.uid !== uid) return;
-    if (backendSaved && isQuotaFirestoreError(err)) return;
+    if (isQuotaFirestoreError(err)) {
+      markFirestoreQuotaExhausted();
+      if (backendSaved) return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
@@ -5237,23 +5492,46 @@ export function subscribeToSalePresence(
     deltaCursor = boot.serverNow;
     applySupabasePresenceList(boot.salePresence || [], false);
 
-    supaRealtimeUnsub = subscribeToSupabaseRealtimeBroadcast(boot.realtimeTopic, (ev) => {
+    const rawRealtimeUnsub = subscribeToSupabaseRealtimeBroadcast(boot.realtimeTopic, (ev) => {
       if (disposed) return;
       if (ev.kind === 'presence') {
         void fetchSupaPresenceDelta();
       }
     });
 
+    const scheduleNextPresencePoll = () => {
+      if (disposed || typeof window === 'undefined') return;
+      if (supaPollTimer !== null) {
+        window.clearTimeout(supaPollTimer);
+        supaPollTimer = null;
+      }
+      const intervalMs = isSupabaseRealtimeSubscribed() ? 15_000 : 3_200;
+      supaPollTimer = window.setTimeout(() => {
+        supaPollTimer = null;
+        if (disposed) return;
+        if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+          void fetchSupaPresenceDelta();
+        }
+        scheduleNextPresencePoll();
+      }, intervalMs);
+    };
+
+    const unsubRealtimeStatus = subscribeRealtimeStatusChange(() => {
+      if (!disposed) scheduleNextPresencePoll();
+    });
+
+    supaRealtimeUnsub = () => {
+      rawRealtimeUnsub();
+      unsubRealtimeStatus();
+    };
+
     if (typeof window !== 'undefined') {
+      window.addEventListener('online', onVisible);
+      window.addEventListener('focus', onVisible);
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', onVisible);
       }
-      const intervalMs = hasRealtimeClientConfig() ? 20_000 : 10_000;
-      supaPollTimer = window.setInterval(() => {
-        if (disposed) return;
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-        void fetchSupaPresenceDelta();
-      }, intervalMs);
+      scheduleNextPresencePoll();
     }
   })();
 
@@ -5262,11 +5540,13 @@ export function subscribeToSalePresence(
     unsub();
     supaRealtimeUnsub();
     if (typeof window !== 'undefined') {
+      window.removeEventListener('online', onVisible);
+      window.removeEventListener('focus', onVisible);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisible);
       }
       if (supaPollTimer !== null) {
-        window.clearInterval(supaPollTimer);
+        window.clearTimeout(supaPollTimer);
         supaPollTimer = null;
       }
     }
@@ -5490,23 +5770,46 @@ export function subscribeToSaleActivityLogs(
     }
     emitSupabaseActivity();
 
-    supaRealtimeUnsub = subscribeToSupabaseRealtimeBroadcast(boot.realtimeTopic, (ev) => {
+    const rawRealtimeUnsub = subscribeToSupabaseRealtimeBroadcast(boot.realtimeTopic, (ev) => {
       if (disposed) return;
       if (ev.kind === 'activity') {
         void fetchSupaActivityDelta();
       }
     });
 
+    const scheduleNextActivityPoll = () => {
+      if (disposed || typeof window === 'undefined') return;
+      if (supaPollTimer !== null) {
+        window.clearTimeout(supaPollTimer);
+        supaPollTimer = null;
+      }
+      const intervalMs = isSupabaseRealtimeSubscribed() ? 15_000 : 3_500;
+      supaPollTimer = window.setTimeout(() => {
+        supaPollTimer = null;
+        if (disposed) return;
+        if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+          void fetchSupaActivityDelta();
+        }
+        scheduleNextActivityPoll();
+      }, intervalMs);
+    };
+
+    const unsubRealtimeStatus = subscribeRealtimeStatusChange(() => {
+      if (!disposed) scheduleNextActivityPoll();
+    });
+
+    supaRealtimeUnsub = () => {
+      rawRealtimeUnsub();
+      unsubRealtimeStatus();
+    };
+
     if (typeof window !== 'undefined') {
+      window.addEventListener('online', onVisible);
+      window.addEventListener('focus', onVisible);
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', onVisible);
       }
-      const intervalMs = hasRealtimeClientConfig() ? 22_000 : 12_000;
-      supaPollTimer = window.setInterval(() => {
-        if (disposed) return;
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-        void fetchSupaActivityDelta();
-      }, intervalMs);
+      scheduleNextActivityPoll();
     }
   })();
 
@@ -5515,11 +5818,13 @@ export function subscribeToSaleActivityLogs(
     unsub();
     supaRealtimeUnsub();
     if (typeof window !== 'undefined') {
+      window.removeEventListener('online', onVisible);
+      window.removeEventListener('focus', onVisible);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisible);
       }
       if (supaPollTimer !== null) {
-        window.clearInterval(supaPollTimer);
+        window.clearTimeout(supaPollTimer);
         supaPollTimer = null;
       }
     }

@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { AdminProfile, WarehouseManagerProfile, WorkspaceLicense } from '../src/types.js';
-import { verifyFirebaseIdToken } from './mongoPartition.js';
+import { getMongoDb, verifyFirebaseIdToken } from './mongoPartition.js';
 import {
   deleteMasterCredentialByEmail,
   getAllDecryptedMasterPasswordsMap,
@@ -473,6 +473,7 @@ interface LoadedVault {
   state: DeveloperVaultState;
   exists: boolean;
   updateTime?: string;
+  fromFirestore?: boolean;
 }
 
 // Local in-memory / optional fallback state (e.g. if offline during unit check)
@@ -555,13 +556,134 @@ export function mergeVaultStates(
 }
 
 const VAULT_READ_CACHE_TTL_MS = 15_000;
-const VAULT_QUOTA_COOLDOWN_MS = 60_000;
+const VAULT_QUOTA_COOLDOWN_MS = 120_000;
+const VAULT_MONGO_COLLECTION = 'drpos_system_config';
+const VAULT_MONGO_DOC_ID = 'developer_vault_v1';
 let cachedVaultSnapshot: { loaded: LoadedVault; fetchedAt: number } | null = null;
 let inflightVaultFetch: Promise<LoadedVault | null> | null = null;
 let firestoreQuotaCooldownUntil = 0;
 
 function invalidateVaultReadCache(): void {
   cachedVaultSnapshot = null;
+}
+
+function sanitizeMongoVaultDoc(raw: unknown): DeveloperVaultState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<DeveloperVaultState>;
+  const masterAdmins: Record<string, MasterAdminLicenseRecord> = {};
+  for (const [k, rec] of Object.entries(obj.masterAdmins || {})) {
+    if (!rec || typeof rec !== 'object') continue;
+    const email = normalizeEmail(rec.email || k);
+    if (!email) continue;
+    masterAdmins[email] = {
+      email,
+      ...(rec.uid ? { uid: String(rec.uid) } : {}),
+      displayName: String(rec.displayName || email.split('@')[0] || 'Admin'),
+      trialStartedAt: String(rec.trialStartedAt || ''),
+      expireAt: String(rec.expireAt || ''),
+      planType: rec.planType === 'paid' ? 'paid' : 'trial',
+      developerUpdatedAt: String(rec.developerUpdatedAt || ''),
+    };
+  }
+  const subAdminEmails: Record<string, SubAdminRegistryRecord> = {};
+  for (const [k, rec] of Object.entries(obj.subAdminEmails || {})) {
+    if (!rec || typeof rec !== 'object') continue;
+    const email = normalizeEmail(rec.email || k);
+    const masterEmail = normalizeEmail(rec.masterEmail);
+    if (!email || !masterEmail) continue;
+    subAdminEmails[email] = {
+      email,
+      masterEmail,
+      name: String(rec.name || email.split('@')[0] || 'Admin'),
+      createdAt: String(rec.createdAt || ''),
+    };
+  }
+  const warehouseEmails: Record<string, WarehouseRegistryRecord> = {};
+  for (const [k, rec] of Object.entries(obj.warehouseEmails || {})) {
+    if (!rec || typeof rec !== 'object') continue;
+    const email = normalizeEmail(rec.email || k);
+    const masterEmail = normalizeEmail(rec.masterEmail);
+    const uid = String(rec.uid || '').trim();
+    const masterUid = String(rec.masterUid || '').trim();
+    if (!email || !masterEmail || !uid || !masterUid) continue;
+    warehouseEmails[email] = {
+      uid,
+      email,
+      masterEmail,
+      masterUid,
+      name: String(rec.name || email.split('@')[0] || 'Warehouse'),
+      assignedAdminEmail: normalizeEmail(rec.assignedAdminEmail || masterEmail) || masterEmail,
+      active: rec.active !== false,
+      createdAt: String(rec.createdAt || ''),
+    };
+  }
+  const otpChallenges = pruneOtpChallenges(obj.otpChallenges);
+  return {
+    telegramUrl: normalizeTelegramUrl(obj.telegramUrl || DEFAULT_TELEGRAM_URL),
+    masterAdmins,
+    subAdminEmails,
+    warehouseEmails,
+    otpChallenges,
+    updatedAt: String(obj.updatedAt || ''),
+  };
+}
+
+async function readVaultFromMongo(): Promise<DeveloperVaultState | null> {
+  try {
+    const mongoDb = await getMongoDb();
+    if (!mongoDb) return null;
+    const doc = await mongoDb.collection(VAULT_MONGO_COLLECTION).findOne({ _id: VAULT_MONGO_DOC_ID as never });
+    if (!doc) return null;
+    const state = sanitizeMongoVaultDoc((doc as { state?: unknown }).state ?? doc);
+    if (state) {
+      memoryFallbackVault = memoryFallbackVault ? mergeVaultStates(memoryFallbackVault, state) : state;
+      return memoryFallbackVault;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveVaultToMongo(state: DeveloperVaultState): Promise<boolean> {
+  try {
+    const mongoDb = await getMongoDb();
+    if (!mongoDb) return false;
+    const clean = {
+      telegramUrl: normalizeTelegramUrl(state.telegramUrl),
+      masterAdmins: state.masterAdmins || {},
+      subAdminEmails: state.subAdminEmails || {},
+      warehouseEmails: state.warehouseEmails || {},
+      otpChallenges: pruneOtpChallenges(state.otpChallenges),
+      updatedAt: state.updatedAt || new Date().toISOString(),
+    };
+    await mongoDb.collection(VAULT_MONGO_COLLECTION).updateOne(
+      { _id: VAULT_MONGO_DOC_ID as never },
+      {
+        $set: {
+          state: clean,
+          updatedAt: clean.updatedAt,
+          syncedAt: new Date().toISOString(),
+        },
+      },
+      { upsert: true }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function loadFallbackVaultState(): Promise<LoadedVault | null> {
+  const mongoState = await readVaultFromMongo();
+  const resolved = mongoState || memoryFallbackVault;
+  if (resolved) {
+    memoryFallbackVault = resolved;
+    const loaded: LoadedVault = { state: resolved, exists: true, fromFirestore: false };
+    cachedVaultSnapshot = { loaded, fetchedAt: Date.now() };
+    return loaded;
+  }
+  return null;
 }
 
 async function fetchVaultFromFirestore(options?: { bypassCache?: boolean }): Promise<LoadedVault | null> {
@@ -572,12 +694,14 @@ async function fetchVaultFromFirestore(options?: { bypassCache?: boolean }): Pro
     if (cachedVaultSnapshot && now - cachedVaultSnapshot.fetchedAt < VAULT_READ_CACHE_TTL_MS) {
       return cachedVaultSnapshot.loaded;
     }
-    if (now < firestoreQuotaCooldownUntil && memoryFallbackVault) {
-      return { state: memoryFallbackVault, exists: true };
+    if (now < firestoreQuotaCooldownUntil) {
+      return loadFallbackVaultState();
     }
     if (inflightVaultFetch) {
       return inflightVaultFetch;
     }
+  } else if (now < firestoreQuotaCooldownUntil) {
+    return loadFallbackVaultState();
   }
 
   const runFetch = async (): Promise<LoadedVault | null> => {
@@ -592,25 +716,32 @@ async function fetchVaultFromFirestore(options?: { bypassCache?: boolean }): Pro
       const res = await fetch(url, { method: 'GET', headers: { 'Cache-Control': 'no-cache, no-store' } });
       if (res.status === 429) {
         firestoreQuotaCooldownUntil = Date.now() + VAULT_QUOTA_COOLDOWN_MS;
-        return memoryFallbackVault ? { state: memoryFallbackVault, exists: true } : null;
+        return loadFallbackVaultState();
       }
       if (res.status === 404) {
+        const mongoOrMem = await readVaultFromMongo();
+        if (mongoOrMem) {
+          memoryFallbackVault = mongoOrMem;
+          const loaded: LoadedVault = { state: mongoOrMem, exists: false, fromFirestore: true };
+          cachedVaultSnapshot = { loaded, fetchedAt: Date.now() };
+          return loaded;
+        }
         const seedState = memoryFallbackVault
           ? { ...memoryFallbackVault }
           : createDefaultVaultState();
-        const loaded: LoadedVault = { state: seedState, exists: false };
+        const loaded: LoadedVault = { state: seedState, exists: false, fromFirestore: true };
         cachedVaultSnapshot = { loaded, fetchedAt: Date.now() };
         return loaded;
       }
       if (!res.ok) {
-        return null;
+        return loadFallbackVaultState();
       }
       const json = (await res.json()) as {
         fields?: Record<string, FirestoreRestValue>;
         updateTime?: string;
       };
       const fields = json.fields || {};
-      const state: DeveloperVaultState = {
+      let state: DeveloperVaultState = {
         telegramUrl: fields.telegramUrl?.stringValue || DEFAULT_TELEGRAM_URL,
         masterAdmins: decodeMasterAdmins(fields.masterAdmins),
         subAdminEmails: decodeSubAdminEmails(fields.subAdminEmails),
@@ -618,10 +749,15 @@ async function fetchVaultFromFirestore(options?: { bypassCache?: boolean }): Pro
         otpChallenges: decodeOtpChallenges(fields.otpChallenges),
         updatedAt: fields.updatedAt?.stringValue || '',
       };
+      // Preserve newer vault mutations persisted in MongoDB during any prior Firestore quota window
+      const mongoState = memoryFallbackVault || (await readVaultFromMongo());
+      if (mongoState && mongoState.updatedAt && (!state.updatedAt || mongoState.updatedAt > state.updatedAt)) {
+        state = mergeVaultStates(mongoState, state);
+      }
       let loaded: LoadedVault;
       if (fields.vaultId) {
         memoryFallbackVault = state;
-        loaded = { state, exists: true, updateTime: json.updateTime };
+        loaded = { state, exists: true, updateTime: json.updateTime, fromFirestore: true };
       } else {
         memoryFallbackVault = memoryFallbackVault
           ? mergeVaultStates(memoryFallbackVault, state)
@@ -630,12 +766,14 @@ async function fetchVaultFromFirestore(options?: { bypassCache?: boolean }): Pro
           state: memoryFallbackVault || state,
           exists: true,
           updateTime: json.updateTime,
+          fromFirestore: true,
         };
       }
+      void saveVaultToMongo(loaded.state);
       cachedVaultSnapshot = { loaded, fetchedAt: Date.now() };
       return loaded;
     } catch {
-      return null;
+      return loadFallbackVaultState();
     }
   };
 
@@ -767,6 +905,10 @@ async function commitVaultToFirestore(
         return 'conflict';
       }
     }
+    if (res.status === 429) {
+      firestoreQuotaCooldownUntil = Date.now() + VAULT_QUOTA_COOLDOWN_MS;
+      return 'error';
+    }
     return 'error';
   } catch {
     return 'error';
@@ -785,6 +927,11 @@ export async function readVaultState(
     if (onMirrorLocal) onMirrorLocal(state);
     return state;
   }
+  const fallback = await loadFallbackVaultState();
+  if (fallback) {
+    if (onMirrorLocal) onMirrorLocal(fallback.state);
+    return fallback.state;
+  }
   return memoryFallbackVault || createDefaultVaultState();
 }
 
@@ -796,7 +943,7 @@ export async function mutateVaultState<T>(
   const MAX_RETRIES = 5;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     const remote = await fetchVaultFromFirestore({ bypassCache: true });
-    if (!remote) break;
+    if (!remote || remote.fromFirestore === false) break;
 
     const working: DeveloperVaultState = {
       telegramUrl: remote.state.telegramUrl || DEFAULT_TELEGRAM_URL,
@@ -827,6 +974,7 @@ export async function mutateVaultState<T>(
     working.updatedAt = new Date().toISOString();
     const status = await commitVaultToFirestore(working, remote.exists, remote.updateTime);
     if (status === 'ok') {
+      await saveVaultToMongo(working).catch(() => false);
       if (onMirrorLocal) onMirrorLocal(working);
       return { value: result, persistedToCloud: true };
     }
@@ -835,24 +983,32 @@ export async function mutateVaultState<T>(
     }
   }
 
-  // Fallback to in-memory state if Firestore is momentarily unreachable
-  const fallback: DeveloperVaultState = memoryFallbackVault
+  // Fallback to MongoDB + in-memory state if Firestore is quota-limited or unreachable
+  const mongoBase = memoryFallbackVault || (await readVaultFromMongo());
+  const fallback: DeveloperVaultState = mongoBase
     ? {
-        ...memoryFallbackVault,
-        masterAdmins: { ...memoryFallbackVault.masterAdmins },
-        subAdminEmails: { ...memoryFallbackVault.subAdminEmails },
-        warehouseEmails: { ...(memoryFallbackVault.warehouseEmails || {}) },
-        otpChallenges: pruneOtpChallenges(memoryFallbackVault.otpChallenges),
+        ...mongoBase,
+        masterAdmins: { ...mongoBase.masterAdmins },
+        subAdminEmails: { ...mongoBase.subAdminEmails },
+        warehouseEmails: { ...(mongoBase.warehouseEmails || {}) },
+        otpChallenges: pruneOtpChallenges(mongoBase.otpChallenges),
       }
     : createDefaultVaultState();
-  const { result } = mutator(fallback);
-  if (!options?.requireRemotePersistence) {
-    fallback.otpChallenges = pruneOtpChallenges(fallback.otpChallenges);
-    fallback.updatedAt = new Date().toISOString();
+  const { changed, result } = mutator(fallback);
+  if (!changed) {
     memoryFallbackVault = fallback;
     if (onMirrorLocal) onMirrorLocal(fallback);
+    return { value: result, persistedToCloud: Boolean(mongoBase) };
   }
-  return { value: result, persistedToCloud: false };
+  fallback.otpChallenges = pruneOtpChallenges(fallback.otpChallenges);
+  fallback.updatedAt = new Date().toISOString();
+  const mongoSaved = await saveVaultToMongo(fallback).catch(() => false);
+  if (!options?.requireRemotePersistence || mongoSaved) {
+    memoryFallbackVault = fallback;
+    invalidateVaultReadCache();
+    if (onMirrorLocal) onMirrorLocal(fallback);
+  }
+  return { value: result, persistedToCloud: mongoSaved };
 }
 
 function sortedMasterAdmins(state: DeveloperVaultState): MasterAdminLicenseRecord[] {

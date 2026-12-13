@@ -11,6 +11,8 @@ import type {
   SaleActivityActionType,
   SaleActivityLog,
   SalePresence,
+  SaleProfile,
+  SaleUserPreferences,
   StaffMember,
   StockLogEntry,
   WorkspaceLicense,
@@ -2785,6 +2787,172 @@ export async function runSupabaseSaveWorkspaceSettings(
       mongoSaved: mongoOk,
       ...(finalSettings ? { settings: finalSettings } : {}),
       ...(finalLicense ? { license: finalLicense } : {}),
+    },
+  };
+}
+
+function normalizeSaleKeyServer(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+export async function runSupabaseSaveSalePreferences(
+  headers: Record<string, string | string[] | undefined>,
+  payload: Record<string, unknown>
+): Promise<ApiResult> {
+  if (!isSupabaseConfigured()) {
+    return { status: 200, body: { configured: false, ok: false } };
+  }
+  const user = await verifyFirebaseIdToken(headers);
+  if (!user) return { status: 401, body: { error: 'Unauthorized Firebase session' } };
+  const scope = await resolveSupabaseCallerScope(user);
+  if (scope.isWarehouse || scope.forbidden) {
+    return { status: 403, body: { error: 'Forbidden for warehouse manager role' } };
+  }
+
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    return { status: 503, body: { configured: true, ok: false, error: 'Supabase unavailable' } };
+  }
+
+  const targetSaleKey = normalizeSaleKeyServer(String(payload.saleName || ''));
+  const patchRaw =
+    payload.preferences && typeof payload.preferences === 'object'
+      ? (payload.preferences as Partial<SaleUserPreferences>)
+      : {};
+  if (!targetSaleKey) {
+    return { status: 400, body: { error: 'Sale name required' } };
+  }
+
+  const ownerEmail = normalizeEmail(payload.ownerEmail || user.email || scope.masterEmail);
+
+  const [existingRes, mongoFallback] = await Promise.all([
+    client.from('drpos_workspace_settings').select('*').eq('owner_uid', user.uid).maybeSingle(),
+    loadWorkspaceSettingsFromMongoDirect(user.uid).catch(() => null),
+  ]);
+
+  const rawRow =
+    !existingRes.error && existingRes.data
+      ? (existingRes.data as { owner_email?: string; settings?: unknown; license?: unknown })
+      : null;
+
+  const baseSettings =
+    rawRow?.settings && typeof rawRow.settings === 'object'
+      ? sanitizeWorkspaceSettingsForPartition(rawRow.settings, normalizeEmail(rawRow.owner_email || ownerEmail))
+      : mongoFallback?.settings || sanitizeWorkspaceSettingsForPartition({}, ownerEmail);
+
+  const currentProfiles: SaleProfile[] = Array.isArray(baseSettings.saleProfiles)
+    ? baseSettings.saleProfiles
+    : [];
+
+  const matchingProfiles = currentProfiles.filter(
+    (sp) => normalizeSaleKeyServer(sp?.name || '') === targetSaleKey
+  );
+
+  let latestPrevPrefs: SaleUserPreferences = {};
+  let latestPrevMs = -1;
+  for (const mp of matchingProfiles) {
+    if (mp.preferences && typeof mp.preferences === 'object') {
+      const ts = Date.parse(String(mp.preferences.updatedAt || '')) || 0;
+      if (ts >= latestPrevMs) {
+        latestPrevMs = ts;
+        latestPrevPrefs = mp.preferences;
+      }
+    }
+  }
+
+  const nextPrefs: SaleUserPreferences = {
+    ...(typeof patchRaw.darkMode === 'boolean'
+      ? { darkMode: patchRaw.darkMode }
+      : typeof latestPrevPrefs.darkMode === 'boolean'
+        ? { darkMode: latestPrevPrefs.darkMode }
+        : {}),
+    ...(typeof patchRaw.soundEnabled === 'boolean'
+      ? { soundEnabled: patchRaw.soundEnabled }
+      : typeof latestPrevPrefs.soundEnabled === 'boolean'
+        ? { soundEnabled: latestPrevPrefs.soundEnabled }
+        : {}),
+    ...(patchRaw.language === 'kh' || patchRaw.language === 'en' || patchRaw.language === 'kr'
+      ? { language: patchRaw.language }
+      : latestPrevPrefs.language === 'kh' ||
+          latestPrevPrefs.language === 'en' ||
+          latestPrevPrefs.language === 'kr'
+        ? { language: latestPrevPrefs.language }
+        : {}),
+    updatedAt: new Date().toISOString().slice(0, 64),
+  };
+
+  if (matchingProfiles.length === 0) {
+    return {
+      status: 200,
+      body: {
+        configured: true,
+        ok: true,
+        preferences: nextPrefs,
+      },
+    };
+  }
+
+  const nextProfiles = currentProfiles
+    .map((sp) =>
+      normalizeSaleKeyServer(sp?.name || '') === targetSaleKey
+        ? { ...sp, preferences: nextPrefs }
+        : sp
+    )
+    .slice(0, 100);
+
+  const finalSettings: WorkspaceSettings = {
+    ...baseSettings,
+    saleProfiles: nextProfiles,
+  };
+
+  const nowIso = new Date().toISOString();
+  const upsertRow: Record<string, unknown> = {
+    owner_uid: user.uid,
+    owner_email: ownerEmail,
+    settings: finalSettings,
+    updated_at: nowIso,
+    server_updated_at: nowIso,
+  };
+  const existingLicense =
+    (rawRow?.license ? sanitizeWorkspaceLicenseForPartition(rawRow.license) : undefined) ||
+    mongoFallback?.license;
+  if (existingLicense !== undefined) {
+    upsertRow.license = existingLicense;
+  }
+
+  const { error } = await client
+    .from('drpos_workspace_settings')
+    .upsert(upsertRow, { onConflict: 'owner_uid' });
+
+  const tableUnavailable = Boolean(
+    error && (isSchemaMissingError(error) || isPermissionDeniedError(error))
+  );
+
+  const mongoOk = await saveWorkspaceSettingsToMongoDirect(
+    user.uid,
+    ownerEmail,
+    finalSettings,
+    existingLicense ?? null
+  ).catch(() => false);
+
+  if (error && !tableUnavailable) {
+    return { status: 500, body: { configured: true, ok: false, error: error.message } };
+  }
+
+  if (!tableUnavailable) {
+    void broadcastSupabaseDelta(user.uid, 'settings', 'updated', [user.uid]);
+  }
+
+  return {
+    status: 200,
+    body: {
+      configured: true,
+      ok: Boolean(!error || mongoOk),
+      preferences: nextPrefs,
+      settings: finalSettings,
     },
   };
 }

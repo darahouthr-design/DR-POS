@@ -154,6 +154,7 @@ export interface AdminProfile {
   email: string;
   isMaster?: boolean;
   currency?: CurrencyCode;
+  invoiceLanguage?: LanguageCode;
   createdAt: string;
 }
 
@@ -183,6 +184,7 @@ export interface WorkspaceSettings {
   darkMode: boolean;
   language: LanguageCode;
   invoiceLanguage?: LanguageCode;
+  adminInvoiceLanguages?: Record<string, LanguageCode>;
   currency: CurrencyCode;
   adminCurrencies?: Record<string, CurrencyCode>;
   soundEnabled: boolean;
