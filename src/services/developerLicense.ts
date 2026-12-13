@@ -533,7 +533,10 @@ export async function checkEmailAuthGate(email: string): Promise<GateCheckResult
   }
 
   try {
-    const vault = await fetchClientVault();
+    const vault = await Promise.race([
+      fetchClientVault(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('vault-timeout')), 3500)),
+    ]);
     const subRec = vault.subAdminEmails[cleanEmail];
     const masterRec = vault.masterAdmins[cleanEmail];
     const whRec = vault.warehouseEmails?.[cleanEmail];

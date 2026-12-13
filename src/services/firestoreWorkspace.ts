@@ -781,7 +781,27 @@ export async function seedWorkspaceIfNeeded(
         }).catch(() => false)
       : false;
 
-  if (isFirestoreQuotaCooldownActive() && backendSeeded) {
+  if (backendSeeded) {
+    if (!isFirestoreQuotaCooldownActive()) {
+      void (async () => {
+        const batch = writeBatch(targetDb);
+        batch.set(wsRef, {
+          ownerUid: uid,
+          ownerEmail: email,
+          settings: packSettingsForFirestore(initialSettings),
+          license: initialLicense,
+          serverCreatedAt: serverTimestamp(),
+          serverUpdatedAt: serverTimestamp(),
+        });
+        try {
+          await batch.commit();
+        } catch (err) {
+          if (isQuotaFirestoreError(err)) {
+            markFirestoreQuotaExhausted();
+          }
+        }
+      })();
+    }
     return;
   }
 
@@ -801,7 +821,6 @@ export async function seedWorkspaceIfNeeded(
   } catch (err) {
     if (isQuotaFirestoreError(err)) {
       markFirestoreQuotaExhausted();
-      if (backendSeeded) return;
     }
     handleFirestoreError(err, OperationType.WRITE, wsPath);
   }
@@ -1005,6 +1024,7 @@ export function subscribeToWorkspace(
   const warehouseViewerUid = String(options?.warehouseUid || '').trim();
   const hasFallbackSettings = Boolean(options?.fallbackSettings);
   let hasTrustedSettings = hasFallbackSettings;
+  let hasAuthoritativeSupabaseSettings = false;
   let rootReady = false;
   let rootFromCache = true;
   let rootQuotaBlocked = false;
@@ -1693,8 +1713,10 @@ export function subscribeToWorkspace(
         const d = snap.data();
         currentEmail = String(d.ownerEmail || email).toLowerCase();
         const rawSettings = (d.settings || {}) as Record<string, unknown>;
-        currentSettings = unpackSettingsFromFirestore(rawSettings, currentEmail, displayName);
-        hasTrustedSettings = true;
+        if (!hasAuthoritativeSupabaseSettings && (!rootFromCache || !hasTrustedSettings)) {
+          currentSettings = unpackSettingsFromFirestore(rawSettings, currentEmail, displayName);
+          hasTrustedSettings = true;
+        }
         if (d.license && typeof d.license === 'object') {
           docLicense = {
             trialStartedAt: String(d.license.trialStartedAt || ''),
@@ -1707,7 +1729,7 @@ export function subscribeToWorkspace(
           docLicense = undefined;
         }
         rootReady = true;
-        if (!isWarehouseViewer && !rootFromCache && typeof window !== 'undefined') {
+        if (!isWarehouseViewer && !rootFromCache && !hasAuthoritativeSupabaseSettings && typeof window !== 'undefined') {
           const effectiveLic = resolveEffectiveLicense();
           const settingsSyncSig = JSON.stringify({
             b: currentSettings.businessName,
@@ -2294,6 +2316,7 @@ export function subscribeToWorkspace(
           ...ev.settings,
         };
         hasTrustedSettings = true;
+        hasAuthoritativeSupabaseSettings = true;
         mutated = true;
       }
       if (ev.license) {
@@ -2450,6 +2473,7 @@ export function subscribeToWorkspace(
             ...delta.workspaceSettings,
           };
           hasTrustedSettings = true;
+          hasAuthoritativeSupabaseSettings = true;
           mutated = true;
         }
         if (delta.workspaceLicense) {
@@ -2714,14 +2738,15 @@ export function subscribeToWorkspace(
 
       if (!isWarehouseViewer) {
         if (boot.settings) {
-          if (!hasTrustedSettings || rootFromCache || rootQuotaBlocked) {
+          if (!hasAuthoritativeSupabaseSettings) {
             currentSettings = {
               ...defaultSettings(currentEmail, displayName),
               ...boot.settings,
             };
             hasTrustedSettings = true;
+            hasAuthoritativeSupabaseSettings = true;
           }
-        } else if (!hasTrustedSettings) {
+        } else if (!hasTrustedSettings || rootFromCache || rootQuotaBlocked) {
           const mongoWs = await loadWorkspaceSettingsFromMongo().catch(() => ({ usedMongo: false as const }));
           if (!disposed && mongoWs.usedMongo) {
             if (mongoWs.settings) {
@@ -2730,6 +2755,7 @@ export function subscribeToWorkspace(
                 ...mongoWs.settings,
               };
               hasTrustedSettings = true;
+              hasAuthoritativeSupabaseSettings = true;
             }
             if (!docLicense && mongoWs.license) {
               docLicense = mongoWs.license;
@@ -4831,7 +4857,38 @@ export async function updateSettingsFs(
     settings: merged,
   }).catch(() => false);
 
-  if (backendSaved && isFirestoreQuotaCooldownActive()) {
+  if (backendSaved) {
+    if (!isFirestoreQuotaCooldownActive()) {
+      void (async () => {
+        try {
+          await updateDoc(doc(db, 'workspaces', uid), {
+            settings: packSettingsForFirestore(merged),
+            serverUpdatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          if (isQuotaFirestoreError(err)) {
+            markFirestoreQuotaExhausted();
+            return;
+          }
+          const errCode = String((err as { code?: string })?.code || '').toLowerCase();
+          if (errCode === 'not-found') {
+            try {
+              await setDoc(doc(db, 'workspaces', uid), {
+                ownerUid: uid,
+                ownerEmail: ownerEmail || `${uid}@drpos.local`,
+                settings: packSettingsForFirestore(merged),
+                serverCreatedAt: serverTimestamp(),
+                serverUpdatedAt: serverTimestamp(),
+              });
+            } catch (seedErr) {
+              if (isQuotaFirestoreError(seedErr)) {
+                markFirestoreQuotaExhausted();
+              }
+            }
+          }
+        }
+      })();
+    }
     return;
   }
 
@@ -4843,9 +4900,6 @@ export async function updateSettingsFs(
   } catch (err) {
     if (isQuotaFirestoreError(err)) {
       markFirestoreQuotaExhausted();
-    }
-    if (backendSaved) {
-      return;
     }
     const errCode = String((err as { code?: string })?.code || '').toLowerCase();
     if (errCode === 'not-found') {
@@ -5038,7 +5092,21 @@ export async function updateWorkspaceLicenseFs(
     license: cleanLicense,
   }).catch(() => false);
 
-  if (backendSaved && isFirestoreQuotaCooldownActive()) {
+  if (backendSaved) {
+    if (!isFirestoreQuotaCooldownActive()) {
+      void (async () => {
+        try {
+          await updateDoc(doc(db, 'workspaces', uid), {
+            license: cleanLicense,
+            serverUpdatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          if (isQuotaFirestoreError(err)) {
+            markFirestoreQuotaExhausted();
+          }
+        }
+      })();
+    }
     return;
   }
 
@@ -5052,7 +5120,6 @@ export async function updateWorkspaceLicenseFs(
     if (isQuotaFirestoreError(err)) {
       markFirestoreQuotaExhausted();
     }
-    if (backendSaved) return;
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
