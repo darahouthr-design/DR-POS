@@ -211,10 +211,24 @@ export async function ensureSupabaseAvailable(force = false): Promise<boolean> {
         supaLastError = '';
         supaState = 'not-configured';
         cachedRealtimeCfg = null;
+        try {
+          if (typeof window !== 'undefined') {
+            window.sessionStorage?.removeItem('drpos_supa_configured_hint');
+          }
+        } catch {
+          // Ignore storage errors
+        }
         return false;
       }
 
       supaConfigured = true;
+      try {
+        if (typeof window !== 'undefined') {
+          window.sessionStorage?.setItem('drpos_supa_configured_hint', '1');
+        }
+      } catch {
+        // Ignore storage errors
+      }
       supaLastError = String(data.error || '').trim();
 
       if (!data.schemaReady) {
@@ -418,12 +432,39 @@ async function callSupabaseApi<T extends object>(
       ...(options?.keepalive ? { keepalive: true } : {}),
     });
 
-  let res = await exec(tk);
-  if (res.status === 401) {
-    const fresh = await getIdTokenOrNull(true);
-    if (fresh && fresh !== tk) {
-      res = await exec(fresh);
+  let res: Response | null = null;
+  let lastFetchErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      res = await exec(tk);
+      if (res.status === 401) {
+        const fresh = await getIdTokenOrNull(true);
+        if (fresh && fresh !== tk) {
+          res = await exec(fresh);
+        }
+      }
+      if (res.status === 408 || res.status === 502 || res.status === 503 || res.status === 504) {
+        if (attempt === 0 && !options?.keepalive) {
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+      }
+      lastFetchErr = null;
+      break;
+    } catch (err) {
+      lastFetchErr = err;
+      if (attempt === 0 && !options?.keepalive) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
     }
+  }
+
+  if (!res) {
+    if (options?.throwOnBusinessError && lastFetchErr) {
+      throw lastFetchErr instanceof Error ? lastFetchErr : new Error(String(lastFetchErr));
+    }
+    return null;
   }
 
   const json = (await res.json().catch(() => ({}))) as T & {
@@ -440,8 +481,8 @@ async function callSupabaseApi<T extends object>(
       supaState = 'schema-pending';
       lastCheckedAt = Date.now();
     }
-    if (options?.throwOnBusinessError && json.error) {
-      throw new Error(json.error);
+    if (options?.throwOnBusinessError) {
+      throw new Error(json.error || `HTTP ${res.status}`);
     }
     return null;
   }
@@ -995,40 +1036,57 @@ export async function saveWorkspaceSettingsSupabase(params: {
 }): Promise<boolean> {
   if (!params.settings && !params.license) return false;
   const active = await ensureSupabaseAvailable();
-  let saved = false;
   if (active) {
     const res = await callSupabaseApi<{
+      supabaseSaved?: boolean;
+      mongoSaved?: boolean;
       settings?: WorkspaceSettings;
       license?: WorkspaceLicense;
-    }>('save-settings', {
-      ownerEmail: params.ownerEmail,
+    }>(
+      'save-settings',
+      {
+        ownerEmail: params.ownerEmail,
+        ...(params.settings ? { settings: params.settings } : {}),
+        ...(params.license ? { license: params.license } : {}),
+      },
+      { throwOnBusinessError: true }
+    );
+    if (res?.ok) {
+      publishSupabaseLocalDelta({
+        kind: 'settings',
+        action: 'updated',
+        ...(res?.settings
+          ? { settings: res.settings }
+          : params.settings
+            ? { settings: params.settings }
+            : {}),
+        ...(res?.license
+          ? { license: res.license }
+          : params.license
+            ? { license: params.license }
+            : {}),
+      });
+      return true;
+    }
+    throw new Error(res?.error || 'មិនអាចរក្សាទុកការកំណត់ទៅ Supabase បានទេ។');
+  }
+
+  if (isSupabaseConfiguredOnServer()) {
+    throw new Error(getSupabaseDiagnosticMessage());
+  }
+
+  const saved = await saveWorkspaceSettingsToMongo(
+    params.ownerEmail,
+    params.settings,
+    params.license
+  ).catch(() => false);
+  if (saved) {
+    publishSupabaseLocalDelta({
+      kind: 'settings',
+      action: 'updated',
       ...(params.settings ? { settings: params.settings } : {}),
       ...(params.license ? { license: params.license } : {}),
     });
-    saved = Boolean(res?.ok);
-    if (saved) {
-      publishSupabaseLocalDelta({
-        kind: 'settings',
-        action: 'updated',
-        ...(res?.settings ? { settings: res.settings } : params.settings ? { settings: params.settings } : {}),
-        ...(res?.license ? { license: res.license } : params.license ? { license: params.license } : {}),
-      });
-    }
-  }
-  if (!saved) {
-    saved = await saveWorkspaceSettingsToMongo(
-      params.ownerEmail,
-      params.settings,
-      params.license
-    ).catch(() => false);
-    if (saved) {
-      publishSupabaseLocalDelta({
-        kind: 'settings',
-        action: 'updated',
-        ...(params.settings ? { settings: params.settings } : {}),
-        ...(params.license ? { license: params.license } : {}),
-      });
-    }
   }
   return saved;
 }

@@ -37,8 +37,9 @@ import {
   updateProfile,
   type UserCredential,
 } from 'firebase/auth';
-import { auth, createSecondaryAdminUser } from '../firebase';
+import { auth, createSecondaryAdminUser, isFirestoreWriteQuotaCooldownActive } from '../firebase';
 import { seedWorkspaceIfNeeded } from '../services/firestoreWorkspace';
+import { isSupabaseConfiguredOnServer } from '../services/supabasePartitionClient';
 import {
   checkEmailAuthGate,
   DEFAULT_TELEGRAM_URL,
@@ -303,8 +304,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         // Ignore silent status load error
       });
 
-    const unsubVault = subscribeToDeveloperVault(
-      (vault) => {
+    const unsubVault =
+      isSupabaseConfiguredOnServer() || isFirestoreWriteQuotaCooldownActive()
+        ? () => {}
+        : subscribeToDeveloperVault(
+            (vault) => {
         if (cancelled || !vault.exists) return;
         setDevMasterAdmins((prev) => {
           const pwByEmail = new Map<string, MasterAdminLicenseRecord>();

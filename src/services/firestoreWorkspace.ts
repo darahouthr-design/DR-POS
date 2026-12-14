@@ -23,7 +23,15 @@ import {
   type QueryDocumentSnapshot,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  auth,
+  clearFirestoreWriteQuotaExhausted,
+  db,
+  handleFirestoreError,
+  isFirestoreWriteQuotaCooldownActive,
+  markFirestoreWriteQuotaExhausted,
+  OperationType,
+} from '../firebase';
 import {
   normalizeInvoiceLanguageCode,
   normalizePhone,
@@ -425,58 +433,16 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
   };
 }
 
-const FS_QUOTA_COOLDOWN_STORAGE_KEY = 'drpos_fs_quota_cooldown_until_v1';
-let firestoreQuotaCooldownUntil = (() => {
-  try {
-    if (typeof window !== 'undefined') {
-      const raw = Number(window.localStorage.getItem(FS_QUOTA_COOLDOWN_STORAGE_KEY) || '0');
-      if (Number.isFinite(raw) && raw > Date.now()) return raw;
-    }
-  } catch {
-    // Ignore storage errors
-  }
-  return 0;
-})();
-
 export function markFirestoreQuotaExhausted(ms = 60 * 60 * 1000): void {
-  firestoreQuotaCooldownUntil = Math.max(firestoreQuotaCooldownUntil, Date.now() + ms);
-  try {
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(
-        FS_QUOTA_COOLDOWN_STORAGE_KEY,
-        String(firestoreQuotaCooldownUntil)
-      );
-    }
-  } catch {
-    // Ignore storage errors
-  }
+  markFirestoreWriteQuotaExhausted(ms);
 }
 
 export function clearFirestoreQuotaExhausted(): void {
-  firestoreQuotaCooldownUntil = 0;
-  try {
-    if (typeof window !== 'undefined') {
-      window.localStorage.removeItem(FS_QUOTA_COOLDOWN_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage errors
-  }
+  clearFirestoreWriteQuotaExhausted();
 }
 
 export function isFirestoreQuotaCooldownActive(): boolean {
-  if (Date.now() < firestoreQuotaCooldownUntil) return true;
-  try {
-    if (typeof window !== 'undefined') {
-      const raw = Number(window.localStorage.getItem(FS_QUOTA_COOLDOWN_STORAGE_KEY) || '0');
-      if (Number.isFinite(raw) && Date.now() < raw) {
-        firestoreQuotaCooldownUntil = raw;
-        return true;
-      }
-    }
-  } catch {
-    // Ignore storage errors
-  }
-  return false;
+  return isFirestoreWriteQuotaCooldownActive();
 }
 
 export async function fetchLatestWorkspaceSaleProfilesFromServer(
@@ -663,6 +629,7 @@ async function cleanupLegacySampleDataIfNeeded(
   targetDb: Firestore
 ): Promise<void> {
   if (targetDb === db && auth.currentUser?.uid !== uid) return;
+  if (isSupabaseConfiguredOnServer() || isFirestoreQuotaCooldownActive()) return;
   const storageKey = `${SAMPLE_CLEANED_KEY_PREFIX}${uid}`;
   try {
     if (localStorage.getItem(storageKey) === '1') return;
@@ -747,12 +714,13 @@ export async function seedWorkspaceIfNeeded(
   const wsPath = `workspaces/${uid}`;
   const wsRef = doc(targetDb, 'workspaces', uid);
 
+  await ensureSupabaseAvailable().catch(() => false);
+  const skipFirestore = isSupabaseConfiguredOnServer() || isFirestoreQuotaCooldownActive();
+
   let existingSnapData: DocumentData | undefined;
   let exists = false;
-  let firestoreReadQuotaBlocked = false;
-  if (isFirestoreQuotaCooldownActive()) {
-    firestoreReadQuotaBlocked = true;
-  } else {
+  let firestoreReadQuotaBlocked = isFirestoreQuotaCooldownActive();
+  if (!skipFirestore) {
     try {
       const snap = await getDoc(wsRef);
       exists = snap.exists();
@@ -776,7 +744,7 @@ export async function seedWorkspaceIfNeeded(
     return;
   }
 
-  if (firestoreReadQuotaBlocked && auth.currentUser?.uid === uid) {
+  if ((skipFirestore || firestoreReadQuotaBlocked) && auth.currentUser?.uid === uid) {
     const supaOk = await ensureSupabaseAvailable().catch(() => false);
     if (supaOk) {
       const boot = await bootstrapSupabaseWorkspace({
@@ -1175,7 +1143,6 @@ export function subscribeToWorkspace(
   let supabasePollTimer: number | null = null;
   let supabaseRecoveryTimer: number | null = null;
   let supabaseDeltaDebounceTimer: number | null = null;
-  let nonMgmtPurgeTimerId: number | null = null;
   const deletedProductIds = new Set<string>();
   const deletedStaffIds = new Set<string>();
   const deletedPriceIds = new Set<string>();
@@ -1547,23 +1514,26 @@ export function subscribeToWorkspace(
       }
     };
 
-    const unsubDeveloperVault = subscribeToDeveloperVault(
-      (nextVault) => {
-        if (disposed) return;
-        vaultData = nextVault;
-        const myEntry = Object.values(nextVault.warehouseEmails || {}).find(
-          (w) => w.uid === warehouseViewerUid
-        );
-        const nextSig = myEntry
-          ? `${myEntry.name}|${myEntry.assignedAdminEmail}|${myEntry.active}|${nextVault.updatedAt}`
-          : `missing|${nextVault.updatedAt}`;
-        if (nextSig !== lastVaultSig) {
-          lastVaultSig = nextSig;
-          void pollWarehouseFeed(true);
-        }
-      },
-      () => {}
-    );
+    const unsubDeveloperVault =
+      isSupabaseConfiguredOnServer() || isFirestoreQuotaCooldownActive()
+        ? () => {}
+        : subscribeToDeveloperVault(
+            (nextVault) => {
+              if (disposed) return;
+              vaultData = nextVault;
+              const myEntry = Object.values(nextVault.warehouseEmails || {}).find(
+                (w) => w.uid === warehouseViewerUid
+              );
+              const nextSig = myEntry
+                ? `${myEntry.name}|${myEntry.assignedAdminEmail}|${myEntry.active}|${nextVault.updatedAt}`
+                : `missing|${nextVault.updatedAt}`;
+              if (nextSig !== lastVaultSig) {
+                lastVaultSig = nextSig;
+                void pollWarehouseFeed(true);
+              }
+            },
+            () => {}
+          );
 
     void pollWarehouseFeed(true);
 
@@ -2850,7 +2820,7 @@ export function subscribeToWorkspace(
             }
           }
         }
-        if (!boot.settings && hasFallbackSettings && !disposed) {
+        if (!boot.settings && hasTrustedSettings && !disposed) {
           const effLic = resolveEffectiveLicense();
           void saveWorkspaceSettingsSupabase({
             ownerEmail: currentEmail,
@@ -2946,26 +2916,6 @@ export function subscribeToWorkspace(
       };
 
       scheduleNextSupaPoll();
-
-      if (
-        !disposed &&
-        !isWarehouseViewer &&
-        safeToPurgeNonMgmtFirestore &&
-        !isFirestoreQuotaCooldownActive() &&
-        auth.currentUser?.uid === uid &&
-        typeof window !== 'undefined' &&
-        window.localStorage.getItem(`${NON_MGMT_PURGED_KEY_PREFIX}${uid}`) !== '1'
-      ) {
-        if (nonMgmtPurgeTimerId !== null) {
-          window.clearTimeout(nonMgmtPurgeTimerId);
-        }
-        nonMgmtPurgeTimerId = window.setTimeout(() => {
-          nonMgmtPurgeTimerId = null;
-          if (!disposed && !isFirestoreQuotaCooldownActive()) {
-            void purgeNonManagementFirestoreDataFs(uid, { trigger: 'auto' });
-          }
-        }, 2500);
-      }
     } finally {
       initOperationalInFlight = false;
       if (emitQueued && rootReady && !disposed) {
@@ -3776,10 +3726,6 @@ export function subscribeToWorkspace(
         if (legacyCleanupTimer !== null) {
           window.clearTimeout(legacyCleanupTimer);
           legacyCleanupTimer = null;
-        }
-        if (nonMgmtPurgeTimerId !== null) {
-          window.clearTimeout(nonMgmtPurgeTimerId);
-          nonMgmtPurgeTimerId = null;
         }
       }
       detachAllListeners();
@@ -4964,10 +4910,14 @@ export async function updateSettingsFs(
       .filter((wp) => Boolean(wp.uid && wp.email)),
   };
   const ownerEmail = (auth.currentUser.email || '').trim().toLowerCase();
+  let backendErrMsg = '';
   const backendSaved = await saveWorkspaceSettingsSupabase({
     ownerEmail,
     settings: merged,
-  }).catch(() => false);
+  }).catch((err) => {
+    backendErrMsg = err instanceof Error ? err.message : String(err || '');
+    return false;
+  });
 
   if (backendSaved) {
     if (!isFirestoreQuotaCooldownActive() && !isSupabaseConfiguredOnServer()) {
@@ -5005,7 +4955,11 @@ export async function updateSettingsFs(
   }
 
   if (isFirestoreQuotaCooldownActive() || isSupabaseConfiguredOnServer()) {
-    throw new Error('មិនអាចរក្សាទុកការកំណត់ទៅម៉ាស៊ីនមេបានទេនៅពេលនេះ។ សូមព្យាយាមម្ដងទៀត។');
+    throw new Error(
+      backendErrMsg.trim()
+        ? backendErrMsg.trim()
+        : 'មិនអាចរក្សាទុកការកំណត់ទៅម៉ាស៊ីនមេបានទេនៅពេលនេះ។ សូមព្យាយាមម្ដងទៀត។'
+    );
   }
 
   try {
@@ -5339,7 +5293,11 @@ export async function deleteAccountWorkspaceFs(
     warehouseEmails: allWhEmails,
   });
 
-  // 3. Delete all Firestore subcollections
+  if (isSupabaseConfiguredOnServer() || isFirestoreQuotaCooldownActive()) {
+    return;
+  }
+
+  // 3. Delete all Firestore subcollections (only when Firestore mode is active and not cooled down)
   const subcollections = [
     'products',
     'orders',
@@ -5366,6 +5324,10 @@ export async function deleteAccountWorkspaceFs(
         }
       }
     } catch (err) {
+      if (isQuotaFirestoreError(err)) {
+        markFirestoreQuotaExhausted();
+        return;
+      }
       handleFirestoreError(err, OperationType.DELETE, subPath);
     }
   }
@@ -5374,6 +5336,10 @@ export async function deleteAccountWorkspaceFs(
   try {
     await deleteDoc(doc(db, 'workspaces', uid));
   } catch (err) {
+    if (isQuotaFirestoreError(err)) {
+      markFirestoreQuotaExhausted();
+      return;
+    }
     handleFirestoreError(err, OperationType.DELETE, `workspaces/${uid}`);
   }
 }
@@ -6041,6 +6007,7 @@ async function purgeExpiredSubcollectionDocsFs(
   cutoffIso: string
 ): Promise<string[]> {
   if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return [];
+  if (isSupabaseConfiguredOnServer() || isFirestoreQuotaCooldownActive()) return [];
   const colRef = collection(db, 'workspaces', uid, subcollection);
   const path = `workspaces/${uid}/${subcollection}`;
   const deletedIds: string[] = [];
@@ -6118,13 +6085,14 @@ export async function purgeExpiredStockLogsFs(
   const cutoffMs = getLogRetentionCutoffMs(days);
   const cutoffIso = new Date(cutoffMs).toISOString();
 
+  await ensureSupabaseAvailable().catch(() => false);
   const supaPurge = await purgeExpiredLogsSupabase('stockLogs', days).catch(() => ({
     usedSupabase: false,
     deletedCount: 0,
     deletedIds: [] as string[],
   }));
 
-  if (supaPurge.usedSupabase || isSupabaseConfiguredOnServer()) {
+  if (supaPurge.usedSupabase || isSupabaseConfiguredOnServer() || isFirestoreQuotaCooldownActive()) {
     if (supaPurge.deletedIds.length > 0) {
       await deleteStockLogsFromMongoSync(supaPurge.deletedIds).catch(() => false);
     }
@@ -6160,12 +6128,13 @@ export async function purgeExpiredActivityLogsFs(
   if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) {
     return { deletedCount: 0, deletedIds: [] };
   }
+  await ensureSupabaseAvailable().catch(() => false);
   const supaPurge = await purgeExpiredLogsSupabase('activityLogs', days).catch(() => ({
     usedSupabase: false,
     deletedCount: 0,
     deletedIds: [] as string[],
   }));
-  if (supaPurge.usedSupabase || isSupabaseConfiguredOnServer()) {
+  if (supaPurge.usedSupabase || isSupabaseConfiguredOnServer() || isFirestoreQuotaCooldownActive()) {
     return {
       deletedCount: supaPurge.deletedCount,
       deletedIds: supaPurge.deletedIds,

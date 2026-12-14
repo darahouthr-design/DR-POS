@@ -302,6 +302,9 @@ export function subscribeToDeveloperVault(
   onData: (vault: DeveloperVaultSnapshotData) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
+  if (isSupabaseConfiguredOnServer() || isFirestoreWriteQuotaCooldownActive()) {
+    return () => {};
+  }
   return onSnapshot(
     doc(db, 'developerVault', CLIENT_VAULT_DOC_ID),
     (snap) => {
@@ -346,6 +349,9 @@ export function subscribeToDeveloperVault(
       });
     },
     (err) => {
+      if (isQuotaFirestoreError(err)) {
+        markFirestoreWriteQuotaExhausted();
+      }
       if (onError) {
         onError(err instanceof Error ? err : new Error(String(err)));
       }
@@ -639,6 +645,10 @@ export async function registerMasterAdminLicense(payload: {
     }
   }
 
+  if (isSupabaseConfiguredOnServer() || isFirestoreWriteQuotaCooldownActive()) {
+    return buildDefaultTrialLicense();
+  }
+
   try {
     const cleanEmail = payload.email.trim().toLowerCase();
     const vault = await fetchClientVault();
@@ -748,7 +758,7 @@ export async function syncWorkspaceLicenseWithServer(
     return apiRes;
   }
 
-  if (isFirestoreWriteQuotaCooldownActive()) {
+  if (isSupabaseConfiguredOnServer() || isFirestoreWriteQuotaCooldownActive()) {
     return null;
   }
 
@@ -1093,6 +1103,13 @@ export async function verifyDeveloperKeyApi(key: string): Promise<{
     if (!valid) {
       throw new Error('លេខ Key Developer មិនត្រឹមត្រូវទេ! មានតែ Developer ប៉ុណ្ណោះដែលអាចចូលប្រើបាន។');
     }
+    if (isSupabaseConfiguredOnServer() || isFirestoreWriteQuotaCooldownActive()) {
+      return {
+        devToken: `${CLIENT_DEV_TOKEN_PREFIX}${EXPECTED_DEV_VAULT_DIGEST}`,
+        telegramUrl: DEFAULT_TELEGRAM_URL,
+        masterAdmins: [],
+      };
+    }
     const vault = await fetchClientVault();
     return {
       devToken: `${CLIENT_DEV_TOKEN_PREFIX}${EXPECTED_DEV_VAULT_DIGEST}`,
@@ -1157,7 +1174,10 @@ export async function updateMasterAdminExpireApi(
     }
   }
 
-  // Firestore-direct fallback
+  // Firestore-direct fallback only when Supabase is not configured and quota allows
+  if (isSupabaseConfiguredOnServer() || isFirestoreWriteQuotaCooldownActive()) {
+    throw new Error('មិនអាចភ្ជាប់ម៉ាស៊ីនមេ (Server) ដើម្បីកែប្រែថ្ងៃផុតកំណត់បានទេនៅពេលនេះ។ សូមព្យាយាមម្ដងទៀត។');
+  }
   const email = payload.email.trim().toLowerCase();
   const vault = await fetchClientVault();
   if (vault.subAdminEmails[email]) {
@@ -1248,6 +1268,13 @@ export async function fetchDeveloperOverviewApi(devToken: string): Promise<{
     }
   }
 
+  if (isSupabaseConfiguredOnServer() || isFirestoreWriteQuotaCooldownActive()) {
+    return {
+      telegramUrl: DEFAULT_TELEGRAM_URL,
+      masterAdmins: [],
+    };
+  }
+
   const vault = await fetchClientVault();
   return {
     telegramUrl: vault.telegramUrl || DEFAULT_TELEGRAM_URL,
@@ -1291,6 +1318,10 @@ export async function updateDeveloperTelegramApi(
         throw err;
       }
     }
+  }
+
+  if (isSupabaseConfiguredOnServer() || isFirestoreWriteQuotaCooldownActive()) {
+    throw new Error('មិនអាចភ្ជាប់ម៉ាស៊ីនមេ (Server) ដើម្បីរក្សាទុក Telegram បានទេនៅពេលនេះ។ សូមព្យាយាមម្ដងទៀត។');
   }
 
   const vault = await fetchClientVault();
@@ -1599,7 +1630,7 @@ export async function verifyMasterAdminOtpApi(payload: {
     shouldCheckFirestoreFallback = true;
   }
 
-  if (shouldCheckFirestoreFallback) {
+  if (shouldCheckFirestoreFallback && !isSupabaseConfiguredOnServer() && !isFirestoreWriteQuotaCooldownActive()) {
     try {
       const vault = await fetchClientVault(true);
       if (vault.subAdminEmails[cleanEmail]) {
@@ -1738,6 +1769,9 @@ export async function issueDeveloperMasterOtpApi(
   }
 
   // Firestore-direct fallback when server API is unavailable or client-dev token is active
+  if (isSupabaseConfiguredOnServer() || isFirestoreWriteQuotaCooldownActive()) {
+    throw new Error('មិនអាចភ្ជាប់ម៉ាស៊ីនមេ (Server) ដើម្បីបង្កើត OTP បានទេនៅពេលនេះ។ សូមព្យាយាមម្ដងទៀត។');
+  }
   const vault = await fetchClientVault(true);
   if (vault.subAdminEmails[cleanEmail]) {
     throw new Error('Gmail នេះជា Admin រង (Admin 2, 3...) នៅក្នុង Setting មិនអាចបង្កើតគណនី Master Admin បានទេ។');

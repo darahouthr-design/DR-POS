@@ -74,6 +74,240 @@ const SCOPE_CACHE_TTL_MS = 60 * 1000;
 const SCHEMA_RETRY_COOLDOWN_MS = 30 * 1000;
 const TRANSIENT_BACKOFF_MS = 8 * 1000;
 const LOG_RETENTION_DAYS = 30;
+const WS_SETTINGS_CONFIG_PREFIX = 'ws_settings_';
+
+function getSettingsConfigDocId(uid: string): string {
+  return `${WS_SETTINGS_CONFIG_PREFIX}${String(uid || '').trim()}`;
+}
+
+function parseIsoMs(raw: unknown): number {
+  if (!raw) return 0;
+  const ms = Date.parse(String(raw));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+interface WorkspaceSettingsBundle {
+  source: 'ws' | 'cfg' | 'mongo';
+  ownerEmail: string;
+  settings?: WorkspaceSettings;
+  license?: WorkspaceLicense;
+  updatedAt: string;
+  updatedAtMs: number;
+}
+
+function extractBundleFromWsRow(
+  rawRow: unknown,
+  fallbackEmail: string
+): WorkspaceSettingsBundle | null {
+  if (!rawRow || typeof rawRow !== 'object') return null;
+  const row = rawRow as {
+    owner_email?: unknown;
+    settings?: unknown;
+    license?: unknown;
+    updated_at?: unknown;
+    server_updated_at?: unknown;
+  };
+  const ownerEmail = normalizeEmail(row.owner_email || fallbackEmail);
+  const settings =
+    row.settings && typeof row.settings === 'object'
+      ? sanitizeWorkspaceSettingsForPartition(row.settings, ownerEmail)
+      : undefined;
+  const license =
+    row.license && typeof row.license === 'object'
+      ? sanitizeWorkspaceLicenseForPartition(row.license)
+      : undefined;
+  if (!settings && !license) return null;
+  const updatedAt = String(row.updated_at || row.server_updated_at || '');
+  const updatedAtMs = Math.max(parseIsoMs(row.updated_at), parseIsoMs(row.server_updated_at));
+  return {
+    source: 'ws',
+    ownerEmail,
+    ...(settings ? { settings } : {}),
+    ...(license ? { license } : {}),
+    updatedAt,
+    updatedAtMs,
+  };
+}
+
+function extractBundleFromSysCfgRow(
+  rawRow: unknown,
+  fallbackEmail: string
+): WorkspaceSettingsBundle | null {
+  if (!rawRow || typeof rawRow !== 'object') return null;
+  const row = rawRow as {
+    state?: unknown;
+    updated_at?: unknown;
+    server_updated_at?: unknown;
+  };
+  const stateObj =
+    row.state && typeof row.state === 'object' ? (row.state as Record<string, unknown>) : null;
+  if (!stateObj) return null;
+  const ownerEmail = normalizeEmail(stateObj.ownerEmail || fallbackEmail);
+  const settings =
+    stateObj.settings && typeof stateObj.settings === 'object'
+      ? sanitizeWorkspaceSettingsForPartition(stateObj.settings, ownerEmail)
+      : undefined;
+  const license =
+    stateObj.license && typeof stateObj.license === 'object'
+      ? sanitizeWorkspaceLicenseForPartition(stateObj.license)
+      : undefined;
+  if (!settings && !license) return null;
+  const updatedAt = String(stateObj.updatedAt || row.updated_at || row.server_updated_at || '');
+  const updatedAtMs = Math.max(
+    parseIsoMs(stateObj.updatedAt),
+    parseIsoMs(row.updated_at),
+    parseIsoMs(row.server_updated_at)
+  );
+  return {
+    source: 'cfg',
+    ownerEmail,
+    ...(settings ? { settings } : {}),
+    ...(license ? { license } : {}),
+    updatedAt,
+    updatedAtMs,
+  };
+}
+
+function extractBundleFromMongoDoc(
+  mongoDoc: {
+    settings?: WorkspaceSettings;
+    license?: WorkspaceLicense;
+    ownerEmail?: string;
+    updatedAt?: string;
+  } | null,
+  fallbackEmail: string
+): WorkspaceSettingsBundle | null {
+  if (!mongoDoc || (!mongoDoc.settings && !mongoDoc.license)) return null;
+  const ownerEmail = normalizeEmail(mongoDoc.ownerEmail || fallbackEmail);
+  const updatedAt = String(mongoDoc.updatedAt || '');
+  return {
+    source: 'mongo',
+    ownerEmail,
+    ...(mongoDoc.settings ? { settings: mongoDoc.settings } : {}),
+    ...(mongoDoc.license ? { license: mongoDoc.license } : {}),
+    updatedAt,
+    updatedAtMs: parseIsoMs(updatedAt),
+  };
+}
+
+function pickNewestWorkspaceBundle(bundles: Array<WorkspaceSettingsBundle | null>): {
+  settings?: WorkspaceSettings;
+  settingsSource?: WorkspaceSettingsBundle['source'];
+  settingsUpdatedAtMs: number;
+  license?: WorkspaceLicense;
+  licenseUpdatedAtMs: number;
+  ownerEmail: string;
+} {
+  const sourcePriority: Record<WorkspaceSettingsBundle['source'], number> = {
+    ws: 3,
+    cfg: 2,
+    mongo: 1,
+  };
+  const valid = bundles
+    .filter((b): b is WorkspaceSettingsBundle => Boolean(b))
+    .sort((a, b) => {
+      if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+      return sourcePriority[b.source] - sourcePriority[a.source];
+    });
+
+  let settings: WorkspaceSettings | undefined;
+  let settingsSource: WorkspaceSettingsBundle['source'] | undefined;
+  let settingsUpdatedAtMs = 0;
+  let license: WorkspaceLicense | undefined;
+  let licenseUpdatedAtMs = 0;
+  let ownerEmail = '';
+
+  for (const b of valid) {
+    if (!ownerEmail && b.ownerEmail) ownerEmail = b.ownerEmail;
+    if (!settings && b.settings) {
+      settings = b.settings;
+      settingsSource = b.source;
+      settingsUpdatedAtMs = b.updatedAtMs;
+    }
+    if (b.license) {
+      if (!license) {
+        license = b.license;
+        licenseUpdatedAtMs = b.updatedAtMs;
+      } else {
+        const curDevAt = String(license.developerUpdatedAt || '');
+        const candDevAt = String(b.license.developerUpdatedAt || '');
+        if (candDevAt > curDevAt) {
+          license = b.license;
+          licenseUpdatedAtMs = b.updatedAtMs;
+        }
+      }
+    }
+  }
+
+  return {
+    ...(settings ? { settings } : {}),
+    ...(settingsSource ? { settingsSource } : {}),
+    settingsUpdatedAtMs,
+    ...(license ? { license } : {}),
+    licenseUpdatedAtMs,
+    ownerEmail,
+  };
+}
+
+async function persistWorkspaceSettingsToSupabaseTables(
+  client: NonNullable<ReturnType<typeof getSupabaseAdminClient>>,
+  params: {
+    uid: string;
+    ownerEmail: string;
+    settings?: WorkspaceSettings;
+    license?: WorkspaceLicense;
+    nowIso: string;
+  }
+): Promise<{
+  supabaseSaved: boolean;
+  wsSaved: boolean;
+  cfgSaved: boolean;
+  errorMessage: string;
+}> {
+  const upsertRow: Record<string, unknown> = {
+    owner_uid: params.uid,
+    owner_email: params.ownerEmail,
+    updated_at: params.nowIso,
+    server_updated_at: params.nowIso,
+  };
+  if (params.settings !== undefined) {
+    upsertRow.settings = params.settings;
+  }
+  if (params.license !== undefined) {
+    upsertRow.license = params.license;
+  }
+
+  const cfgState: Record<string, unknown> = {
+    ownerUid: params.uid,
+    ownerEmail: params.ownerEmail,
+    updatedAt: params.nowIso,
+  };
+  if (params.settings !== undefined) {
+    cfgState.settings = params.settings;
+  }
+  if (params.license !== undefined) {
+    cfgState.license = params.license;
+  }
+
+  const [wsRes, cfgRes] = await Promise.all([
+    client.from('drpos_workspace_settings').upsert(upsertRow, { onConflict: 'owner_uid' }),
+    client.from('drpos_system_config').upsert(
+      {
+        id: getSettingsConfigDocId(params.uid),
+        state: cfgState,
+        updated_at: params.nowIso,
+        server_updated_at: params.nowIso,
+      },
+      { onConflict: 'id' }
+    ),
+  ]);
+
+  const wsSaved = !wsRes.error;
+  const cfgSaved = !cfgRes.error;
+  const supabaseSaved = wsSaved || cfgSaved;
+  const errorMessage = wsRes.error?.message || cfgRes.error?.message || '';
+  return { supabaseSaved, wsSaved, cfgSaved, errorMessage };
+}
 
 function makeDocId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -562,7 +796,17 @@ export async function runSupabaseStatus(
   }
 
   try {
-    const { error } = await client.from('drpos_products').select('id').limit(1);
+    const [prodPing, wsPing, cfgPing] = await Promise.all([
+      client.from('drpos_products').select('id').limit(1),
+      client.from('drpos_workspace_settings').select('owner_uid').limit(1),
+      client.from('drpos_system_config').select('id').limit(1),
+    ]);
+    const { error } = prodPing;
+    const workspaceSettingsReady = !wsPing.error;
+    const workspaceSettingsError = wsPing.error?.message || '';
+    const systemConfigReady = !cfgPing.error;
+    const systemConfigError = cfgPing.error?.message || '';
+
     if (error) {
       const missing = isSchemaMissingError(error);
       const permDenied = !missing && isPermissionDeniedError(error);
@@ -577,6 +821,10 @@ export async function runSupabaseStatus(
           connected: missing,
           schemaReady: !missing,
           permissionDenied: permDenied,
+          workspaceSettingsReady,
+          ...(workspaceSettingsError ? { workspaceSettingsError } : {}),
+          systemConfigReady,
+          ...(systemConfigError ? { systemConfigError } : {}),
           realtimeEnabled: Boolean(!missing && !permDenied && anonKey && url),
           mode: missing
             ? 'supabase-schema-pending'
@@ -596,6 +844,10 @@ export async function runSupabaseStatus(
         configured: true,
         connected: true,
         schemaReady: true,
+        workspaceSettingsReady,
+        ...(workspaceSettingsError ? { workspaceSettingsError } : {}),
+        systemConfigReady,
+        ...(systemConfigError ? { systemConfigError } : {}),
         realtimeEnabled: Boolean(anonKey && url),
         ...(anonKey && url && realtimeTopic
           ? {
@@ -663,6 +915,8 @@ export async function runSupabaseBootstrap(
     presenceRes,
     activityRes,
     wsSettingsRes,
+    sysCfgSettingsRes,
+    mongoWsFallback,
     vaultSnapshot,
   ] = await Promise.all([
     client
@@ -718,6 +972,16 @@ export async function runSupabaseBootstrap(
     scope.isWarehouse
       ? Promise.resolve({ data: null, error: null })
       : client.from('drpos_workspace_settings').select('*').eq('owner_uid', uid).maybeSingle(),
+    scope.isWarehouse
+      ? Promise.resolve({ data: null, error: null })
+      : client
+          .from('drpos_system_config')
+          .select('id, state, updated_at, server_updated_at')
+          .eq('id', getSettingsConfigDocId(uid))
+          .maybeSingle(),
+    scope.isWarehouse
+      ? Promise.resolve(null)
+      : loadWorkspaceSettingsFromMongoDirect(uid).catch(() => null),
     scope.isWarehouse ? Promise.resolve(null) : readVaultState().catch(() => null),
   ]);
 
@@ -801,31 +1065,23 @@ export async function runSupabaseBootstrap(
 
   if (!scope.isWarehouse) {
     const callerEmail = normalizeEmail(user.email || scope.masterEmail);
-    const wsRow =
-      !wsSettingsRes.error && wsSettingsRes.data
-        ? (wsSettingsRes.data as { owner_email?: string; settings?: unknown; license?: unknown })
-        : null;
-    if (wsRow?.settings && typeof wsRow.settings === 'object') {
-      bootSettings = sanitizeWorkspaceSettingsForPartition(
-        wsRow.settings,
-        normalizeEmail(wsRow.owner_email || callerEmail)
-      );
+    const wsBundle = !wsSettingsRes.error
+      ? extractBundleFromWsRow(wsSettingsRes.data, callerEmail)
+      : null;
+    const cfgBundle = !sysCfgSettingsRes.error
+      ? extractBundleFromSysCfgRow(sysCfgSettingsRes.data, callerEmail)
+      : null;
+    const mongoBundle = extractBundleFromMongoDoc(mongoWsFallback, callerEmail);
+    const picked = pickNewestWorkspaceBundle([wsBundle, cfgBundle, mongoBundle]);
+
+    if (picked.settings) {
+      bootSettings = picked.settings;
     }
-    if (wsRow?.license && typeof wsRow.license === 'object') {
-      bootLicense = sanitizeWorkspaceLicenseForPartition(wsRow.license);
+    if (picked.license) {
+      bootLicense = picked.license;
     }
 
-    if (!bootSettings || !bootLicense) {
-      const mongoFallback = await loadWorkspaceSettingsFromMongoDirect(uid).catch(() => null);
-      if (mongoFallback) {
-        if (!bootSettings && mongoFallback.settings) {
-          bootSettings = mongoFallback.settings;
-        }
-        if (!bootLicense && mongoFallback.license) {
-          bootLicense = mongoFallback.license;
-        }
-      }
-    }
+    const hasSavedSupabaseSettingsRow = Boolean(wsBundle?.settings || cfgBundle?.settings);
 
     if (vaultSnapshot) {
       const masterRec = vaultSnapshot.masterAdmins?.[callerEmail];
@@ -875,8 +1131,8 @@ export async function runSupabaseBootstrap(
           });
         }
       }
-      // Only merge vaultSubAdmins when drpos_workspace_settings has no settings row yet (migration rescue)
-      if (!wsRow?.settings && bootSettings && vaultSubAdmins.length > 0) {
+      // Only merge vaultSubAdmins when neither Supabase settings store has a saved settings row yet
+      if (!hasSavedSupabaseSettingsRow && bootSettings && vaultSubAdmins.length > 0) {
         const existingMap = new Map<string, AdminProfile>();
         for (const adm of bootSettings.adminProfiles || []) {
           const em = normalizeEmail(adm.email);
@@ -897,6 +1153,33 @@ export async function runSupabaseBootstrap(
           };
         }
       }
+    }
+
+    // Reconcile/backfill newest settings/license back into both Supabase stores if either store is missing or stale
+    const needsWsBackfill =
+      !wsSettingsRes.error &&
+      Boolean(
+        (bootSettings &&
+          (!wsBundle?.settings || picked.settingsUpdatedAtMs > (wsBundle?.updatedAtMs || 0))) ||
+          (bootLicense &&
+            (!wsBundle?.license || picked.licenseUpdatedAtMs > (wsBundle?.updatedAtMs || 0)))
+      );
+    const needsCfgBackfill =
+      !sysCfgSettingsRes.error &&
+      Boolean(
+        (bootSettings &&
+          (!cfgBundle?.settings || picked.settingsUpdatedAtMs > (cfgBundle?.updatedAtMs || 0))) ||
+          (bootLicense &&
+            (!cfgBundle?.license || picked.licenseUpdatedAtMs > (cfgBundle?.updatedAtMs || 0)))
+      );
+    if ((needsWsBackfill || needsCfgBackfill) && (bootSettings || bootLicense)) {
+      await persistWorkspaceSettingsToSupabaseTables(client, {
+        uid,
+        ownerEmail: picked.ownerEmail || callerEmail,
+        ...(bootSettings ? { settings: bootSettings } : {}),
+        ...(bootLicense ? { license: bootLicense } : {}),
+        nowIso: serverNow,
+      }).catch(() => null);
     }
   }
 
@@ -982,6 +1265,7 @@ export async function runSupabaseChanges(
     presenceRes,
     activityRes,
     wsSettingsRes,
+    sysCfgSettingsRes,
   ] = await Promise.all([
     client
       .from('drpos_products')
@@ -1060,6 +1344,14 @@ export async function runSupabaseChanges(
           .eq('owner_uid', uid)
           .gte('server_updated_at', sinceIso)
           .maybeSingle(),
+    scope.isWarehouse
+      ? Promise.resolve({ data: null, error: null })
+      : client
+          .from('drpos_system_config')
+          .select('id, state, updated_at, server_updated_at')
+          .eq('id', getSettingsConfigDocId(uid))
+          .gte('server_updated_at', sinceIso)
+          .maybeSingle(),
   ]);
 
   if (productsRes.error || ordersRes.error) {
@@ -1113,19 +1405,17 @@ export async function runSupabaseChanges(
 
   let workspaceSettings: WorkspaceSettings | undefined;
   let workspaceLicense: WorkspaceLicense | undefined;
-  if (!scope.isWarehouse && !wsSettingsRes.error && wsSettingsRes.data) {
-    const row = wsSettingsRes.data as {
-      owner_email?: string;
-      settings?: unknown;
-      license?: unknown;
-    };
-    const rowEmail = normalizeEmail(row.owner_email || user.email || scope.masterEmail);
-    if (row.settings && typeof row.settings === 'object') {
-      workspaceSettings = sanitizeWorkspaceSettingsForPartition(row.settings, rowEmail);
-    }
-    if (row.license && typeof row.license === 'object') {
-      workspaceLicense = sanitizeWorkspaceLicenseForPartition(row.license);
-    }
+  if (!scope.isWarehouse) {
+    const rowEmail = normalizeEmail(user.email || scope.masterEmail);
+    const wsDelta = !wsSettingsRes.error
+      ? extractBundleFromWsRow(wsSettingsRes.data, rowEmail)
+      : null;
+    const cfgDelta = !sysCfgSettingsRes.error
+      ? extractBundleFromSysCfgRow(sysCfgSettingsRes.data, rowEmail)
+      : null;
+    const pickedDelta = pickNewestWorkspaceBundle([wsDelta, cfgDelta]);
+    workspaceSettings = pickedDelta.settings;
+    workspaceLicense = pickedDelta.license;
   }
 
   return {
@@ -2529,6 +2819,9 @@ export async function runSupabaseDeleteWorkspace(
     Promise.resolve(
       client.from('drpos_workspace_settings').delete().eq('owner_uid', uid)
     ).catch(() => null),
+    Promise.resolve(
+      client.from('drpos_system_config').delete().eq('id', getSettingsConfigDocId(uid))
+    ).catch(() => null),
   ]);
   await client.from('drpos_tombstones').upsert(
     {
@@ -2575,51 +2868,35 @@ export async function runSupabaseSaveWorkspaceSettings(
   }
 
   const nowIso = new Date().toISOString();
-  let existingRow: { owner_email?: string; settings?: unknown; license?: unknown } | null = null;
-  if (!cleanSettings || !cleanLicense) {
-    const existingRes = await client
-      .from('drpos_workspace_settings')
-      .select('*')
-      .eq('owner_uid', user.uid)
-      .maybeSingle();
-    if (!existingRes.error && existingRes.data) {
-      existingRow = existingRes.data as {
-        owner_email?: string;
-        settings?: unknown;
-        license?: unknown;
-      };
-    }
+  let finalSettings = cleanSettings;
+  let finalLicense = cleanLicense;
+
+  if (!finalSettings || !finalLicense) {
+    const [wsRes, cfgRes, mongoFallback] = await Promise.all([
+      client.from('drpos_workspace_settings').select('*').eq('owner_uid', user.uid).maybeSingle(),
+      client
+        .from('drpos_system_config')
+        .select('id, state, updated_at, server_updated_at')
+        .eq('id', getSettingsConfigDocId(user.uid))
+        .maybeSingle(),
+      loadWorkspaceSettingsFromMongoDirect(user.uid).catch(() => null),
+    ]);
+    const existingPicked = pickNewestWorkspaceBundle([
+      !wsRes.error ? extractBundleFromWsRow(wsRes.data, ownerEmail) : null,
+      !cfgRes.error ? extractBundleFromSysCfgRow(cfgRes.data, ownerEmail) : null,
+      extractBundleFromMongoDoc(mongoFallback, ownerEmail),
+    ]);
+    if (!finalSettings) finalSettings = existingPicked.settings;
+    if (!finalLicense) finalLicense = existingPicked.license;
   }
 
-  const finalSettings =
-    cleanSettings ??
-    (existingRow?.settings && typeof existingRow.settings === 'object'
-      ? sanitizeWorkspaceSettingsForPartition(existingRow.settings, ownerEmail)
-      : undefined);
-  const finalLicense =
-    cleanLicense ??
-    (existingRow?.license ? sanitizeWorkspaceLicenseForPartition(existingRow.license) : undefined);
-
-  const upsertRow: Record<string, unknown> = {
-    owner_uid: user.uid,
-    owner_email: ownerEmail,
-    updated_at: nowIso,
-    server_updated_at: nowIso,
-  };
-  if (finalSettings !== undefined) {
-    upsertRow.settings = finalSettings;
-  }
-  if (finalLicense !== undefined) {
-    upsertRow.license = finalLicense;
-  }
-
-  const { error } = await client
-    .from('drpos_workspace_settings')
-    .upsert(upsertRow, { onConflict: 'owner_uid' });
-
-  const tableUnavailable = Boolean(
-    error && (isSchemaMissingError(error) || isPermissionDeniedError(error))
-  );
+  const supaPersist = await persistWorkspaceSettingsToSupabaseTables(client, {
+    uid: user.uid,
+    ownerEmail,
+    ...(finalSettings !== undefined ? { settings: finalSettings } : {}),
+    ...(finalLicense !== undefined ? { license: finalLicense } : {}),
+    nowIso,
+  });
 
   // Always mirror settings/license into MongoDB too (non-blocking if unconfigured)
   const mongoOk = await saveWorkspaceSettingsToMongoDirect(
@@ -2629,8 +2906,19 @@ export async function runSupabaseSaveWorkspaceSettings(
     finalLicense ?? null
   ).catch(() => false);
 
-  if (error && !tableUnavailable && !mongoOk) {
-    return { status: 500, body: { configured: true, ok: false, error: error.message } };
+  if (!supaPersist.supabaseSaved) {
+    return {
+      status: 500,
+      body: {
+        configured: true,
+        ok: false,
+        supabaseSaved: false,
+        mongoSaved: mongoOk,
+        error:
+          supaPersist.errorMessage ||
+          'Failed to persist workspace settings to Supabase tables.',
+      },
+    };
   }
 
   g.__drposSupabase?.scopeCache?.clear();
@@ -2646,20 +2934,18 @@ export async function runSupabaseSaveWorkspaceSettings(
     reconcileWarehouses: Boolean(cleanSettings),
   }).catch(() => false);
 
-  if (!error) {
-    void broadcastSupabaseDelta(user.uid, 'settings', 'updated', [user.uid]);
-  }
+  void broadcastSupabaseDelta(user.uid, 'settings', 'updated', [user.uid]);
 
-  const ok = Boolean(!error || mongoOk);
   return {
     status: 200,
     body: {
       configured: true,
-      ok,
-      supabaseSaved: !error,
+      ok: true,
+      supabaseSaved: true,
+      wsSaved: supaPersist.wsSaved,
+      cfgSaved: supaPersist.cfgSaved,
       mongoSaved: mongoOk,
       registrySynced,
-      ...(!ok && error?.message ? { error: error.message } : {}),
       ...(finalSettings ? { settings: finalSettings } : {}),
       ...(finalLicense ? { license: finalLicense } : {}),
     },
@@ -2703,20 +2989,24 @@ export async function runSupabaseSaveSalePreferences(
 
   const ownerEmail = normalizeEmail(payload.ownerEmail || user.email || scope.masterEmail);
 
-  const [existingRes, mongoFallback] = await Promise.all([
+  const [existingRes, cfgRes, mongoFallback] = await Promise.all([
     client.from('drpos_workspace_settings').select('*').eq('owner_uid', user.uid).maybeSingle(),
+    client
+      .from('drpos_system_config')
+      .select('id, state, updated_at, server_updated_at')
+      .eq('id', getSettingsConfigDocId(user.uid))
+      .maybeSingle(),
     loadWorkspaceSettingsFromMongoDirect(user.uid).catch(() => null),
   ]);
 
-  const rawRow =
-    !existingRes.error && existingRes.data
-      ? (existingRes.data as { owner_email?: string; settings?: unknown; license?: unknown })
-      : null;
+  const pickedExisting = pickNewestWorkspaceBundle([
+    !existingRes.error ? extractBundleFromWsRow(existingRes.data, ownerEmail) : null,
+    !cfgRes.error ? extractBundleFromSysCfgRow(cfgRes.data, ownerEmail) : null,
+    extractBundleFromMongoDoc(mongoFallback, ownerEmail),
+  ]);
 
   const baseSettings =
-    rawRow?.settings && typeof rawRow.settings === 'object'
-      ? sanitizeWorkspaceSettingsForPartition(rawRow.settings, normalizeEmail(rawRow.owner_email || ownerEmail))
-      : mongoFallback?.settings || sanitizeWorkspaceSettingsForPartition({}, ownerEmail);
+    pickedExisting.settings || sanitizeWorkspaceSettingsForPartition({}, ownerEmail);
 
   const currentProfiles: SaleProfile[] = Array.isArray(baseSettings.saleProfiles)
     ? baseSettings.saleProfiles
@@ -2784,27 +3074,15 @@ export async function runSupabaseSaveSalePreferences(
   };
 
   const nowIso = new Date().toISOString();
-  const upsertRow: Record<string, unknown> = {
-    owner_uid: user.uid,
-    owner_email: ownerEmail,
+  const existingLicense = pickedExisting.license;
+
+  const supaPersist = await persistWorkspaceSettingsToSupabaseTables(client, {
+    uid: user.uid,
+    ownerEmail,
     settings: finalSettings,
-    updated_at: nowIso,
-    server_updated_at: nowIso,
-  };
-  const existingLicense =
-    (rawRow?.license ? sanitizeWorkspaceLicenseForPartition(rawRow.license) : undefined) ||
-    mongoFallback?.license;
-  if (existingLicense !== undefined) {
-    upsertRow.license = existingLicense;
-  }
-
-  const { error } = await client
-    .from('drpos_workspace_settings')
-    .upsert(upsertRow, { onConflict: 'owner_uid' });
-
-  const tableUnavailable = Boolean(
-    error && (isSchemaMissingError(error) || isPermissionDeniedError(error))
-  );
+    ...(existingLicense !== undefined ? { license: existingLicense } : {}),
+    nowIso,
+  });
 
   const mongoOk = await saveWorkspaceSettingsToMongoDirect(
     user.uid,
@@ -2813,19 +3091,30 @@ export async function runSupabaseSaveSalePreferences(
     existingLicense ?? null
   ).catch(() => false);
 
-  if (error && !tableUnavailable) {
-    return { status: 500, body: { configured: true, ok: false, error: error.message } };
+  if (!supaPersist.supabaseSaved) {
+    return {
+      status: 500,
+      body: {
+        configured: true,
+        ok: false,
+        supabaseSaved: false,
+        mongoSaved: mongoOk,
+        error:
+          supaPersist.errorMessage ||
+          'Failed to save sale preferences to Supabase',
+      },
+    };
   }
 
-  if (!tableUnavailable) {
-    void broadcastSupabaseDelta(user.uid, 'settings', 'updated', [user.uid]);
-  }
+  void broadcastSupabaseDelta(user.uid, 'settings', 'updated', [user.uid]);
 
   return {
     status: 200,
     body: {
       configured: true,
-      ok: Boolean(!error || mongoOk),
+      ok: true,
+      supabaseSaved: true,
+      mongoSaved: mongoOk,
       preferences: nextPrefs,
       settings: finalSettings,
     },

@@ -263,6 +263,17 @@ export function markFirestoreWriteQuotaExhausted(ms = 60 * 60 * 1000): void {
   }
 }
 
+export function clearFirestoreWriteQuotaExhausted(): void {
+  fsWriteQuotaCooldownUntil = 0;
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(FS_QUOTA_COOLDOWN_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function isFirestoreWriteQuotaCooldownActive(): boolean {
   if (Date.now() < fsWriteQuotaCooldownUntil) return true;
   try {
@@ -321,6 +332,16 @@ export function handleFirestoreError(
 
 async function testConnection() {
   await firestorePersistenceReady;
+  if (typeof window !== 'undefined') {
+    await new Promise((r) => window.setTimeout(r, 1500));
+    try {
+      if (window.sessionStorage?.getItem('drpos_supa_configured_hint') === '1') {
+        return;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
   if (isFirestoreWriteQuotaCooldownActive()) {
     return;
   }
