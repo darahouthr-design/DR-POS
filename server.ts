@@ -413,8 +413,10 @@ async function startServer() {
     {
       runMongoAnalytics,
       runMongoChanges,
+      runMongoGetWorkspaceSettings,
       runMongoQueryOrders,
       runMongoQueryStockLogs,
+      runMongoSaveWorkspaceSettings,
       runMongoStatus,
       runMongoSync,
     },
@@ -795,8 +797,18 @@ async function startServer() {
         res.status(result.status).json(result.body);
         return;
       }
+      if (action === 'workspace-settings') {
+        const result = await runMongoGetWorkspaceSettings(headers);
+        res.status(result.status).json(result.body);
+        return;
+      }
       if (req.method !== 'POST') {
         res.status(405).json({ error: 'POST required for this action' });
+        return;
+      }
+      if (action === 'save-workspace-settings') {
+        const result = await runMongoSaveWorkspaceSettings(headers, payload);
+        res.status(result.status).json(result.body);
         return;
       }
       if (action === 'sync') {
@@ -889,6 +901,8 @@ async function startServer() {
         'upsert-presence': supaMod.runSupabaseUpsertPresence,
         'log-activity': supaMod.runSupabaseLogActivity,
         'purge-expired-logs': supaMod.runSupabasePurgeExpiredLogs,
+        'save-settings': supaMod.runSupabaseSaveWorkspaceSettings,
+        'save-sale-preferences': supaMod.runSupabaseSaveSalePreferences,
         backfill: supaMod.runSupabaseBackfill,
         'delete-workspace': (h) => supaMod.runSupabaseDeleteWorkspace(h),
       };

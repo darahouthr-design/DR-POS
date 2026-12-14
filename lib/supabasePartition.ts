@@ -2770,21 +2770,23 @@ export async function runSupabaseSaveWorkspaceSettings(
     finalLicense ?? null
   ).catch(() => false);
 
-  if (error && !tableUnavailable) {
+  if (error && !tableUnavailable && !mongoOk) {
     return { status: 500, body: { configured: true, ok: false, error: error.message } };
   }
 
-  if (!tableUnavailable) {
+  if (!error) {
     void broadcastSupabaseDelta(user.uid, 'settings', 'updated', [user.uid]);
   }
 
+  const ok = Boolean(!error || mongoOk);
   return {
     status: 200,
     body: {
       configured: true,
-      ok: Boolean(!error || mongoOk),
+      ok,
       supabaseSaved: !error,
       mongoSaved: mongoOk,
+      ...(!ok && error?.message ? { error: error.message } : {}),
       ...(finalSettings ? { settings: finalSettings } : {}),
       ...(finalLicense ? { license: finalLicense } : {}),
     },
