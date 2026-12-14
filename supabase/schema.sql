@@ -966,3 +966,16 @@ GRANT EXECUTE ON FUNCTION public.delete_pos_order_atomic(TEXT, TEXT, TEXT) TO se
 
 REVOKE ALL ON FUNCTION public.adjust_product_stock_atomic(TEXT, TEXT, INTEGER, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.adjust_product_stock_atomic(TEXT, TEXT, INTEGER, TEXT, TEXT, TEXT, TEXT) TO service_role;
+
+-- 11. Developer Vault / System Config (Sub-Admin registry, license validity, OTPs)
+CREATE TABLE IF NOT EXISTS public.drpos_system_config (
+  id TEXT PRIMARY KEY,
+  state JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TEXT NOT NULL DEFAULT '',
+  server_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.drpos_system_config ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.drpos_system_config FROM PUBLIC, anon, authenticated;
+GRANT ALL PRIVILEGES ON TABLE public.drpos_system_config TO service_role;
+

@@ -766,6 +766,15 @@ export interface TranslationDict {
     confirmDeleteTitle: string;
     confirmDeleteBody: string;
     confirmDeleteBtn: string;
+    purgeFirestoreBtn: string;
+    purgeFirestoreTitle: string;
+    purgeFirestoreBody: string;
+    purgeFirestoreConfirmBtn: string;
+    purgeFirestoreRunning: string;
+    purgeFirestoreDoneMsg: string;
+    purgeFirestoreEmptyMsg: string;
+    purgeFirestoreQuotaMsg: string;
+    purgeFirestoreErrorMsg: string;
     errInvalidSubAdminEmail: string;
     errAlreadyMasterEmail: string;
     errSubAdminExists: string;
@@ -1606,6 +1615,20 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       confirmDeleteBody:
         'ការលុបគណនីនឹងលុបទិន្នន័យទំនិញ និងរបាយការណ៍លក់ទាំងអស់របស់គណនី Gmail នេះជាអចិន្ត្រៃយ៍។ តើអ្នកពិតជាចង់បន្តមែនទេ?',
       confirmDeleteBtn: 'យល់ព្រម Delete Account',
+      purgeFirestoreBtn: 'សម្អាតទិន្នន័យ Firestore',
+      purgeFirestoreTitle: 'បញ្ជាក់ការសម្អាត Cloud Firestore',
+      purgeFirestoreBody:
+        'សកម្មភាពនេះនឹងលុបទិន្នន័យប្រតិបត្តិការ (ទំនិញ វិក្កយបត្រ បុគ្គលិកលក់ កំណត់ត្រាស្តុក តម្លៃ អតិថិជនមានបញ្ហា និងសកម្មភាព Sale) ចេញពី Cloud Firestore បន្ទាប់ពីផ្ទៀងផ្ទាត់ថាទិន្នន័យទាំងអស់ត្រូវបានរក្សាទុកក្នុង Supabase រួចរាល់។ ទិន្នន័យគ្រប់គ្រងគណនី និងអាជ្ញាប័ណ្ណនឹងត្រូវរក្សាទុកដដែល។',
+      purgeFirestoreConfirmBtn: 'យល់ព្រមសម្អាត Firestore',
+      purgeFirestoreRunning: 'កំពុងសម្អាតទិន្នន័យ...',
+      purgeFirestoreDoneMsg:
+        'បានសម្អាតទិន្នន័យប្រតិបត្តិការ {count} ឯកសារចេញពី Cloud Firestore រួចរាល់ (រក្សាទុកតែទិន្នន័យគ្រប់គ្រងប៉ុណ្ណោះ)។',
+      purgeFirestoreEmptyMsg:
+        'Cloud Firestore មានតែទិន្នន័យគ្រប់គ្រងស្រាប់ហើយ (មិនមានទិន្នន័យប្រតិបត្តិការត្រូវលុបទៀតទេ)។',
+      purgeFirestoreQuotaMsg:
+        'បានសម្អាត {count} ឯកសារ មុនពេលដល់កម្រិតកូតាប្រចាំថ្ងៃរបស់ Firestore។ សូមព្យាយាមម្ដងទៀតពេលកូតា Reset។',
+      purgeFirestoreErrorMsg:
+        'មិនអាចសម្អាត Firestore បានទេនៅពេលនេះ (សូមពិនិត្យការតភ្ជាប់ Supabase)។',
       errInvalidSubAdminEmail: 'សូមបញ្ចូលអាសយដ្ឋាន Gmail សម្រាប់ Admin រង អោយបានត្រឹមត្រូវ។',
       errAlreadyMasterEmail: 'Gmail នេះជា «Master Admin» រួចហើយ! សូមប្រើ Gmail ថ្មីផ្សេងទៀតសម្រាប់ Admin រង (Admin 2, 3...)។',
       errSubAdminExists: 'Gmail ({email}) មានក្នុងបញ្ជី Switch Account រួចហើយ!',
@@ -2460,6 +2483,20 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       confirmDeleteBody:
         'Deleting this account will permanently erase all products and sales reports under this Gmail. Do you want to continue?',
       confirmDeleteBtn: 'Confirm Delete Account',
+      purgeFirestoreBtn: 'Clean Firestore Operational Data',
+      purgeFirestoreTitle: 'Clean Non-Management Firestore Data',
+      purgeFirestoreBody:
+        'This removes operational records (products, orders, sales staff, prices, stock logs, problem customers, and activity telemetry) from Cloud Firestore after verifying Supabase has them backed up. Management, roles, and license data remain untouched.',
+      purgeFirestoreConfirmBtn: 'Clean Firestore Data',
+      purgeFirestoreRunning: 'Cleaning Firestore...',
+      purgeFirestoreDoneMsg:
+        'Cleaned {count} operational documents from Cloud Firestore (only management data remains).',
+      purgeFirestoreEmptyMsg:
+        'Cloud Firestore already contains only management data (0 operational documents remaining).',
+      purgeFirestoreQuotaMsg:
+        'Cleaned {count} documents before hitting Firestore daily free quota. Please try again after quota reset.',
+      purgeFirestoreErrorMsg:
+        'Unable to clean Firestore right now (please check Supabase connection).',
       errInvalidSubAdminEmail: 'Please enter a valid Gmail address for the Sub-Admin.',
       errAlreadyMasterEmail: 'This Gmail is already the Master Admin! Please use another Gmail for Sub-Admin.',
       errSubAdminExists: 'Gmail ({email}) is already in the Switch Account list!',
@@ -3314,6 +3351,20 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       confirmDeleteBody:
         '계정을 삭제하면 이 Gmail 계정의 모든 상품과 매출 데이터가 영구적으로 삭제됩니다. 계속하시겠습니까?',
       confirmDeleteBtn: '계정 삭제 확인',
+      purgeFirestoreBtn: 'Firestore 운영 데이터 정리',
+      purgeFirestoreTitle: 'Firestore 비관리 데이터 정리 확인',
+      purgeFirestoreBody:
+        '모든 운영 데이터(상품, 주문, 판매 직원, 가격, 재고 로그, 문제 고객 및 활동 기록)가 Supabase에 안전하게 보관되었는지 확인한 후 Cloud Firestore에서 삭제합니다. 관리자 계정, 권한 및 라이선스 데이터는 그대로 유지됩니다.',
+      purgeFirestoreConfirmBtn: 'Firestore 데이터 정리',
+      purgeFirestoreRunning: 'Firestore 정리 중...',
+      purgeFirestoreDoneMsg:
+        'Cloud Firestore에서 운영 문서 {count}개를 정리했습니다(관리 데이터만 유지).',
+      purgeFirestoreEmptyMsg:
+        'Cloud Firestore에는 이미 관리 데이터만 남아 있습니다(삭제할 운영 문서 없음).',
+      purgeFirestoreQuotaMsg:
+        '일일 무료 할당량 도달 전 {count}개 문서를 정리했습니다. 할당량 초기화 후 다시 시도하세요.',
+      purgeFirestoreErrorMsg:
+        '현재 Firestore를 정리할 수 없습니다(Supabase 연결을 확인하세요).',
       errInvalidSubAdminEmail: '서브 관리자용 유효한 Gmail 주소를 입력하세요.',
       errAlreadyMasterEmail: '이 Gmail은 이미 마스터 관리자입니다! 다른 Gmail을 입력하세요.',
       errSubAdminExists: 'Gmail ({email})은 이미 전환 계정 목록에 있습니다!',

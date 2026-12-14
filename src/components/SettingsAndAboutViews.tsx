@@ -40,6 +40,7 @@ import { PushAlertControlCard } from './PushAlertControlCard';
 import { Button, Field, ProductImage, Surface, inputClass } from './ui';
 import posVersionManifest from '../posVersion.json';
 import type { PushUiState } from '../services/pushNotificationsClient';
+import type { FirestorePurgeResult } from '../services/firestoreWorkspace';
 import {
   cleanSaleNameDisplay,
   getCurrencyMeta,
@@ -116,6 +117,7 @@ interface SettingsViewProps {
   pushState?: PushUiState;
   onEnablePush?: () => Promise<void>;
   onTestPushAndVoice?: () => Promise<{ ok: boolean; error?: string }>;
+  onPurgeNonManagementFirestore?: () => Promise<FirestorePurgeResult>;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -143,6 +145,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   pushState = 'permission-default',
   onEnablePush,
   onTestPushAndVoice,
+  onPurgeNonManagementFirestore,
 }) => {
   const { t } = useI18n();
   const isAdminRole = session.role === 'admin';
@@ -218,8 +221,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [staffAddress, setStaffAddress] = useState('');
   const [uploadingStaffPhoto, setUploadingStaffPhoto] = useState(false);
 
-  // Delete Account Dialog
+  // Delete Account Dialog & Firestore Non-Mgmt Cleanup Dialog
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [confirmPurgeFsOpen, setConfirmPurgeFsOpen] = useState(false);
+  const [purgingFsBusy, setPurgingFsBusy] = useState(false);
+  const [purgeFsFeedback, setPurgeFsFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   // Active Form Cart Pop-Up Modal
   type SettingsModalId =
@@ -1558,10 +1567,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                     <button
                                       type="button"
                                       onClick={async () => {
+                                        setAdminActionFeedback(null);
                                         const filtered = adminProfilesList.filter(
                                           (x) => x.email.toLowerCase() !== adm.email.toLowerCase()
                                         );
-                                        await onSaveSettings({ adminProfiles: filtered });
+                                        const saved = await onSaveSettings({ adminProfiles: filtered });
+                                        if (saved === false) {
+                                          setAdminActionFeedback({
+                                            type: 'error',
+                                            message:
+                                              'មិនអាចលុប Admin រងនេះបានទេ។ សូមពិនិត្យការតភ្ជាប់អ៊ីនធឺណិត រួចព្យាយាមម្ដងទៀត។',
+                                          });
+                                          return;
+                                        }
                                         if (isCurrent) {
                                           await onSwitchOperatorEmail(masterEmailClean);
                                         }
@@ -3017,35 +3035,149 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
       </AnimatePresence>
 
-      {/* 8. Sign out & Delete Account */}
-      <Surface className="p-4 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="min-w-0 space-y-0.5">
-          <h3 className="text-sm sm:text-base font-semibold text-foreground">
-            {t.settings.accountSessionTitle}
-          </h3>
-          {t.settings.accountSessionSubtitle && (
-            <p className="text-xs text-muted leading-relaxed">
-              {t.settings.accountSessionSubtitle}
-            </p>
-          )}
-        </div>
-        <div className="grid grid-cols-1 sm:flex sm:items-center gap-2.5 shrink-0">
-          <Button tone="quiet" onClick={onLogout} className="w-full sm:w-auto whitespace-nowrap">
-            <LogOut className="h-4 w-4 shrink-0" />
-            <span>{t.settings.signOutSwitchBtn}</span>
-          </Button>
-          {activeOperatorClean === masterEmailClean && (
-            <Button
-              tone="danger"
-              onClick={() => setConfirmDeleteOpen(true)}
-              className="w-full sm:w-auto whitespace-nowrap"
-            >
-              <UserX className="h-4 w-4 shrink-0" />
-              <span>{t.settings.deleteAccountBtn}</span>
+      {/* 8. Sign out, Firestore Operational Cleanup & Delete Account */}
+      <Surface className="p-4 sm:p-6 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="min-w-0 space-y-0.5">
+            <h3 className="text-sm sm:text-base font-semibold text-foreground">
+              {t.settings.accountSessionTitle}
+            </h3>
+            {t.settings.accountSessionSubtitle && (
+              <p className="text-xs text-muted leading-relaxed">
+                {t.settings.accountSessionSubtitle}
+              </p>
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:flex sm:items-center sm:flex-wrap gap-2.5 shrink-0">
+            <Button tone="quiet" onClick={onLogout} className="w-full sm:w-auto whitespace-nowrap">
+              <LogOut className="h-4 w-4 shrink-0" />
+              <span>{t.settings.signOutSwitchBtn}</span>
             </Button>
-          )}
+            {activeOperatorClean === masterEmailClean && onPurgeNonManagementFirestore && (
+              <Button
+                tone="quiet"
+                disabled={purgingFsBusy}
+                onClick={() => {
+                  setPurgeFsFeedback(null);
+                  setConfirmPurgeFsOpen(true);
+                }}
+                className="w-full sm:w-auto whitespace-nowrap border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
+              >
+                {purgingFsBusy ? (
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                ) : (
+                  <Trash2 className="h-4 w-4 shrink-0" />
+                )}
+                <span>
+                  {purgingFsBusy ? t.settings.purgeFirestoreRunning : t.settings.purgeFirestoreBtn}
+                </span>
+              </Button>
+            )}
+            {activeOperatorClean === masterEmailClean && (
+              <Button
+                tone="danger"
+                onClick={() => setConfirmDeleteOpen(true)}
+                className="w-full sm:w-auto whitespace-nowrap"
+              >
+                <UserX className="h-4 w-4 shrink-0" />
+                <span>{t.settings.deleteAccountBtn}</span>
+              </Button>
+            )}
+          </div>
         </div>
+        {purgeFsFeedback && (
+          <div
+            className={`flex items-start gap-2 rounded-lg px-3 py-2 text-xs ${
+              purgeFsFeedback.type === 'success'
+                ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'bg-danger/10 text-danger'
+            }`}
+          >
+            {purgeFsFeedback.type === 'success' ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            )}
+            <span className="leading-relaxed">{purgeFsFeedback.message}</span>
+          </div>
+        )}
       </Surface>
+
+      {confirmPurgeFsOpen && onPurgeNonManagementFirestore && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-foreground/65 p-0 sm:p-4"
+        >
+          <Surface className="w-full max-w-md rounded-t-2xl sm:rounded-card p-5 sm:p-6 space-y-4 pb-safe">
+            <div className="mx-auto h-1 w-10 rounded-full bg-border sm:hidden" />
+            <h3 className="text-base font-semibold text-foreground">
+              {t.settings.purgeFirestoreTitle}
+            </h3>
+            <p className="text-sm text-muted leading-relaxed">
+              {t.settings.purgeFirestoreBody}
+            </p>
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+              <Button
+                tone="quiet"
+                disabled={purgingFsBusy}
+                onClick={() => setConfirmPurgeFsOpen(false)}
+                className="w-full sm:w-auto"
+              >
+                {t.common.cancel}
+              </Button>
+              <Button
+                tone="danger"
+                disabled={purgingFsBusy}
+                onClick={async () => {
+                  setPurgingFsBusy(true);
+                  setConfirmPurgeFsOpen(false);
+                  try {
+                    const res = await onPurgeNonManagementFirestore();
+                    if (res.quotaExceeded) {
+                      setPurgeFsFeedback({
+                        type: 'error',
+                        message: t.settings.purgeFirestoreQuotaMsg.replace(
+                          '{count}',
+                          String(res.totalDeleted)
+                        ),
+                      });
+                    } else if (!res.ok) {
+                      setPurgeFsFeedback({
+                        type: 'error',
+                        message: t.settings.purgeFirestoreErrorMsg,
+                      });
+                    } else if (res.totalDeleted === 0) {
+                      setPurgeFsFeedback({
+                        type: 'success',
+                        message: t.settings.purgeFirestoreEmptyMsg,
+                      });
+                    } else {
+                      setPurgeFsFeedback({
+                        type: 'success',
+                        message: t.settings.purgeFirestoreDoneMsg.replace(
+                          '{count}',
+                          String(res.totalDeleted)
+                        ),
+                      });
+                    }
+                  } catch {
+                    setPurgeFsFeedback({
+                      type: 'error',
+                      message: t.settings.purgeFirestoreErrorMsg,
+                    });
+                  } finally {
+                    setPurgingFsBusy(false);
+                  }
+                }}
+                className="w-full sm:w-auto"
+              >
+                {t.settings.purgeFirestoreConfirmBtn}
+              </Button>
+            </div>
+          </Surface>
+        </div>
+      )}
 
       {confirmDeleteOpen && (
         <div

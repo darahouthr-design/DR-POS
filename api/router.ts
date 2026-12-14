@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import {
   readJsonBody,
   runAuthGateCheck,
+  runDeveloperMigrateFirestore,
   runDeveloperOverview,
   runRegisterMaster,
   runSyncWorkspace,
@@ -336,6 +337,11 @@ export default async function handler(
       }
       case 'developer/master-admins/password': {
         const result = await runDeveloperUpdateMasterPassword(headers, body);
+        sendJson(res, result.status, result.body);
+        return;
+      }
+      case 'developer/migrate-firestore': {
+        const result = await runDeveloperMigrateFirestore(headers, body);
         sendJson(res, result.status, result.body);
         return;
       }

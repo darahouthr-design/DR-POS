@@ -393,6 +393,7 @@ async function startServer() {
     {
       DEFAULT_TELEGRAM_URL,
       runAuthGateCheck,
+      runDeveloperMigrateFirestore,
       runDeveloperOverview,
       runRegisterMaster,
       runSyncWorkspace,
@@ -565,7 +566,24 @@ async function startServer() {
   app.post(
     '/api/developer/sync-workspace',
     safeAsync(async (req, res) => {
-      const result = await runSyncWorkspace(req.body || {}, mirrorVaultToLocalDb);
+      const result = await runSyncWorkspace(
+        req.body || {},
+        mirrorVaultToLocalDb,
+        req.headers as Record<string, string | string[] | undefined>
+      );
+      res.status(result.status).json(result.body);
+    })
+  );
+
+  // One-time / manual Developer-authenticated Firestore -> Supabase migration + RLS verification
+  app.post(
+    '/api/developer/migrate-firestore',
+    safeAsync(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await runDeveloperMigrateFirestore(
+        req.headers as Record<string, string | string[] | undefined>,
+        req.body || {}
+      );
       res.status(result.status).json(result.body);
     })
   );

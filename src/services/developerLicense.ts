@@ -16,6 +16,7 @@ import {
   markFirestoreWriteQuotaExhausted,
   OperationType,
 } from '../firebase';
+import { isSupabaseConfiguredOnServer } from './supabasePartitionClient';
 import type { AdminProfile, WarehouseManagerProfile, WorkspaceLicense } from '../types';
 
 export interface MasterAdminLicenseRecord {
@@ -178,6 +179,9 @@ function unpackClientVaultMaps(data: Partial<ClientVaultState>): {
 }
 
 async function fetchClientVault(forceServer = false): Promise<ClientVaultState> {
+  if (isFirestoreWriteQuotaCooldownActive()) {
+    throw new Error('Quota exceeded.');
+  }
   const vaultPath = `developerVault/${CLIENT_VAULT_DOC_ID}`;
   const vaultRef = doc(db, 'developerVault', CLIENT_VAULT_DOC_ID);
   let snap;
@@ -539,7 +543,7 @@ export function getLicenseCountdown(
 export async function checkEmailAuthGate(email: string): Promise<GateCheckResult> {
   const cleanEmail = email.trim().toLowerCase();
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), 4000) : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 6500) : null;
   try {
     const res = await fetch('/api/auth/gate-check', {
       method: 'POST',
@@ -552,9 +556,24 @@ export async function checkEmailAuthGate(email: string): Promise<GateCheckResult
       return parsed.data;
     }
   } catch {
-    // Fallback to Firestore vault
+    // Fallback to Firestore vault only when Supabase is not configured and Firestore quota is clear
   } finally {
     if (timer) clearTimeout(timer);
+  }
+
+  if (isSupabaseConfiguredOnServer() || isFirestoreWriteQuotaCooldownActive()) {
+    return {
+      isSubAdmin: false,
+      masterEmail: '',
+      isRegisteredMaster: false,
+      isWarehouseManager: false,
+      warehouseMasterEmail: '',
+      warehouseMasterUid: '',
+      assignedAdminEmail: '',
+      warehouseName: '',
+      warehouseActive: true,
+      telegramUrl: DEFAULT_TELEGRAM_URL,
+    };
   }
 
   try {
@@ -727,6 +746,10 @@ export async function syncWorkspaceLicenseWithServer(
   const apiRes = await fetchFromServerApi();
   if (apiRes) {
     return apiRes;
+  }
+
+  if (isFirestoreWriteQuotaCooldownActive()) {
+    return null;
   }
 
   try {
@@ -924,6 +947,7 @@ export async function unregisterWorkspaceAccountRegistry(payload: {
   let removedMaster = false;
   const removedSubs = new Set<string>();
 
+  let serverDeleted = false;
   try {
     const token = await auth.currentUser?.getIdToken().catch(() => '');
     if (token) {
@@ -948,6 +972,7 @@ export async function unregisterWorkspaceAccountRegistry(payload: {
         removedSubEmails?: string[];
       }>(res);
       if (res.ok && parsed.isJson && parsed.data?.ok) {
+        serverDeleted = true;
         removedMaster = Boolean(parsed.data.removedMaster);
         for (const se of parsed.data.removedSubEmails || []) {
           if (se) removedSubs.add(String(se).trim().toLowerCase());
@@ -958,7 +983,14 @@ export async function unregisterWorkspaceAccountRegistry(payload: {
     // Fallback / verify directly against Firestore developerVault below
   }
 
-  // Always verify and clean Firestore developerVault directly so realtime snapshots update immediately
+  if ((serverDeleted && isSupabaseConfiguredOnServer()) || isFirestoreWriteQuotaCooldownActive()) {
+    return {
+      removedMaster,
+      removedSubEmails: Array.from(removedSubs),
+    };
+  }
+
+  // Verify and clean Firestore developerVault only when Supabase is inactive and Firestore quota allows
   try {
     const vault = await fetchClientVault(true);
     let changed = false;

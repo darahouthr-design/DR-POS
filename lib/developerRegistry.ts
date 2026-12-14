@@ -7,6 +7,14 @@ import {
   deleteMasterCredentialByEmail,
   getAllDecryptedMasterPasswordsMap,
 } from './masterCredentials.js';
+import {
+  broadcastSupabaseDelta,
+  getSupabaseAdminClient,
+  getSupabasePublicAnonKey,
+  getSupabaseUrl,
+  isSchemaMissingError,
+  isSupabaseConfigured,
+} from './supabaseClient.js';
 
 export const DEFAULT_DEVELOPER_KEY = '975596700@houtdara';
 export const DEFAULT_TELEGRAM_URL = 'https://t.me/Hout_Dara_HR';
@@ -555,13 +563,18 @@ export function mergeVaultStates(
   };
 }
 
-const VAULT_READ_CACHE_TTL_MS = 15_000;
+const VAULT_READ_CACHE_TTL_MS = 10_000;
 const VAULT_QUOTA_COOLDOWN_MS = 120_000;
+const SUPA_CONFIG_TABLE = 'drpos_system_config';
 const VAULT_MONGO_COLLECTION = 'drpos_system_config';
 const VAULT_MONGO_DOC_ID = 'developer_vault_v1';
+const MIGRATION_MARKER_DOC_ID = 'firestore_vault_migration_v1';
 let cachedVaultSnapshot: { loaded: LoadedVault; fetchedAt: number } | null = null;
 let inflightVaultFetch: Promise<LoadedVault | null> | null = null;
 let firestoreQuotaCooldownUntil = 0;
+let supabaseConfigMissingUntil = 0;
+let firestoreMigratedConfirmed = false;
+let inflightMigrationPromise: Promise<void> | null = null;
 
 function invalidateVaultReadCache(): void {
   cachedVaultSnapshot = null;
@@ -628,6 +641,565 @@ function sanitizeMongoVaultDoc(raw: unknown): DeveloperVaultState | null {
   };
 }
 
+interface SupabaseWorkspaceSettingsRow {
+  owner_uid?: string;
+  owner_email?: string;
+  settings?: unknown;
+  license?: unknown;
+  updated_at?: string;
+}
+
+function mergeMasterLicenseRecordPreferNewest(
+  existing: MasterAdminLicenseRecord | undefined,
+  incoming: MasterAdminLicenseRecord
+): MasterAdminLicenseRecord {
+  if (!existing) return incoming;
+  const incDev = incoming.developerUpdatedAt || '';
+  const extDev = existing.developerUpdatedAt || '';
+  if (incDev > extDev) {
+    return {
+      ...incoming,
+      uid: incoming.uid || existing.uid,
+      displayName: incoming.displayName || existing.displayName,
+    };
+  }
+  if (extDev > incDev) {
+    return {
+      ...existing,
+      uid: existing.uid || incoming.uid,
+      displayName: existing.displayName || incoming.displayName,
+    };
+  }
+  const incExp = incoming.expireAt ? new Date(incoming.expireAt).getTime() : 0;
+  const extExp = existing.expireAt ? new Date(existing.expireAt).getTime() : 0;
+  if (!Number.isNaN(incExp) && !Number.isNaN(extExp) && incExp > extExp) {
+    return {
+      ...incoming,
+      uid: incoming.uid || existing.uid,
+      displayName: incoming.displayName || existing.displayName,
+    };
+  }
+  return {
+    ...existing,
+    uid: existing.uid || incoming.uid,
+    displayName: existing.displayName || incoming.displayName,
+  };
+}
+
+function reconcileVaultWithWorkspaceRows(
+  baseConfig: DeveloperVaultState | null,
+  wsRows: SupabaseWorkspaceSettingsRow[]
+): DeveloperVaultState | null {
+  if (!baseConfig && wsRows.length === 0) return null;
+
+  const working: DeveloperVaultState = baseConfig
+    ? {
+        telegramUrl: baseConfig.telegramUrl || DEFAULT_TELEGRAM_URL,
+        masterAdmins: { ...baseConfig.masterAdmins },
+        subAdminEmails: { ...baseConfig.subAdminEmails },
+        warehouseEmails: { ...(baseConfig.warehouseEmails || {}) },
+        otpChallenges: pruneOtpChallenges(baseConfig.otpChallenges),
+        updatedAt: baseConfig.updatedAt || '',
+      }
+    : createDefaultVaultState();
+
+  for (const row of wsRows) {
+    const masterEmail = normalizeEmail(row.owner_email || '');
+    const masterUid = String(row.owner_uid || '').trim();
+    if (!masterEmail || !masterEmail.includes('@')) continue;
+
+    const settingsObj =
+      row.settings && typeof row.settings === 'object'
+        ? (row.settings as Record<string, unknown>)
+        : null;
+    const licenseObj =
+      row.license && typeof row.license === 'object'
+        ? (row.license as Record<string, unknown>)
+        : null;
+
+    const rowUpdatedAt = String(row.updated_at || '');
+    const displayName = String(
+      settingsObj?.personalName ||
+        working.masterAdmins[masterEmail]?.displayName ||
+        masterEmail.split('@')[0] ||
+        'Admin'
+    ).trim();
+
+    if (licenseObj) {
+      const candidateMaster: MasterAdminLicenseRecord = {
+        email: masterEmail,
+        ...(masterUid ? { uid: masterUid } : {}),
+        displayName,
+        trialStartedAt: String(licenseObj.trialStartedAt || new Date().toISOString()),
+        expireAt: String(
+          licenseObj.expireAt || addMonthsOrYearsIso(new Date(), 'months', 1)
+        ),
+        planType: licenseObj.planType === 'paid' ? 'paid' : 'trial',
+        developerUpdatedAt: String(licenseObj.developerUpdatedAt || ''),
+      };
+      working.masterAdmins[masterEmail] = mergeMasterLicenseRecordPreferNewest(
+        working.masterAdmins[masterEmail],
+        candidateMaster
+      );
+    } else if (!working.masterAdmins[masterEmail]) {
+      const now = new Date();
+      working.masterAdmins[masterEmail] = {
+        email: masterEmail,
+        ...(masterUid ? { uid: masterUid } : {}),
+        displayName,
+        trialStartedAt: now.toISOString(),
+        expireAt: addMonthsOrYearsIso(now, 'months', 1),
+        planType: 'trial',
+        developerUpdatedAt: '',
+      };
+    }
+
+    const rowIsNewerThanConfig =
+      !baseConfig ||
+      !baseConfig.updatedAt ||
+      (rowUpdatedAt && rowUpdatedAt > baseConfig.updatedAt) ||
+      !baseConfig.masterAdmins[masterEmail];
+
+    if (rowIsNewerThanConfig && settingsObj) {
+      if (Array.isArray(settingsObj.adminProfiles)) {
+        for (const [subKey, subVal] of Object.entries(working.subAdminEmails)) {
+          if (normalizeEmail(subVal.masterEmail) === masterEmail) {
+            delete working.subAdminEmails[subKey];
+          }
+        }
+        for (const rawSa of settingsObj.adminProfiles) {
+          if (!rawSa || typeof rawSa !== 'object') continue;
+          const sa = rawSa as Partial<AdminProfile>;
+          const saEmail = normalizeEmail(sa.email || '');
+          if (!saEmail || !saEmail.includes('@') || saEmail === masterEmail || sa.isMaster) {
+            continue;
+          }
+          if (working.masterAdmins[saEmail]) continue;
+          working.subAdminEmails[saEmail] = {
+            email: saEmail,
+            masterEmail,
+            name: String(sa.name || saEmail.split('@')[0] || 'Admin').trim(),
+            createdAt: String(sa.createdAt || rowUpdatedAt || new Date().toISOString()),
+          };
+        }
+      }
+
+      if (Array.isArray(settingsObj.warehouseProfiles)) {
+        if (!working.warehouseEmails) working.warehouseEmails = {};
+        for (const [whKey, whVal] of Object.entries(working.warehouseEmails)) {
+          if (normalizeEmail(whVal.masterEmail) === masterEmail) {
+            delete working.warehouseEmails[whKey];
+          }
+        }
+        for (const rawWh of settingsObj.warehouseProfiles) {
+          if (!rawWh || typeof rawWh !== 'object') continue;
+          const wp = rawWh as Partial<WarehouseManagerProfile>;
+          const whEmail = normalizeEmail(wp.email || '');
+          const whUid = String(wp.uid || '').trim();
+          if (
+            !whEmail ||
+            !whEmail.includes('@') ||
+            whEmail === masterEmail ||
+            !whUid ||
+            !masterUid
+          ) {
+            continue;
+          }
+          if (working.masterAdmins[whEmail] || working.subAdminEmails[whEmail]) continue;
+          working.warehouseEmails[whEmail] = {
+            uid: whUid,
+            email: whEmail,
+            masterEmail,
+            masterUid,
+            name: String(wp.name || whEmail.split('@')[0] || 'Warehouse').trim(),
+            assignedAdminEmail: normalizeEmail(wp.assignedAdminEmail || masterEmail) || masterEmail,
+            active: wp.active !== false,
+            createdAt: String(wp.createdAt || rowUpdatedAt || new Date().toISOString()),
+          };
+        }
+      }
+
+      if (rowUpdatedAt && (!working.updatedAt || rowUpdatedAt > working.updatedAt)) {
+        working.updatedAt = rowUpdatedAt;
+      }
+    }
+  }
+
+  return working;
+}
+
+async function readVaultFromSupabase(): Promise<{
+  state: DeveloperVaultState | null;
+  rawConfigState: DeveloperVaultState | null;
+  wsRows: SupabaseWorkspaceSettingsRow[];
+  hasConfigTableRow: boolean;
+  hasMigrationMarker: boolean;
+}> {
+  if (!isSupabaseConfigured()) {
+    return {
+      state: null,
+      rawConfigState: null,
+      wsRows: [],
+      hasConfigTableRow: false,
+      hasMigrationMarker: false,
+    };
+  }
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    return {
+      state: null,
+      rawConfigState: null,
+      wsRows: [],
+      hasConfigTableRow: false,
+      hasMigrationMarker: false,
+    };
+  }
+
+  const skipConfigTable = Date.now() < supabaseConfigMissingUntil;
+  const [cfgRes, wsRes] = await Promise.all([
+    skipConfigTable
+      ? Promise.resolve({ data: null, error: null })
+      : client
+          .from(SUPA_CONFIG_TABLE)
+          .select('id, state, updated_at')
+          .in('id', [VAULT_MONGO_DOC_ID, MIGRATION_MARKER_DOC_ID]),
+    client
+      .from('drpos_workspace_settings')
+      .select('owner_uid, owner_email, settings, license, updated_at')
+      .limit(1000),
+  ]);
+
+  if (cfgRes.error && isSchemaMissingError(cfgRes.error)) {
+    supabaseConfigMissingUntil = Date.now() + 30_000;
+  }
+
+  let configState: DeveloperVaultState | null = null;
+  let hasConfigTableRow = false;
+  let hasMigrationMarker = false;
+  if (!cfgRes.error && Array.isArray(cfgRes.data)) {
+    for (const item of cfgRes.data as Array<{ id?: string; state?: unknown }>) {
+      if (item.id === MIGRATION_MARKER_DOC_ID) {
+        hasMigrationMarker = true;
+        firestoreMigratedConfirmed = true;
+      } else if (item.id === VAULT_MONGO_DOC_ID) {
+        configState = sanitizeMongoVaultDoc(item.state ?? item);
+        hasConfigTableRow = Boolean(configState);
+      }
+    }
+  }
+
+  const wsRows =
+    !wsRes.error && Array.isArray(wsRes.data)
+      ? (wsRes.data as SupabaseWorkspaceSettingsRow[])
+      : [];
+
+  const combined = reconcileVaultWithWorkspaceRows(configState, wsRows);
+  return {
+    state: combined,
+    rawConfigState: configState,
+    wsRows,
+    hasConfigTableRow,
+    hasMigrationMarker,
+  };
+}
+
+async function saveVaultToSupabase(state: DeveloperVaultState): Promise<{
+  saved: boolean;
+  schemaMissing: boolean;
+}> {
+  if (!isSupabaseConfigured()) {
+    return { saved: false, schemaMissing: false };
+  }
+  if (Date.now() < supabaseConfigMissingUntil) {
+    return { saved: false, schemaMissing: true };
+  }
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    return { saved: false, schemaMissing: false };
+  }
+
+  const nowIso = new Date().toISOString();
+  const clean = {
+    telegramUrl: normalizeTelegramUrl(state.telegramUrl),
+    masterAdmins: state.masterAdmins || {},
+    subAdminEmails: state.subAdminEmails || {},
+    warehouseEmails: state.warehouseEmails || {},
+    otpChallenges: pruneOtpChallenges(state.otpChallenges),
+    updatedAt: state.updatedAt || nowIso,
+  };
+
+  try {
+    const { error } = await client.from(SUPA_CONFIG_TABLE).upsert(
+      {
+        id: VAULT_MONGO_DOC_ID,
+        state: clean,
+        updated_at: clean.updatedAt,
+        server_updated_at: nowIso,
+      },
+      { onConflict: 'id' }
+    );
+    if (error) {
+      const schemaMissing = isSchemaMissingError(error);
+      if (schemaMissing) {
+        supabaseConfigMissingUntil = Date.now() + 30_000;
+      }
+      return { saved: false, schemaMissing };
+    }
+    supabaseConfigMissingUntil = 0;
+    return { saved: true, schemaMissing: false };
+  } catch {
+    return { saved: false, schemaMissing: false };
+  }
+}
+
+async function syncLicenseToSupabaseWorkspaceSettings(
+  targetMasterEmail: string | null,
+  state: DeveloperVaultState
+): Promise<boolean> {
+  if (!isSupabaseConfigured()) return false;
+  const client = getSupabaseAdminClient();
+  if (!client) return false;
+
+  try {
+    const cleanTarget = targetMasterEmail ? normalizeEmail(targetMasterEmail) : null;
+    const query = client
+      .from('drpos_workspace_settings')
+      .select('owner_uid, owner_email, license')
+      .limit(cleanTarget ? 20 : 500);
+
+    const { data, error } = cleanTarget
+      ? await query.eq('owner_email', cleanTarget)
+      : await query;
+
+    if (error || !Array.isArray(data) || data.length === 0) {
+      return false;
+    }
+
+    const nowIso = new Date().toISOString();
+    let updatedAny = false;
+    const globalTelegram = normalizeTelegramUrl(state.telegramUrl || DEFAULT_TELEGRAM_URL);
+
+    for (const row of data as Array<{
+      owner_uid?: string;
+      owner_email?: string;
+      license?: unknown;
+    }>) {
+      const ownerUid = String(row.owner_uid || '').trim();
+      const rowEmail = normalizeEmail(row.owner_email || cleanTarget || '');
+      if (!ownerUid || !rowEmail) continue;
+
+      const masterRec = state.masterAdmins[rowEmail];
+      const existingLic =
+        row.license && typeof row.license === 'object'
+          ? (row.license as Partial<WorkspaceLicense>)
+          : {};
+
+      const nextLicense: WorkspaceLicense = masterRec
+        ? {
+            trialStartedAt: masterRec.trialStartedAt || existingLic.trialStartedAt || nowIso,
+            expireAt:
+              masterRec.expireAt ||
+              existingLic.expireAt ||
+              addMonthsOrYearsIso(new Date(), 'months', 1),
+            planType: masterRec.planType === 'paid' ? 'paid' : 'trial',
+            telegramUrl: globalTelegram,
+            developerUpdatedAt: masterRec.developerUpdatedAt || existingLic.developerUpdatedAt || '',
+          }
+        : {
+            trialStartedAt: existingLic.trialStartedAt || nowIso,
+            expireAt: existingLic.expireAt || addMonthsOrYearsIso(new Date(), 'months', 1),
+            planType: existingLic.planType === 'paid' ? 'paid' : 'trial',
+            telegramUrl: globalTelegram,
+            developerUpdatedAt: nowIso,
+          };
+
+      const { error: upErr } = await client
+        .from('drpos_workspace_settings')
+        .update({
+          license: nextLicense,
+          updated_at: nowIso,
+          server_updated_at: nowIso,
+        })
+        .eq('owner_uid', ownerUid);
+
+      if (!upErr) {
+        updatedAny = true;
+        void broadcastSupabaseDelta(ownerUid, 'settings', 'license_updated', [ownerUid]);
+      }
+    }
+
+    return updatedAny;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncWorkspaceRegistryToVault(params: {
+  uid: string;
+  ownerEmail: string;
+  displayName?: string;
+  settings?: {
+    personalName?: string;
+    adminProfiles?: AdminProfile[];
+    warehouseProfiles?: WarehouseManagerProfile[];
+  };
+  license?: WorkspaceLicense;
+  reconcileSubAdmins?: boolean;
+  reconcileWarehouses?: boolean;
+}): Promise<boolean> {
+  const email = normalizeEmail(params.ownerEmail || '');
+  const uid = String(params.uid || '').trim();
+  if (!email || !email.includes('@')) return false;
+
+  const displayName =
+    String(params.settings?.personalName || params.displayName || '').trim() ||
+    email.split('@')[0] ||
+    'Admin';
+
+  const { persistedToCloud } = await mutateVaultState<boolean>((state) => {
+    let changed = false;
+    let rec = state.masterAdmins[email];
+    const now = new Date();
+    if (!rec) {
+      rec = {
+        email,
+        ...(uid ? { uid } : {}),
+        displayName,
+        trialStartedAt: params.license?.trialStartedAt || now.toISOString(),
+        expireAt: params.license?.expireAt || addMonthsOrYearsIso(now, 'months', 1),
+        planType: params.license?.planType === 'paid' ? 'paid' : 'trial',
+        developerUpdatedAt: params.license?.developerUpdatedAt || '',
+      };
+      state.masterAdmins[email] = rec;
+      changed = true;
+    } else {
+      const updatedRec = { ...rec };
+      if (uid && updatedRec.uid !== uid) {
+        updatedRec.uid = uid;
+        changed = true;
+      }
+      if (displayName && !updatedRec.displayName) {
+        updatedRec.displayName = displayName;
+        changed = true;
+      }
+      if (
+        params.license?.developerUpdatedAt &&
+        params.license.developerUpdatedAt > (updatedRec.developerUpdatedAt || '')
+      ) {
+        updatedRec.expireAt = params.license.expireAt || updatedRec.expireAt;
+        updatedRec.planType = params.license.planType === 'paid' ? 'paid' : 'trial';
+        updatedRec.developerUpdatedAt = params.license.developerUpdatedAt;
+        changed = true;
+      }
+      if (changed) {
+        state.masterAdmins[email] = updatedRec;
+        rec = updatedRec;
+      }
+    }
+
+    if (params.reconcileSubAdmins && Array.isArray(params.settings?.adminProfiles)) {
+      const prevForMaster = Object.entries(state.subAdminEmails)
+        .filter(([, val]) => normalizeEmail(val.masterEmail) === email)
+        .map(([k, val]) => `${k}:${val.name}`)
+        .sort()
+        .join('|');
+
+      const nextForMasterEntries: Array<[string, SubAdminRegistryRecord]> = [];
+      for (const sa of params.settings.adminProfiles) {
+        const subEmail = normalizeEmail(sa?.email || '');
+        if (!subEmail || !subEmail.includes('@') || subEmail === email || sa?.isMaster) continue;
+        if (state.masterAdmins[subEmail]) continue;
+        if (state.warehouseEmails?.[subEmail]) continue;
+        nextForMasterEntries.push([
+          subEmail,
+          {
+            email: subEmail,
+            masterEmail: email,
+            name: String(sa?.name || subEmail.split('@')[0] || 'Admin').trim(),
+            createdAt: String(sa?.createdAt || now.toISOString()),
+          },
+        ]);
+      }
+
+      const nextForMaster = nextForMasterEntries
+        .map(([k, val]) => `${k}:${val.name}`)
+        .sort()
+        .join('|');
+
+      if (prevForMaster !== nextForMaster) {
+        for (const [subKey, subVal] of Object.entries(state.subAdminEmails)) {
+          if (normalizeEmail(subVal.masterEmail) === email) {
+            delete state.subAdminEmails[subKey];
+          }
+        }
+        for (const [subEmail, subRec] of nextForMasterEntries) {
+          state.subAdminEmails[subEmail] = subRec;
+        }
+        changed = true;
+      }
+    }
+
+    if (params.reconcileWarehouses && Array.isArray(params.settings?.warehouseProfiles)) {
+      if (!state.warehouseEmails) state.warehouseEmails = {};
+      const resolvedMasterUid = uid || rec.uid || '';
+      const prevWhForMaster = Object.entries(state.warehouseEmails)
+        .filter(([, val]) => normalizeEmail(val.masterEmail) === email)
+        .map(([k, val]) => `${k}:${val.uid}:${val.name}:${val.assignedAdminEmail}:${val.active}`)
+        .sort()
+        .join('|');
+
+      const nextWhEntries: Array<[string, WarehouseRegistryRecord]> = [];
+      const seenEmails = new Set<string>();
+      for (const wp of params.settings.warehouseProfiles) {
+        const whEmail = normalizeEmail(wp?.email || '');
+        const whUid = String(wp?.uid || '').trim();
+        if (!whEmail || !whEmail.includes('@') || whEmail === email || !whUid || !resolvedMasterUid) {
+          continue;
+        }
+        if (seenEmails.has(whEmail)) continue;
+        if (state.masterAdmins[whEmail] || state.subAdminEmails[whEmail]) continue;
+        const existingWh = state.warehouseEmails[whEmail];
+        if (existingWh && normalizeEmail(existingWh.masterEmail) !== email) continue;
+        seenEmails.add(whEmail);
+        nextWhEntries.push([
+          whEmail,
+          {
+            uid: whUid,
+            email: whEmail,
+            masterEmail: email,
+            masterUid: resolvedMasterUid,
+            name: String(wp?.name || whEmail.split('@')[0] || 'Warehouse').trim(),
+            assignedAdminEmail: normalizeEmail(wp?.assignedAdminEmail || email) || email,
+            active: wp?.active !== false,
+            createdAt: String(wp?.createdAt || now.toISOString()),
+          },
+        ]);
+      }
+
+      const nextWhForMaster = nextWhEntries
+        .map(([k, val]) => `${k}:${val.uid}:${val.name}:${val.assignedAdminEmail}:${val.active}`)
+        .sort()
+        .join('|');
+
+      if (prevWhForMaster !== nextWhForMaster) {
+        for (const [whKey, whVal] of Object.entries(state.warehouseEmails)) {
+          if (normalizeEmail(whVal.masterEmail) === email) {
+            delete state.warehouseEmails[whKey];
+          }
+        }
+        for (const [whEmail, whRec] of nextWhEntries) {
+          state.warehouseEmails[whEmail] = whRec;
+        }
+        changed = true;
+      }
+    }
+
+    return { changed, result: true };
+  });
+
+  return persistedToCloud;
+}
+
 async function readVaultFromMongo(): Promise<DeveloperVaultState | null> {
   try {
     const mongoDb = await getMongoDb();
@@ -636,8 +1208,7 @@ async function readVaultFromMongo(): Promise<DeveloperVaultState | null> {
     if (!doc) return null;
     const state = sanitizeMongoVaultDoc((doc as { state?: unknown }).state ?? doc);
     if (state) {
-      memoryFallbackVault = memoryFallbackVault ? mergeVaultStates(memoryFallbackVault, state) : state;
-      return memoryFallbackVault;
+      return state;
     }
     return null;
   } catch {
@@ -674,9 +1245,57 @@ async function saveVaultToMongo(state: DeveloperVaultState): Promise<boolean> {
   }
 }
 
+function choosePrimaryVaultState(
+  supaState: DeveloperVaultState | null,
+  mongoState: DeveloperVaultState | null,
+  memState: DeveloperVaultState | null
+): DeveloperVaultState | null {
+  const candidates = [supaState, mongoState, memState].filter(
+    (c): c is DeveloperVaultState => Boolean(c)
+  );
+  if (candidates.length === 0) return null;
+
+  // Order by latest updatedAt so deletions made in Supabase or MongoDB are never resurrected
+  candidates.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  let primary = {
+    telegramUrl: candidates[0].telegramUrl || DEFAULT_TELEGRAM_URL,
+    masterAdmins: { ...candidates[0].masterAdmins },
+    subAdminEmails: { ...candidates[0].subAdminEmails },
+    warehouseEmails: { ...(candidates[0].warehouseEmails || {}) },
+    otpChallenges: pruneOtpChallenges(candidates[0].otpChallenges),
+    updatedAt: candidates[0].updatedAt || '',
+  };
+
+  for (const other of candidates.slice(1)) {
+    for (const [k, rec] of Object.entries(other.masterAdmins || {})) {
+      primary.masterAdmins[k] = mergeMasterLicenseRecordPreferNewest(primary.masterAdmins[k], rec);
+    }
+    // Preserve newer OTP / push challenges or system config keys
+    const mergedOtp: Record<string, OtpChallengeRecord> = { ...(primary.otpChallenges || {}) };
+    for (const [k, rec] of Object.entries(other.otpChallenges || {})) {
+      const existing = mergedOtp[k];
+      if (!existing || (rec.createdAt || '') > (existing.createdAt || '')) {
+        mergedOtp[k] = rec;
+      } else if (rec.jti === existing.jti) {
+        mergedOtp[k] = {
+          ...existing,
+          usedAt: existing.usedAt || rec.usedAt,
+          attempts: Math.max(existing.attempts || 0, rec.attempts || 0),
+        };
+      }
+    }
+    primary.otpChallenges = pruneOtpChallenges(mergedOtp);
+  }
+
+  return primary;
+}
+
 async function loadFallbackVaultState(): Promise<LoadedVault | null> {
-  const mongoState = await readVaultFromMongo();
-  const resolved = mongoState || memoryFallbackVault;
+  const [{ state: supaState }, mongoState] = await Promise.all([
+    readVaultFromSupabase(),
+    readVaultFromMongo(),
+  ]);
+  const resolved = choosePrimaryVaultState(supaState, mongoState, memoryFallbackVault);
   if (resolved) {
     memoryFallbackVault = resolved;
     const loaded: LoadedVault = { state: resolved, exists: true, fromFirestore: false };
@@ -915,10 +1534,520 @@ async function commitVaultToFirestore(
   }
 }
 
+async function fetchRawFirestoreDeveloperVault(): Promise<{
+  ok: boolean;
+  status: number;
+  state: DeveloperVaultState | null;
+  updateTime?: string;
+}> {
+  const cfg = getFirebaseConfig();
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    cfg.projectId
+  )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/developerVault/${encodeURIComponent(
+    VAULT_DOC_ID
+  )}?key=${encodeURIComponent(cfg.apiKey)}`;
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { 'Cache-Control': 'no-cache, no-store' },
+    });
+    if (res.status === 429) {
+      firestoreQuotaCooldownUntil = Date.now() + VAULT_QUOTA_COOLDOWN_MS;
+      return { ok: false, status: 429, state: null };
+    }
+    if (res.status === 404) {
+      return { ok: true, status: 404, state: null };
+    }
+    if (!res.ok) {
+      return { ok: false, status: res.status, state: null };
+    }
+    const json = (await res.json()) as {
+      fields?: Record<string, FirestoreRestValue>;
+      updateTime?: string;
+    };
+    const fields = json.fields || {};
+    const state: DeveloperVaultState = {
+      telegramUrl: normalizeTelegramUrl(fields.telegramUrl?.stringValue || DEFAULT_TELEGRAM_URL),
+      masterAdmins: decodeMasterAdmins(fields.masterAdmins),
+      subAdminEmails: decodeSubAdminEmails(fields.subAdminEmails),
+      warehouseEmails: decodeWarehouseEmails(fields.warehouseEmails, fields.subAdminEmails),
+      otpChallenges: decodeOtpChallenges(fields.otpChallenges),
+      updatedAt: fields.updatedAt?.stringValue || json.updateTime || '',
+    };
+    return {
+      ok: true,
+      status: 200,
+      state,
+      updateTime: json.updateTime,
+    };
+  } catch {
+    return { ok: false, status: 0, state: null };
+  }
+}
+
+export interface FirestoreToSupabaseMigrationSummary {
+  ok: boolean;
+  alreadyMigrated: boolean;
+  firestoreStatus: number;
+  savedToSupabase: boolean;
+  savedToMongo: boolean;
+  syncedWorkspaceLicenses: boolean;
+  anonBlocked: boolean;
+  anonHttpStatus: number;
+  counts: {
+    masterAdmins: number;
+    subAdminEmails: number;
+    warehouseEmails: number;
+    otpChallenges: number;
+    systemOtpKeys: string[];
+  };
+}
+
+export async function verifyDrposSystemConfigAnonBlocked(): Promise<{
+  blocked: boolean;
+  httpStatus: number;
+}> {
+  const url = getSupabaseUrl();
+  const anonKey = getSupabasePublicAnonKey();
+  if (!url || !anonKey) {
+    return { blocked: false, httpStatus: 0 };
+  }
+  try {
+    const res = await fetch(
+      `${url.replace(/\/$/, '')}/rest/v1/${SUPA_CONFIG_TABLE}?select=id&limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${anonKey}`,
+        },
+      }
+    );
+    return {
+      blocked: res.status === 401 || res.status === 403,
+      httpStatus: res.status,
+    };
+  } catch {
+    return { blocked: false, httpStatus: 0 };
+  }
+}
+
+export async function migrateFirestoreVaultToSupabase(options?: {
+  force?: boolean;
+  syncWorkspaceLicenses?: boolean;
+}): Promise<FirestoreToSupabaseMigrationSummary> {
+  const force = Boolean(options?.force);
+  const syncWorkspaceLicenses = options?.syncWorkspaceLicenses !== false;
+
+  const [{ rawConfigState, wsRows, hasMigrationMarker }, mongoState, anonCheck] =
+    await Promise.all([
+      readVaultFromSupabase(),
+      readVaultFromMongo(),
+      verifyDrposSystemConfigAnonBlocked(),
+    ]);
+
+  if (hasMigrationMarker && !force && rawConfigState) {
+    firestoreMigratedConfirmed = true;
+    const otpKeys = Object.keys(rawConfigState.otpChallenges || {}).map((k) =>
+      isSystemChallengeKey(k) ? k : 'otp_challenge_hash'
+    );
+    return {
+      ok: true,
+      alreadyMigrated: true,
+      firestoreStatus: 200,
+      savedToSupabase: true,
+      savedToMongo: Boolean(mongoState),
+      syncedWorkspaceLicenses: false,
+      anonBlocked: anonCheck.blocked,
+      anonHttpStatus: anonCheck.httpStatus,
+      counts: {
+        masterAdmins: Object.keys(rawConfigState.masterAdmins || {}).length,
+        subAdminEmails: Object.keys(rawConfigState.subAdminEmails || {}).length,
+        warehouseEmails: Object.keys(rawConfigState.warehouseEmails || {}).length,
+        otpChallenges: Object.keys(rawConfigState.otpChallenges || {}).length,
+        systemOtpKeys: otpKeys,
+      },
+    };
+  }
+
+  const fsResult = await fetchRawFirestoreDeveloperVault();
+  const fsState = fsResult.state;
+
+  // Build authoritative merged vault preserving Firestore records + any newer Supabase workspace edits
+  let merged = createDefaultVaultState();
+  const orderedSources: DeveloperVaultState[] = [];
+  if (fsState) orderedSources.push(fsState);
+  if (mongoState) orderedSources.push(mongoState);
+  if (rawConfigState) orderedSources.push(rawConfigState);
+
+  // Merge telegramUrl from newest timestamp source
+  let newestTs = '';
+  for (const src of orderedSources) {
+    if (src.telegramUrl && (!newestTs || (src.updatedAt || '') >= newestTs)) {
+      merged.telegramUrl = normalizeTelegramUrl(src.telegramUrl);
+      if (src.updatedAt) newestTs = src.updatedAt;
+    }
+    for (const [k, rec] of Object.entries(src.masterAdmins || {})) {
+      merged.masterAdmins[k] = mergeMasterLicenseRecordPreferNewest(merged.masterAdmins[k], rec);
+    }
+    for (const [k, rec] of Object.entries(src.subAdminEmails || {})) {
+      const existing = merged.subAdminEmails[k];
+      if (!existing || (src.updatedAt || '') >= (fsState?.updatedAt || '')) {
+        merged.subAdminEmails[k] = rec;
+      }
+    }
+    for (const [k, rec] of Object.entries(src.warehouseEmails || {})) {
+      if (!merged.warehouseEmails) merged.warehouseEmails = {};
+      const existing = merged.warehouseEmails[k];
+      if (!existing || (src.updatedAt || '') >= (fsState?.updatedAt || '')) {
+        merged.warehouseEmails[k] = rec;
+      }
+    }
+    for (const [k, rec] of Object.entries(src.otpChallenges || {})) {
+      if (!merged.otpChallenges) merged.otpChallenges = {};
+      const existing = merged.otpChallenges[k];
+      if (!existing || (rec.createdAt || '') > (existing.createdAt || '')) {
+        merged.otpChallenges[k] = rec;
+      } else if (rec.jti === existing.jti) {
+        merged.otpChallenges[k] = {
+          ...existing,
+          usedAt: existing.usedAt || rec.usedAt,
+          attempts: Math.max(existing.attempts || 0, rec.attempts || 0),
+        };
+      }
+    }
+    if (src.updatedAt && (!merged.updatedAt || src.updatedAt > merged.updatedAt)) {
+      merged.updatedAt = src.updatedAt;
+    }
+  }
+
+  // Reconcile against drpos_workspace_settings (will respect any newer edits made in Supabase workspaces)
+  const reconciled = reconcileVaultWithWorkspaceRows(merged, wsRows);
+  if (reconciled) {
+    merged = reconciled;
+  }
+
+  // Preserve Firestore sub-admins & warehouses whenever their Master Admin hasn't overwritten them newer in Supabase
+  if (fsState) {
+    const wsUpdatedByMaster = new Map<string, string>();
+    for (const r of wsRows) {
+      const em = normalizeEmail(r.owner_email || '');
+      if (em) wsUpdatedByMaster.set(em, String(r.updated_at || ''));
+    }
+    for (const [subEmail, subRec] of Object.entries(fsState.subAdminEmails || {})) {
+      const mEmail = normalizeEmail(subRec.masterEmail);
+      const wsTs = wsUpdatedByMaster.get(mEmail) || '';
+      const masterDeletedItNewerInSupa =
+        Boolean(wsTs && fsState.updatedAt && wsTs > fsState.updatedAt) ||
+        Boolean(
+          rawConfigState?.updatedAt &&
+            fsState.updatedAt &&
+            rawConfigState.updatedAt > fsState.updatedAt &&
+            !rawConfigState.subAdminEmails[subEmail]
+        );
+      if (
+        !masterDeletedItNewerInSupa &&
+        !merged.subAdminEmails[subEmail] &&
+        !merged.masterAdmins[subEmail] &&
+        !merged.warehouseEmails?.[subEmail]
+      ) {
+        merged.subAdminEmails[subEmail] = subRec;
+      }
+    }
+    for (const [whEmail, whRec] of Object.entries(fsState.warehouseEmails || {})) {
+      const mEmail = normalizeEmail(whRec.masterEmail);
+      const wsTs = wsUpdatedByMaster.get(mEmail) || '';
+      const masterDeletedItNewerInSupa =
+        Boolean(wsTs && fsState.updatedAt && wsTs > fsState.updatedAt) ||
+        Boolean(
+          rawConfigState?.updatedAt &&
+            fsState.updatedAt &&
+            rawConfigState.updatedAt > fsState.updatedAt &&
+            !rawConfigState.warehouseEmails?.[whEmail]
+        );
+      if (!merged.warehouseEmails) merged.warehouseEmails = {};
+      if (
+        !masterDeletedItNewerInSupa &&
+        !merged.warehouseEmails[whEmail] &&
+        !merged.masterAdmins[whEmail] &&
+        !merged.subAdminEmails[whEmail]
+      ) {
+        merged.warehouseEmails[whEmail] = whRec;
+      }
+    }
+  }
+
+  merged.otpChallenges = pruneOtpChallenges(merged.otpChallenges);
+  if (!merged.updatedAt) {
+    merged.updatedAt = new Date().toISOString();
+  }
+
+  const [supaWrite, mongoSaved] = await Promise.all([
+    saveVaultToSupabase(merged),
+    saveVaultToMongo(merged).catch(() => false),
+  ]);
+
+  let syncedWorkspaceLicenses = false;
+  if (supaWrite.saved && syncWorkspaceLicenses) {
+    syncedWorkspaceLicenses = await syncLicenseToSupabaseWorkspaceSettings(null, merged);
+  }
+
+  const counts = {
+    masterAdmins: Object.keys(merged.masterAdmins || {}).length,
+    subAdminEmails: Object.keys(merged.subAdminEmails || {}).length,
+    warehouseEmails: Object.keys(merged.warehouseEmails || {}).length,
+    otpChallenges: Object.keys(merged.otpChallenges || {}).length,
+    systemOtpKeys: Object.keys(merged.otpChallenges || {}).map((k) =>
+      isSystemChallengeKey(k) ? k : 'otp_challenge_hash'
+    ),
+  };
+
+  if (supaWrite.saved && fsResult.ok) {
+    const client = getSupabaseAdminClient();
+    const nowIso = new Date().toISOString();
+    if (client) {
+      await client
+        .from(SUPA_CONFIG_TABLE)
+        .upsert(
+          {
+            id: MIGRATION_MARKER_DOC_ID,
+            state: {
+              source: 'cloud_firestore_to_supabase',
+              firestoreUpdatedAt: fsState?.updatedAt || '',
+              migratedAt: nowIso,
+              counts,
+            },
+            updated_at: nowIso,
+            server_updated_at: nowIso,
+          },
+          { onConflict: 'id' }
+        )
+        .then(({ error }) => {
+          if (!error) firestoreMigratedConfirmed = true;
+        });
+    }
+  }
+
+  memoryFallbackVault = merged;
+  cachedVaultSnapshot = {
+    loaded: { state: merged, exists: true, fromFirestore: false },
+    fetchedAt: Date.now(),
+  };
+
+  return {
+    ok: supaWrite.saved && fsResult.ok,
+    alreadyMigrated: false,
+    firestoreStatus: fsResult.status,
+    savedToSupabase: supaWrite.saved,
+    savedToMongo: mongoSaved,
+    syncedWorkspaceLicenses,
+    anonBlocked: anonCheck.blocked,
+    anonHttpStatus: anonCheck.httpStatus,
+    counts,
+  };
+}
+
+async function ensureFirestoreMigratedOnce(): Promise<void> {
+  if (!isSupabaseConfigured() || firestoreMigratedConfirmed) return;
+  if (Date.now() < supabaseConfigMissingUntil) return;
+  if (inflightMigrationPromise) {
+    await inflightMigrationPromise;
+    return;
+  }
+  inflightMigrationPromise = (async () => {
+    try {
+      const { hasConfigTableRow, hasMigrationMarker } = await readVaultFromSupabase();
+      if (hasMigrationMarker && hasConfigTableRow) {
+        firestoreMigratedConfirmed = true;
+        return;
+      }
+      await migrateFirestoreVaultToSupabase({ force: false, syncWorkspaceLicenses: true });
+    } catch {
+      // Non-fatal: runtime continues with current available storage
+    } finally {
+      inflightMigrationPromise = null;
+    }
+  })();
+  await inflightMigrationPromise;
+}
+
+export interface FirestoreSnapshotPurgeResult {
+  ok: boolean;
+  removedCount: number;
+  removedKeys: string[];
+  firestoreStatus: number;
+  skippedQuota: boolean;
+}
+
+export async function purgeNonManagementSnapshotsInFirestoreVault(): Promise<FirestoreSnapshotPurgeResult> {
+  if (Date.now() < firestoreQuotaCooldownUntil) {
+    return {
+      ok: false,
+      removedCount: 0,
+      removedKeys: [],
+      firestoreStatus: 429,
+      skippedQuota: true,
+    };
+  }
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const fsResult = await fetchRawFirestoreDeveloperVault();
+    if (!fsResult.ok) {
+      return {
+        ok: false,
+        removedCount: 0,
+        removedKeys: [],
+        firestoreStatus: fsResult.status,
+        skippedQuota: fsResult.status === 429 || Date.now() < firestoreQuotaCooldownUntil,
+      };
+    }
+    if (fsResult.status === 404 || !fsResult.state) {
+      return {
+        ok: true,
+        removedCount: 0,
+        removedKeys: [],
+        firestoreStatus: fsResult.status,
+        skippedQuota: false,
+      };
+    }
+
+    const currentOtp = fsResult.state.otpChallenges || {};
+    const snapshotKeys = Object.keys(currentOtp).filter((k) =>
+      k.startsWith(WAREHOUSE_SNAPSHOT_PREFIX)
+    );
+    if (snapshotKeys.length === 0) {
+      return {
+        ok: true,
+        removedCount: 0,
+        removedKeys: [],
+        firestoreStatus: 200,
+        skippedQuota: false,
+      };
+    }
+
+    const cleanedOtp: Record<string, OtpChallengeRecord> = {};
+    for (const [k, rec] of Object.entries(currentOtp)) {
+      if (!k.startsWith(WAREHOUSE_SNAPSHOT_PREFIX)) {
+        cleanedOtp[k] = rec;
+      }
+    }
+
+    const cleanedState: DeveloperVaultState = {
+      ...fsResult.state,
+      otpChallenges: cleanedOtp,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const commitStatus = await commitVaultToFirestore(
+      cleanedState,
+      true,
+      fsResult.updateTime
+    );
+    if (commitStatus === 'ok') {
+      return {
+        ok: true,
+        removedCount: snapshotKeys.length,
+        removedKeys: snapshotKeys,
+        firestoreStatus: 200,
+        skippedQuota: false,
+      };
+    }
+    if (commitStatus === 'conflict') {
+      continue;
+    }
+    return {
+      ok: false,
+      removedCount: 0,
+      removedKeys: [],
+      firestoreStatus: Date.now() < firestoreQuotaCooldownUntil ? 429 : 503,
+      skippedQuota: Date.now() < firestoreQuotaCooldownUntil,
+    };
+  }
+
+  return {
+    ok: false,
+    removedCount: 0,
+    removedKeys: [],
+    firestoreStatus: 409,
+    skippedQuota: false,
+  };
+}
+
+export async function runDeveloperMigrateFirestore(
+  headers: Record<string, string | string[] | undefined>,
+  payload?: Record<string, unknown>
+): Promise<ApiResult> {
+  const token = getDeveloperTokenFromHeaders(headers);
+  if (!verifyDeveloperToken(token)) {
+    return { status: 401, body: { error: 'Developer session expired or invalid' } };
+  }
+  const force = payload?.force !== false;
+  const summary = await migrateFirestoreVaultToSupabase({
+    force,
+    syncWorkspaceLicenses: true,
+  });
+  let snapshotCleanup: FirestoreSnapshotPurgeResult | undefined;
+  if (
+    payload?.stripWarehouseSnapshots !== false &&
+    (summary.ok || summary.savedToSupabase || summary.alreadyMigrated)
+  ) {
+    snapshotCleanup = await purgeNonManagementSnapshotsInFirestoreVault();
+  }
+  return {
+    status: summary.ok || summary.savedToSupabase ? 200 : 503,
+    body: {
+      ...(summary as unknown as Record<string, unknown>),
+      ...(snapshotCleanup ? { snapshotCleanup } : {}),
+    },
+  };
+}
+
 export async function readVaultState(
-  onMirrorLocal?: (state: DeveloperVaultState) => void
+  onMirrorLocal?: (state: DeveloperVaultState) => void,
+  options?: { bypassCache?: boolean }
 ): Promise<DeveloperVaultState> {
-  const remote = await fetchVaultFromFirestore();
+  const bypassCache = Boolean(options?.bypassCache);
+  const now = Date.now();
+
+  if (isSupabaseConfigured()) {
+    await ensureFirestoreMigratedOnce();
+
+    if (!bypassCache && cachedVaultSnapshot && now - cachedVaultSnapshot.fetchedAt < VAULT_READ_CACHE_TTL_MS) {
+      if (onMirrorLocal) onMirrorLocal(cachedVaultSnapshot.loaded.state);
+      return cachedVaultSnapshot.loaded.state;
+    }
+
+    const [{ state: supaState, hasConfigTableRow }, mongoState] = await Promise.all([
+      readVaultFromSupabase(),
+      readVaultFromMongo(),
+    ]);
+    let resolved = choosePrimaryVaultState(supaState, mongoState, memoryFallbackVault);
+
+    // Cold-start legacy import fallback if migration has not seeded vault yet
+    if (!resolved) {
+      const legacyRemote = await fetchVaultFromFirestore({ bypassCache });
+      if (legacyRemote?.state) {
+        resolved = legacyRemote.state;
+        void saveVaultToSupabase(resolved);
+        void saveVaultToMongo(resolved);
+      }
+    } else if (!hasConfigTableRow) {
+      // Seed drpos_system_config cleanly in background once table exists
+      void saveVaultToSupabase(resolved);
+    }
+
+    const finalState = resolved || createDefaultVaultState();
+    memoryFallbackVault = finalState;
+    cachedVaultSnapshot = {
+      loaded: { state: finalState, exists: Boolean(resolved), fromFirestore: false },
+      fetchedAt: Date.now(),
+    };
+    if (onMirrorLocal) onMirrorLocal(finalState);
+    return finalState;
+  }
+
+  const remote = await fetchVaultFromFirestore({ bypassCache });
   if (remote) {
     let state = remote.state;
     if (!remote.exists && memoryFallbackVault) {
@@ -940,6 +2069,60 @@ export async function mutateVaultState<T>(
   onMirrorLocal?: (state: DeveloperVaultState) => void,
   options?: { requireRemotePersistence?: boolean }
 ): Promise<{ value: T; persistedToCloud: boolean }> {
+  // Supabase + MongoDB first (0 Firestore blocking/quota exhaustion)
+  if (isSupabaseConfigured()) {
+    await ensureFirestoreMigratedOnce();
+
+    const [{ state: supaState }, mongoState] = await Promise.all([
+      readVaultFromSupabase(),
+      readVaultFromMongo(),
+    ]);
+    let baseState = choosePrimaryVaultState(supaState, mongoState, memoryFallbackVault);
+
+    if (!baseState) {
+      const legacyRemote = await fetchVaultFromFirestore({ bypassCache: true });
+      baseState = legacyRemote?.state || null;
+    }
+
+    const working: DeveloperVaultState = baseState
+      ? {
+          telegramUrl: baseState.telegramUrl || DEFAULT_TELEGRAM_URL,
+          masterAdmins: { ...baseState.masterAdmins },
+          subAdminEmails: { ...baseState.subAdminEmails },
+          warehouseEmails: { ...(baseState.warehouseEmails || {}) },
+          otpChallenges: pruneOtpChallenges(baseState.otpChallenges),
+          updatedAt: baseState.updatedAt || '',
+        }
+      : createDefaultVaultState();
+
+    const { changed, result } = mutator(working);
+    if (!changed) {
+      memoryFallbackVault = working;
+      if (onMirrorLocal) onMirrorLocal(working);
+      return { value: result, persistedToCloud: Boolean(supaState || mongoState) };
+    }
+
+    working.otpChallenges = pruneOtpChallenges(working.otpChallenges);
+    working.updatedAt = new Date().toISOString();
+
+    const [supaWrite, mongoSaved] = await Promise.all([
+      saveVaultToSupabase(working),
+      saveVaultToMongo(working).catch(() => false),
+    ]);
+    const persisted = Boolean(supaWrite.saved || mongoSaved);
+
+    if (!options?.requireRemotePersistence || persisted) {
+      memoryFallbackVault = working;
+      cachedVaultSnapshot = {
+        loaded: { state: working, exists: true, fromFirestore: false },
+        fetchedAt: Date.now(),
+      };
+      if (onMirrorLocal) onMirrorLocal(working);
+    }
+
+    return { value: result, persistedToCloud: persisted };
+  }
+
   const MAX_RETRIES = 5;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     const remote = await fetchVaultFromFirestore({ bypassCache: true });
@@ -1056,7 +2239,8 @@ export async function runAuthGateCheck(
       body: { error: 'សូមបញ្ចូលអ៊ីមែល Gmail អោយបានត្រឹមត្រូវ។' },
     };
   }
-  const state = await readVaultState(onMirrorLocal);
+  // Always read fresh from Supabase when Supabase is configured so new/deleted Sub-Admins reflect immediately
+  const state = await readVaultState(onMirrorLocal, { bypassCache: isSupabaseConfigured() });
   const subRec = state.subAdminEmails[email];
   const masterRec = state.masterAdmins[email];
   const whRec = state.warehouseEmails?.[email];
@@ -1361,13 +2545,30 @@ export async function runSyncWorkspace(
         status: 200,
         body: {
           license: authoritativeLicense,
-          shouldUpdateFirestore,
+          shouldUpdateFirestore: isSupabaseConfigured() ? false : shouldUpdateFirestore,
           telegramUrl: authoritativeLicense.telegramUrl,
           ...(isAuthorizedMaster ? { subAdmins: reconstructedSubAdmins } : {}),
         },
       },
     };
   }, onMirrorLocal);
+
+  if (value.status === 200 && isSupabaseConfigured()) {
+    const currentState = await readVaultState();
+    const shouldPushWsLicense = Boolean(
+      !incomingLicense ||
+        incomingLicense.expireAt !== (value.body.license as WorkspaceLicense | undefined)?.expireAt ||
+        incomingLicense.telegramUrl !==
+          (value.body.license as WorkspaceLicense | undefined)?.telegramUrl ||
+        incomingLicense.planType !==
+          (value.body.license as WorkspaceLicense | undefined)?.planType ||
+        incomingLicense.developerUpdatedAt !==
+          (value.body.license as WorkspaceLicense | undefined)?.developerUpdatedAt
+    );
+    if (shouldPushWsLicense) {
+      void syncLicenseToSupabaseWorkspaceSettings(email, currentState);
+    }
+  }
   return value;
 }
 
@@ -1662,10 +2863,20 @@ export async function runUpdateMasterAdminExpire(
     { requireRemotePersistence: true }
   );
 
-  if (value.status === 200 && !persistedToCloud) {
+  let syncedWorkspaceSettings = false;
+  let updatedStateSnapshot: DeveloperVaultState | null = null;
+  if (value.status === 200) {
+    updatedStateSnapshot = await readVaultState(undefined, { bypassCache: true });
+    syncedWorkspaceSettings = await syncLicenseToSupabaseWorkspaceSettings(
+      email,
+      updatedStateSnapshot
+    );
+  }
+
+  if (value.status === 200 && !persistedToCloud && !syncedWorkspaceSettings) {
     return {
       status: 503,
-      body: { error: 'Cloud Firestore sync unavailable from server, please retry via client' },
+      body: { error: 'Cloud license sync unavailable from server, please retry' },
     };
   }
   if (value.status === 200 && Array.isArray(value.body.masterAdmins)) {
@@ -1718,10 +2929,16 @@ export async function runUpdateDeveloperTelegram(
     { requireRemotePersistence: true }
   );
 
-  if (value.status === 200 && !persistedToCloud) {
+  let syncedWorkspaceSettings = false;
+  if (value.status === 200) {
+    const updatedState = await readVaultState(undefined, { bypassCache: true });
+    syncedWorkspaceSettings = await syncLicenseToSupabaseWorkspaceSettings(null, updatedState);
+  }
+
+  if (value.status === 200 && !persistedToCloud && !syncedWorkspaceSettings) {
     return {
       status: 503,
-      body: { error: 'Cloud Firestore sync unavailable from server, please retry via client' },
+      body: { error: 'Cloud license sync unavailable from server, please retry' },
     };
   }
   return value;

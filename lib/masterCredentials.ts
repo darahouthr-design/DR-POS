@@ -4,6 +4,11 @@ import path from 'path';
 import type { Collection } from 'mongodb';
 import { getMongoDb, verifyFirebaseIdToken } from './mongoPartition.js';
 import {
+  getSupabaseAdminClient,
+  isSchemaMissingError,
+  isSupabaseConfigured,
+} from './supabaseClient.js';
+import {
   getDeveloperAccessKey,
   getDeveloperTokenFromHeaders,
   normalizeEmail,
@@ -32,6 +37,8 @@ export interface DecryptedMasterPasswordInfo {
 }
 
 const COLLECTION_NAME = 'drpos_master_admin_credentials';
+const SUPA_CONFIG_TABLE = 'drpos_system_config';
+const SUPA_CREDENTIALS_DOC_ID = 'master_credentials_v1';
 const LOCAL_ENC_FILE = path.resolve(process.cwd(), 'data', 'master_credentials.enc.json');
 const TMP_ENC_FILE = '/tmp/drpos_master_credentials.enc.json';
 const ENC_PREFIX = 'gcm1:';
@@ -43,6 +50,7 @@ const RESOLVE_WINDOW_MS = 15 * 60 * 1000;
 
 let memoryCache: Record<string, StoredMasterCredentialDoc> | null = null;
 let mongoIndexReady = false;
+let supabaseCredSchemaMissingUntil = 0;
 
 function getEncryptionKey(): Buffer {
   const secret = String(
@@ -126,6 +134,85 @@ function writeLocalFileStore(map: Record<string, StoredMasterCredentialDoc>): vo
   }
 }
 
+function sanitizeCredentialsMap(raw: unknown): Record<string, StoredMasterCredentialDoc> {
+  const out: Record<string, StoredMasterCredentialDoc> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, d] of Object.entries(raw as Record<string, Partial<StoredMasterCredentialDoc>>)) {
+    if (!d || typeof d !== 'object') continue;
+    const em = normalizeEmail(d.email || k);
+    if (!em || !d.currentPasswordEnc) continue;
+    out[em] = {
+      email: em,
+      ...(d.uid ? { uid: String(d.uid) } : {}),
+      ...(d.displayName ? { displayName: String(d.displayName) } : {}),
+      currentPasswordEnc: String(d.currentPasswordEnc),
+      firebaseSyncedPasswordEnc: String(d.firebaseSyncedPasswordEnc || ''),
+      needsFirebaseSync: Boolean(d.needsFirebaseSync),
+      updatedAt: String(d.updatedAt || ''),
+      updatedBy: d.updatedBy === 'developer' ? 'developer' : 'master',
+    };
+  }
+  return out;
+}
+
+async function readSupabaseCredentialsMap(): Promise<Record<string, StoredMasterCredentialDoc> | null> {
+  if (!isSupabaseConfigured() || Date.now() < supabaseCredSchemaMissingUntil) {
+    return null;
+  }
+  const client = getSupabaseAdminClient();
+  if (!client) return null;
+  try {
+    const { data, error } = await client
+      .from(SUPA_CONFIG_TABLE)
+      .select('state')
+      .eq('id', SUPA_CREDENTIALS_DOC_ID)
+      .maybeSingle();
+    if (error) {
+      if (isSchemaMissingError(error)) {
+        supabaseCredSchemaMissingUntil = Date.now() + 30_000;
+      }
+      return null;
+    }
+    if (!data) return {};
+    const row = data as { state?: { credentials?: unknown } };
+    return sanitizeCredentialsMap(row.state?.credentials ?? row.state);
+  } catch {
+    return null;
+  }
+}
+
+async function writeSupabaseCredentialsMap(
+  map: Record<string, StoredMasterCredentialDoc>
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || Date.now() < supabaseCredSchemaMissingUntil) {
+    return false;
+  }
+  const client = getSupabaseAdminClient();
+  if (!client) return false;
+  const nowIso = new Date().toISOString();
+  try {
+    const { error } = await client.from(SUPA_CONFIG_TABLE).upsert(
+      {
+        id: SUPA_CREDENTIALS_DOC_ID,
+        state: { credentials: map },
+        updated_at: nowIso,
+        server_updated_at: nowIso,
+      },
+      { onConflict: 'id' }
+    );
+    if (error) {
+      if (isSchemaMissingError(error)) {
+        supabaseCredSchemaMissingUntil = Date.now() + 30_000;
+      }
+      return false;
+    }
+    supabaseCredSchemaMissingUntil = 0;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function getCredCollection(): Promise<Collection<StoredMasterCredentialDoc> | null> {
   try {
     const db = await getMongoDb();
@@ -144,14 +231,19 @@ async function getCredCollection(): Promise<Collection<StoredMasterCredentialDoc
 async function getCredentialDoc(email: string): Promise<StoredMasterCredentialDoc | null> {
   const cleanEmail = normalizeEmail(email);
   if (!cleanEmail) return null;
-  const col = await getCredCollection();
+
+  const [supaMap, col] = await Promise.all([
+    readSupabaseCredentialsMap(),
+    getCredCollection(),
+  ]);
+
+  let best: StoredMasterCredentialDoc | null = supaMap?.[cleanEmail] || null;
   if (col) {
     try {
       const found = await col.findOne({ email: cleanEmail });
       if (found) {
-        const local = readLocalFileStore();
-        local[cleanEmail] = {
-          email: found.email,
+        const doc: StoredMasterCredentialDoc = {
+          email: cleanEmail,
           uid: found.uid,
           displayName: found.displayName,
           currentPasswordEnc: found.currentPasswordEnc,
@@ -160,14 +252,28 @@ async function getCredentialDoc(email: string): Promise<StoredMasterCredentialDo
           updatedAt: found.updatedAt,
           updatedBy: found.updatedBy === 'developer' ? 'developer' : 'master',
         };
-        return local[cleanEmail];
+        if (!best || (doc.updatedAt || '') > (best.updatedAt || '')) {
+          best = doc;
+        }
       }
     } catch {
       // Fall through to local store
     }
   }
+
   const local = readLocalFileStore();
-  return local[cleanEmail] || null;
+  if (local[cleanEmail]) {
+    if (!best || (local[cleanEmail].updatedAt || '') > (best.updatedAt || '')) {
+      best = local[cleanEmail];
+    }
+  }
+  if (best) {
+    local[cleanEmail] = best;
+    if (supaMap !== null && !supaMap[cleanEmail]) {
+      void writeSupabaseCredentialsMap({ ...supaMap, [cleanEmail]: best });
+    }
+  }
+  return best;
 }
 
 async function upsertCredentialDoc(doc: StoredMasterCredentialDoc): Promise<void> {
@@ -177,23 +283,49 @@ async function upsertCredentialDoc(doc: StoredMasterCredentialDoc): Promise<void
     ...doc,
     email: cleanEmail,
   };
-  const col = await getCredCollection();
+
+  const local = readLocalFileStore();
+  local[cleanEmail] = normalized;
+  writeLocalFileStore(local);
+
+  const [supaMap, col] = await Promise.all([
+    readSupabaseCredentialsMap(),
+    getCredCollection(),
+  ]);
+
+  const mergedForSupa: Record<string, StoredMasterCredentialDoc> = {
+    ...local,
+    ...(supaMap || {}),
+    [cleanEmail]: normalized,
+  };
+  await writeSupabaseCredentialsMap(mergedForSupa);
+
   if (col) {
     try {
       await col.updateOne({ email: cleanEmail }, { $set: normalized }, { upsert: true });
     } catch {
-      // Continue to local fallback write
+      // Local + Supabase mirror already updated
     }
   }
-  const local = readLocalFileStore();
-  local[cleanEmail] = normalized;
-  writeLocalFileStore(local);
 }
 
 export async function deleteMasterCredentialByEmail(email: string): Promise<void> {
   const cleanEmail = normalizeEmail(email);
   if (!cleanEmail) return;
-  const col = await getCredCollection();
+  const local = readLocalFileStore();
+  if (local[cleanEmail]) {
+    delete local[cleanEmail];
+    writeLocalFileStore(local);
+  }
+  const [supaMap, col] = await Promise.all([
+    readSupabaseCredentialsMap(),
+    getCredCollection(),
+  ]);
+  if (supaMap && supaMap[cleanEmail]) {
+    const nextSupa = { ...supaMap };
+    delete nextSupa[cleanEmail];
+    await writeSupabaseCredentialsMap(nextSupa);
+  }
   if (col) {
     try {
       await col.deleteOne({ email: cleanEmail });
@@ -201,18 +333,27 @@ export async function deleteMasterCredentialByEmail(email: string): Promise<void
       // Ignore delete errors
     }
   }
-  const local = readLocalFileStore();
-  if (local[cleanEmail]) {
-    delete local[cleanEmail];
-    writeLocalFileStore(local);
-  }
 }
 
 export async function getAllDecryptedMasterPasswordsMap(): Promise<
   Record<string, DecryptedMasterPasswordInfo>
 > {
   const merged: Record<string, StoredMasterCredentialDoc> = { ...readLocalFileStore() };
-  const col = await getCredCollection();
+  const [supaMap, col] = await Promise.all([
+    readSupabaseCredentialsMap(),
+    getCredCollection(),
+  ]);
+
+  let needsSupaBackfill = false;
+  if (supaMap) {
+    for (const [em, rec] of Object.entries(supaMap)) {
+      const existing = merged[em];
+      if (!existing || (rec.updatedAt || '') >= (existing.updatedAt || '')) {
+        merged[em] = rec;
+      }
+    }
+  }
+
   if (col) {
     try {
       const docs = await col.find({}).limit(5000).toArray();
@@ -231,11 +372,18 @@ export async function getAllDecryptedMasterPasswordsMap(): Promise<
             updatedAt: d.updatedAt || '',
             updatedBy: d.updatedBy === 'developer' ? 'developer' : 'master',
           };
+          if (supaMap && !supaMap[em]) {
+            needsSupaBackfill = true;
+          }
         }
       }
     } catch {
-      // Keep local fallback records
+      // Keep Supabase + local fallback records
     }
+  }
+
+  if (needsSupaBackfill) {
+    void writeSupabaseCredentialsMap(merged);
   }
 
   const out: Record<string, DecryptedMasterPasswordInfo> = {};

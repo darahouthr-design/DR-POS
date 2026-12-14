@@ -73,6 +73,7 @@ import {
   ensureSupabaseOrThrowIfConfigured,
   fetchSupabaseChanges,
   getSupabaseDiagnosticMessage,
+  isSupabaseActiveCached,
   isSupabaseConfiguredOnServer,
   isSupabaseRealtimeSubscribed,
   logSaleActivitySupabase,
@@ -1174,6 +1175,7 @@ export function subscribeToWorkspace(
   let supabasePollTimer: number | null = null;
   let supabaseRecoveryTimer: number | null = null;
   let supabaseDeltaDebounceTimer: number | null = null;
+  let nonMgmtPurgeTimerId: number | null = null;
   const deletedProductIds = new Set<string>();
   const deletedStaffIds = new Set<string>();
   const deletedPriceIds = new Set<string>();
@@ -1267,6 +1269,9 @@ export function subscribeToWorkspace(
   };
 
   const resolveEffectiveLicense = (): WorkspaceLicense | undefined => {
+    if (supabaseModeActive && docLicense) {
+      return docLicense;
+    }
     const vaultRec =
       vaultData?.masterAdmins[currentEmail] || vaultData?.masterAdmins[normalizedLoginEmail];
     if (!vaultRec) {
@@ -1278,13 +1283,20 @@ export function subscribeToWorkspace(
       }
       return docLicense;
     }
-    return {
+    const vaultLic: WorkspaceLicense = {
       trialStartedAt: vaultRec.trialStartedAt || docLicense?.trialStartedAt || '',
       expireAt: vaultRec.expireAt || docLicense?.expireAt || '',
       planType: vaultRec.planType === 'paid' ? 'paid' : 'trial',
       telegramUrl: vaultData?.telegramUrl || docLicense?.telegramUrl || DEFAULT_TELEGRAM_URL,
       developerUpdatedAt: vaultRec.developerUpdatedAt || '',
     };
+    if (
+      docLicense?.developerUpdatedAt &&
+      docLicense.developerUpdatedAt > (vaultLic.developerUpdatedAt || '')
+    ) {
+      return docLicense;
+    }
+    return vaultLic;
   };
 
   let supabaseStatusChecked = false;
@@ -1843,19 +1855,25 @@ export function subscribeToWorkspace(
     );
   };
   listenerReattachers.set('root', attachRootListener);
-  if (!isFirestoreQuotaCooldownActive()) {
-    attachRootListener();
-  } else {
+  if (isFirestoreQuotaCooldownActive()) {
     rootQuotaBlocked = true;
     activateQuotaRootFallbackIfReady();
   }
 
   const attachDeveloperVaultListener = () => {
-    if (disposed || nonRetryableHalted || isFirestoreQuotaCooldownActive()) return;
+    if (
+      disposed ||
+      nonRetryableHalted ||
+      supabaseModeActive ||
+      isSupabaseConfiguredOnServer() ||
+      isFirestoreQuotaCooldownActive()
+    ) {
+      return;
+    }
     unsubDeveloperVault();
     unsubDeveloperVault = subscribeToDeveloperVault(
       (nextVault) => {
-        if (disposed || nonRetryableHalted) return;
+        if (disposed || nonRetryableHalted || supabaseModeActive) return;
         vaultData = nextVault;
         syncEffectiveLicenseToWorkspaceDoc();
         emit();
@@ -1870,9 +1888,7 @@ export function subscribeToWorkspace(
     );
   };
   listenerReattachers.set('developerVault', attachDeveloperVaultListener);
-  if (!isFirestoreQuotaCooldownActive()) {
-    attachDeveloperVaultListener();
-  }
+  // Defer root/developerVault Firestore listeners until initOperationalBackend confirms Supabase is not configured
 
   const productsCol = collection(db, 'workspaces', uid, 'products');
   const productsQuery = isWarehouseViewer
@@ -2230,7 +2246,11 @@ export function subscribeToWorkspace(
   };
 
   const attachFirestoreSubcollectionFallback = () => {
-    if (disposed || nonRetryableHalted) return;
+    if (disposed || nonRetryableHalted || supabaseModeActive || isSupabaseActiveCached()) return;
+    if (!isFirestoreQuotaCooldownActive()) {
+      attachRootListener();
+      attachDeveloperVaultListener();
+    }
     listenerReattachers.set('products', attachProductsListener);
     attachProductsListener();
 
@@ -2673,6 +2693,11 @@ export function subscribeToWorkspace(
       }
 
       supabaseModeActive = true;
+      clearAllRetryTimers();
+      detachAllListeners();
+      rootQuotaBlocked = false;
+      rootFromCache = false;
+      rootReady = true;
       pendingRootQuotaError = null;
       lastSupabaseDeltaCursor = boot.serverNow;
       if (syncErrorReported) {
@@ -2707,6 +2732,7 @@ export function subscribeToWorkspace(
       const backfillKey = `drpos_supa_backfilled_v1_${uid}`;
       const alreadyBackfilled =
         typeof window !== 'undefined' && window.localStorage.getItem(backfillKey) === '1';
+      let safeToPurgeNonMgmtFirestore = !supaIsEmpty || alreadyBackfilled;
 
       if (
         supaIsEmpty &&
@@ -2751,7 +2777,7 @@ export function subscribeToWorkspace(
               hasMoreOrders = fsOrders.length >= ORDERS_PAGE_SIZE;
               hasMoreStockLogs = fsLogs.length >= STOCK_LOGS_PAGE_SIZE;
 
-              void backfillWorkspaceToSupabaseOnce(uid, {
+              const backfillOk = await backfillWorkspaceToSupabaseOnce(uid, {
                 products: fsProducts,
                 orders: fsOrders,
                 staff: fsStaff,
@@ -2759,12 +2785,19 @@ export function subscribeToWorkspace(
                 stockLogs: fsLogs,
                 problemCustomers: fsProblems,
               });
-            } else if (typeof window !== 'undefined') {
-              window.localStorage.setItem(backfillKey, '1');
+              safeToPurgeNonMgmtFirestore = backfillOk;
+            } else {
+              if (typeof window !== 'undefined') {
+                window.localStorage.setItem(backfillKey, '1');
+              }
+              safeToPurgeNonMgmtFirestore = true;
             }
           }
-        } catch {
-          // Non-fatal: proceed with empty Supabase workspace if Firestore quota is already exhausted
+        } catch (err) {
+          if (isQuotaFirestoreError(err)) {
+            markFirestoreQuotaExhausted();
+          }
+          safeToPurgeNonMgmtFirestore = false;
         }
       }
 
@@ -2913,6 +2946,26 @@ export function subscribeToWorkspace(
       };
 
       scheduleNextSupaPoll();
+
+      if (
+        !disposed &&
+        !isWarehouseViewer &&
+        safeToPurgeNonMgmtFirestore &&
+        !isFirestoreQuotaCooldownActive() &&
+        auth.currentUser?.uid === uid &&
+        typeof window !== 'undefined' &&
+        window.localStorage.getItem(`${NON_MGMT_PURGED_KEY_PREFIX}${uid}`) !== '1'
+      ) {
+        if (nonMgmtPurgeTimerId !== null) {
+          window.clearTimeout(nonMgmtPurgeTimerId);
+        }
+        nonMgmtPurgeTimerId = window.setTimeout(() => {
+          nonMgmtPurgeTimerId = null;
+          if (!disposed && !isFirestoreQuotaCooldownActive()) {
+            void purgeNonManagementFirestoreDataFs(uid, { trigger: 'auto' });
+          }
+        }, 2500);
+      }
     } finally {
       initOperationalInFlight = false;
       if (emitQueued && rootReady && !disposed) {
@@ -3723,6 +3776,10 @@ export function subscribeToWorkspace(
         if (legacyCleanupTimer !== null) {
           window.clearTimeout(legacyCleanupTimer);
           legacyCleanupTimer = null;
+        }
+        if (nonMgmtPurgeTimerId !== null) {
+          window.clearTimeout(nonMgmtPurgeTimerId);
+          nonMgmtPurgeTimerId = null;
         }
       }
       detachAllListeners();
@@ -6149,3 +6206,242 @@ export async function pushWarehouseMirrorToServer(workspace: WorkspaceData): Pro
     // Non-fatal background mirror sync
   }
 }
+
+export const NON_MANAGEMENT_FIRESTORE_COLLECTIONS = [
+  'products',
+  'orders',
+  'staff',
+  'priceRecords',
+  'stockLogs',
+  'problemCustomers',
+  'salePresence',
+  'activityLogs',
+] as const;
+
+export type FirestoreNonMgmtCollectionName =
+  (typeof NON_MANAGEMENT_FIRESTORE_COLLECTIONS)[number];
+
+export interface FirestorePurgeResult {
+  ok: boolean;
+  totalDeleted: number;
+  deletedByCollection: Record<FirestoreNonMgmtCollectionName, number>;
+  quotaExceeded: boolean;
+  skippedReason?: string;
+}
+
+const NON_MGMT_PURGED_KEY_PREFIX = 'drpos_fs_nonmgmt_purged_v1_';
+
+export async function purgeNonManagementFirestoreDataFs(
+  uid: string,
+  options?: { trigger?: 'auto' | 'manual' }
+): Promise<FirestorePurgeResult> {
+  const deletedByCollection: Record<FirestoreNonMgmtCollectionName, number> = {
+    products: 0,
+    orders: 0,
+    staff: 0,
+    priceRecords: 0,
+    stockLogs: 0,
+    problemCustomers: 0,
+    salePresence: 0,
+    activityLogs: 0,
+  };
+
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) {
+    return {
+      ok: false,
+      totalDeleted: 0,
+      deletedByCollection,
+      quotaExceeded: false,
+      skippedReason: 'not-master-owner',
+    };
+  }
+
+  if (isFirestoreQuotaCooldownActive()) {
+    return {
+      ok: false,
+      totalDeleted: 0,
+      deletedByCollection,
+      quotaExceeded: true,
+      skippedReason: 'quota-cooldown',
+    };
+  }
+
+  // Confirm Supabase operational database is healthy and ready before purging Firestore operational subcollections
+  const supaReady = await ensureSupabaseAvailable(true).catch(() => false);
+  if (!supaReady) {
+    return {
+      ok: false,
+      totalDeleted: 0,
+      deletedByCollection,
+      quotaExceeded: false,
+      skippedReason: 'supabase-unavailable',
+    };
+  }
+
+  const boot = await bootstrapSupabaseWorkspace({
+    ordersLimit: 20,
+    stockLogsLimit: 15,
+    includeMonitoring: false,
+  }).catch(() => null);
+  if (!boot || !boot.ok) {
+    return {
+      ok: false,
+      totalDeleted: 0,
+      deletedByCollection,
+      quotaExceeded: false,
+      skippedReason: 'supabase-unavailable',
+    };
+  }
+
+  // If Supabase workspace has zero records yet, backfill from Firestore first so no data is ever lost
+  const supaIsEmpty =
+    boot.products.length === 0 &&
+    boot.orders.length === 0 &&
+    boot.staff.length === 0 &&
+    boot.priceRecords.length === 0 &&
+    boot.stockLogs.length === 0 &&
+    boot.problemCustomers.length === 0;
+
+  const backfillKey = `drpos_supa_backfilled_v1_${uid}`;
+  const alreadyBackfilled =
+    typeof window !== 'undefined' && window.localStorage.getItem(backfillKey) === '1';
+
+  if (supaIsEmpty && (!alreadyBackfilled || options?.trigger === 'manual')) {
+    try {
+      const [pSnap, oSnap, sSnap, prSnap, stkSnap, pcSnap] = await Promise.all([
+        getDocs(query(collection(db, 'workspaces', uid, 'products'), where('ownerUid', '==', uid))),
+        getDocs(query(collection(db, 'workspaces', uid, 'orders'), where('ownerUid', '==', uid), limit(2000))),
+        getDocs(query(collection(db, 'workspaces', uid, 'staff'), where('ownerUid', '==', uid))),
+        getDocs(query(collection(db, 'workspaces', uid, 'priceRecords'), where('ownerUid', '==', uid))),
+        getDocs(query(collection(db, 'workspaces', uid, 'stockLogs'), where('ownerUid', '==', uid), limit(1000))),
+        getDocs(query(collection(db, 'workspaces', uid, 'problemCustomers'), where('ownerUid', '==', uid))),
+      ]);
+
+      const fsProducts = pSnap.docs.map((d) => stripProduct(d.data()));
+      const fsOrders = oSnap.docs.map((d) => stripOrder(d.data()));
+      const fsStaff = sSnap.docs.map((d) => stripStaff(d.data()));
+      const fsPrices = prSnap.docs.map((d) => stripPriceRecord(d.data()));
+      const fsLogs = stkSnap.docs.map((d) => stripStockLog(d.data()));
+      const fsProblems = pcSnap.docs.map((d) => stripProblemCustomer(d.data()));
+
+      if (
+        fsProducts.length > 0 ||
+        fsOrders.length > 0 ||
+        fsStaff.length > 0 ||
+        fsPrices.length > 0 ||
+        fsLogs.length > 0 ||
+        fsProblems.length > 0
+      ) {
+        if (typeof window !== 'undefined' && options?.trigger === 'manual') {
+          window.localStorage.removeItem(backfillKey);
+        }
+        const ok = await backfillWorkspaceToSupabaseOnce(uid, {
+          products: fsProducts,
+          orders: fsOrders,
+          staff: fsStaff,
+          priceRecords: fsPrices,
+          stockLogs: fsLogs,
+          problemCustomers: fsProblems,
+        });
+        if (!ok) {
+          return {
+            ok: false,
+            totalDeleted: 0,
+            deletedByCollection,
+            quotaExceeded: false,
+            skippedReason: 'backfill-failed',
+          };
+        }
+      } else if (typeof window !== 'undefined') {
+        window.localStorage.setItem(backfillKey, '1');
+      }
+    } catch (err) {
+      if (isQuotaFirestoreError(err)) {
+        markFirestoreQuotaExhausted();
+        return {
+          ok: false,
+          totalDeleted: 0,
+          deletedByCollection,
+          quotaExceeded: true,
+          skippedReason: 'quota-exceeded',
+        };
+      }
+      return {
+        ok: false,
+        totalDeleted: 0,
+        deletedByCollection,
+        quotaExceeded: false,
+        skippedReason: err instanceof Error ? err.message : 'backfill-read-error',
+      };
+    }
+  }
+
+  let totalDeleted = 0;
+  let allEmptyVerified = true;
+  const BATCH_LIMIT = 200;
+
+  for (const sub of NON_MANAGEMENT_FIRESTORE_COLLECTIONS) {
+    const colRef = collection(db, 'workspaces', uid, sub);
+    for (let round = 0; round < 25; round++) {
+      if (!auth.currentUser || auth.currentUser.uid !== uid) {
+        return {
+          ok: false,
+          totalDeleted,
+          deletedByCollection,
+          quotaExceeded: false,
+          skippedReason: 'auth-changed',
+        };
+      }
+      try {
+        const snap = await getDocs(query(colRef, where('ownerUid', '==', uid), limit(BATCH_LIMIT)));
+        if (snap.empty) break;
+
+        const batch = writeBatch(db);
+        for (const d of snap.docs) {
+          batch.delete(d.ref);
+        }
+        await batch.commit();
+
+        deletedByCollection[sub] += snap.docs.length;
+        totalDeleted += snap.docs.length;
+
+        if (snap.docs.length < BATCH_LIMIT) {
+          break;
+        }
+        if (round === 24) {
+          allEmptyVerified = false;
+        }
+      } catch (err) {
+        if (isQuotaFirestoreError(err)) {
+          markFirestoreQuotaExhausted();
+          return {
+            ok: false,
+            totalDeleted,
+            deletedByCollection,
+            quotaExceeded: true,
+            skippedReason: 'quota-exceeded',
+          };
+        }
+        allEmptyVerified = false;
+        break;
+      }
+    }
+  }
+
+  if (allEmptyVerified && typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(`${NON_MGMT_PURGED_KEY_PREFIX}${uid}`, '1');
+      window.localStorage.setItem(backfillKey, '1');
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  return {
+    ok: allEmptyVerified,
+    totalDeleted,
+    deletedByCollection,
+    quotaExceeded: false,
+  };
+}
+

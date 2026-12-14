@@ -31,6 +31,7 @@ import {
   markSalePresenceOfflineFs,
   purgeExpiredActivityLogsFs,
   purgeExpiredStockLogsFs,
+  purgeNonManagementFirestoreDataFs,
   pushWarehouseMirrorToServer,
   reorderProductsFs,
   savePriceRecordFs,
@@ -1555,7 +1556,8 @@ export function App() {
 
       if (
         !deletingAccountRef.current &&
-        (licenseChanged || (res.shouldUpdateFirestore && !isSupabaseConfiguredOnServer())) &&
+        !isSupabaseConfiguredOnServer() &&
+        (licenseChanged || res.shouldUpdateFirestore) &&
         auth.currentUser?.uid === firebaseUser.uid
       ) {
         await updateWorkspaceLicenseFs(firebaseUser.uid, res.license).catch(() => {});
@@ -1790,7 +1792,10 @@ export function App() {
       }
       return (matchedSaleProfile?.ownerAdminEmail || workspace.email).trim().toLowerCase();
     }
-    return activeAdminEmail || workspace.email.trim().toLowerCase();
+    if (activeAdminEmail && knownAdminEmails.has(activeAdminEmail)) {
+      return activeAdminEmail;
+    }
+    return workspace.email.trim().toLowerCase();
   }, [
     workspace,
     session,
@@ -1804,6 +1809,23 @@ export function App() {
   useEffect(() => {
     activeAdminEmailRef.current = effectiveAdminEmail;
   }, [effectiveAdminEmail]);
+
+  useEffect(() => {
+    if (
+      !firebaseUser?.uid ||
+      !workspace ||
+      !hasTrustedSettingsRef.current ||
+      session?.role === 'warehouse'
+    ) {
+      return;
+    }
+    const cleanOp = operatorEmailState.trim().toLowerCase();
+    const masterLower = workspace.email.trim().toLowerCase();
+    if (cleanOp && cleanOp !== masterLower && !knownAdminEmails.has(cleanOp)) {
+      saveOperatorEmailPref(firebaseUser.uid, masterLower);
+      setOperatorEmailState(masterLower);
+    }
+  }, [firebaseUser?.uid, workspace, session?.role, operatorEmailState, knownAdminEmails]);
 
   const masterEmailLowerComputed = useMemo(
     () => (workspace?.email || firebaseUser?.email || '').trim().toLowerCase(),
@@ -4304,6 +4326,11 @@ export function App() {
                 onSwitchOperatorEmail={async (operatorEmail) => {
                   handleQuickSwitchAdmin(operatorEmail);
                 }}
+                onPurgeNonManagementFirestore={
+                  isMasterAdmin && !isSaleRole && !isWarehouseRole
+                    ? () => purgeNonManagementFirestoreDataFs(firebaseUser.uid, { trigger: 'manual' })
+                    : undefined
+                }
                 onLogout={handleSignOut}
                 onDeleteAccount={async () => {
                   if (isSaleRole || isWarehouseRole || activeAdminEmail !== masterEmailLower || deletingAccountRef.current) {

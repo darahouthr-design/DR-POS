@@ -1,5 +1,4 @@
 import crypto from 'crypto';
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   AdminProfile,
   Order,
@@ -22,6 +21,7 @@ import {
   DEFAULT_TELEGRAM_URL,
   normalizeEmail,
   readVaultState,
+  syncWorkspaceRegistryToVault,
   type ApiResult,
 } from './developerRegistry.js';
 import {
@@ -33,6 +33,29 @@ import {
   verifyFirebaseIdToken,
   type FirebaseVerifiedUser,
 } from './mongoPartition.js';
+import {
+  broadcastSupabaseDelta,
+  getRealtimeTopicForUid,
+  getSupabaseAdminClient,
+  getSupabaseGlobalState,
+  getSupabasePublicAnonKey,
+  getSupabaseServiceRoleKey,
+  getSupabaseUrl,
+  isPermissionDeniedError,
+  isSchemaMissingError,
+  isSupabaseConfigured,
+  type SupabaseGlobalState,
+} from './supabaseClient.js';
+
+export {
+  broadcastSupabaseDelta,
+  getRealtimeTopicForUid,
+  getSupabaseAdminClient,
+  getSupabasePublicAnonKey,
+  getSupabaseServiceRoleKey,
+  getSupabaseUrl,
+  isSupabaseConfigured,
+};
 
 interface SupabaseCallerScope {
   isWarehouse: boolean;
@@ -42,108 +65,15 @@ interface SupabaseCallerScope {
   masterEmail: string;
 }
 
-interface SupabaseGlobalCache {
-  client?: SupabaseClient | null;
-  clientKey?: string;
-  scopeCache?: Map<string, { scope: SupabaseCallerScope; expiresAt: number }>;
-  lastError?: string;
-  schemaMissingUntil?: number;
-  backoffUntil?: number;
-}
-
 const g = globalThis as typeof globalThis & {
-  __drposSupabase?: SupabaseGlobalCache;
+  __drposSupabase?: SupabaseGlobalState;
 };
-
-if (!g.__drposSupabase) {
-  g.__drposSupabase = {
-    scopeCache: new Map(),
-  };
-}
-if (!g.__drposSupabase.scopeCache) {
-  g.__drposSupabase.scopeCache = new Map();
-}
+getSupabaseGlobalState();
 
 const SCOPE_CACHE_TTL_MS = 60 * 1000;
 const SCHEMA_RETRY_COOLDOWN_MS = 30 * 1000;
 const TRANSIENT_BACKOFF_MS = 8 * 1000;
 const LOG_RETENTION_DAYS = 30;
-
-function stripWrappingQuotes(raw: string): string {
-  const trimmed = String(raw || '').trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1).trim();
-  }
-  return trimmed;
-}
-
-export function getSupabaseUrl(): string {
-  return stripWrappingQuotes(
-    String(
-      process.env.SUPABASE_URL ||
-        process.env.NEXT_PUBLIC_SUPABASE_URL ||
-        process.env.VITE_SUPABASE_URL ||
-        ''
-    )
-  ).replace(/\/+$/, '');
-}
-
-export function getSupabaseServiceRoleKey(): string {
-  return stripWrappingQuotes(
-    String(
-      process.env.SUPABASE_SERVICE_ROLE_KEY ||
-        process.env.SUPABASE_SECRET_KEY ||
-        ''
-    )
-  );
-}
-
-export function getSupabasePublicAnonKey(): string {
-  return stripWrappingQuotes(
-    String(
-      process.env.VITE_SUPABASE_ANON_KEY ||
-        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-        process.env.SUPABASE_ANON_KEY ||
-        ''
-    )
-  );
-}
-
-export function isSupabaseConfigured(): boolean {
-  const url = getSupabaseUrl();
-  const key = getSupabaseServiceRoleKey();
-  return (url.startsWith('https://') || url.startsWith('http://')) && key.length >= 20;
-}
-
-export function getSupabaseAdminClient(): SupabaseClient | null {
-  if (!isSupabaseConfigured()) return null;
-  const url = getSupabaseUrl();
-  const key = getSupabaseServiceRoleKey();
-  const cacheKey = `${url}|${crypto.createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
-  const state = g.__drposSupabase!;
-  if (!state.client || state.clientKey !== cacheKey) {
-    state.client = createClient(url, key, {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-        detectSessionInUrl: false,
-      },
-    });
-    state.clientKey = cacheKey;
-    state.schemaMissingUntil = 0;
-    state.backoffUntil = 0;
-    state.lastError = '';
-  }
-  return state.client;
-}
-
-export function getRealtimeTopicForUid(ownerUid: string): string {
-  const hash = crypto.createHash('sha256').update(String(ownerUid || '')).digest('hex').slice(0, 24);
-  return `drpos-ws-${hash}`;
-}
 
 function makeDocId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -175,38 +105,6 @@ function formatTimeLocal(d: Date): string {
   return `${hh}:${mm}`;
 }
 
-function isSchemaMissingError(err: unknown): boolean {
-  const msg = String(
-    (err && typeof err === 'object' && 'message' in err ? (err as { message?: unknown }).message : '') ||
-      err ||
-      ''
-  ).toLowerCase();
-  const code = String(
-    (err && typeof err === 'object' && 'code' in err ? (err as { code?: unknown }).code : '') || ''
-  ).toUpperCase();
-  return (
-    code === '42P01' ||
-    code === '42883' ||
-    code === 'PGRST202' ||
-    code === 'PGRST205' ||
-    msg.includes('could not find the table') ||
-    msg.includes('could not find the function') ||
-    msg.includes('does not exist')
-  );
-}
-
-function isPermissionDeniedError(err: unknown): boolean {
-  const msg = String(
-    (err && typeof err === 'object' && 'message' in err ? (err as { message?: unknown }).message : '') ||
-      err ||
-      ''
-  ).toLowerCase();
-  const code = String(
-    (err && typeof err === 'object' && 'code' in err ? (err as { code?: unknown }).code : '') || ''
-  ).toUpperCase();
-  return code === '42501' || msg.includes('permission denied');
-}
-
 function extractDrposBusinessError(err: unknown): string | null {
   const msg = String(
     (err && typeof err === 'object' && 'message' in err ? (err as { message?: unknown }).message : '') ||
@@ -220,66 +118,13 @@ function extractDrposBusinessError(err: unknown): string | null {
   return null;
 }
 
-export async function broadcastSupabaseDelta(
-  ownerUid: string,
-  kind:
-    | 'order'
-    | 'product'
-    | 'stock_log'
-    | 'staff'
-    | 'price'
-    | 'problem_customer'
-    | 'presence'
-    | 'activity'
-    | 'settings'
-    | 'bulk',
-  action: string,
-  ids: string[] = []
-): Promise<void> {
-  if (!isSupabaseConfigured() || !ownerUid) return;
-  const url = getSupabaseUrl();
-  const key = getSupabaseServiceRoleKey();
-  const topic = getRealtimeTopicForUid(ownerUid);
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), 2000) : null;
-  try {
-    await fetch(`${url}/realtime/v1/api/broadcast`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-      },
-      body: JSON.stringify({
-        messages: [
-          {
-            topic,
-            event: 'pos_delta',
-            payload: {
-              kind,
-              action,
-              ids: ids.slice(0, 100),
-              ts: Date.now(),
-            },
-          },
-        ],
-      }),
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-  } catch {
-    // Non-fatal: client adaptive delta poll & local BroadcastChannel remain active
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
 async function resolveSupabaseCallerScope(
   user: FirebaseVerifiedUser
 ): Promise<SupabaseCallerScope> {
   const scopeCache = g.__drposSupabase!.scopeCache!;
   const cached = scopeCache.get(user.uid);
   if (cached && cached.expiresAt > Date.now()) {
-    return cached.scope;
+    return cached.scope as SupabaseCallerScope;
   }
 
   let resolved: SupabaseCallerScope = {
@@ -984,14 +829,27 @@ export async function runSupabaseBootstrap(
 
     if (vaultSnapshot) {
       const masterRec = vaultSnapshot.masterAdmins?.[callerEmail];
-      if (!bootLicense && masterRec) {
-        bootLicense = {
+      if (masterRec) {
+        const vaultLic: WorkspaceLicense = {
           trialStartedAt: masterRec.trialStartedAt || '',
           expireAt: masterRec.expireAt || '',
           planType: masterRec.planType === 'paid' ? 'paid' : 'trial',
           telegramUrl: vaultSnapshot.telegramUrl || DEFAULT_TELEGRAM_URL,
           developerUpdatedAt: masterRec.developerUpdatedAt || '',
         };
+        if (
+          !bootLicense ||
+          (vaultLic.developerUpdatedAt &&
+            (!bootLicense.developerUpdatedAt ||
+              vaultLic.developerUpdatedAt >= bootLicense.developerUpdatedAt))
+        ) {
+          bootLicense = vaultLic;
+        } else if (vaultSnapshot.telegramUrl && bootLicense.telegramUrl !== vaultSnapshot.telegramUrl) {
+          bootLicense = {
+            ...bootLicense,
+            telegramUrl: vaultSnapshot.telegramUrl,
+          };
+        }
       }
       if (callerEmail) {
         vaultSubAdmins.push({
@@ -1017,7 +875,8 @@ export async function runSupabaseBootstrap(
           });
         }
       }
-      if (bootSettings && vaultSubAdmins.length > 0) {
+      // Only merge vaultSubAdmins when drpos_workspace_settings has no settings row yet (migration rescue)
+      if (!wsRow?.settings && bootSettings && vaultSubAdmins.length > 0) {
         const existingMap = new Map<string, AdminProfile>();
         for (const adm of bootSettings.adminProfiles || []) {
           const em = normalizeEmail(adm.email);
@@ -2774,6 +2633,19 @@ export async function runSupabaseSaveWorkspaceSettings(
     return { status: 500, body: { configured: true, ok: false, error: error.message } };
   }
 
+  g.__drposSupabase?.scopeCache?.clear();
+
+  // Atomically keep Supabase developer vault & Sub-Admin / Warehouse / License registry in sync
+  const registrySynced = await syncWorkspaceRegistryToVault({
+    uid: user.uid,
+    ownerEmail,
+    displayName: finalSettings?.personalName || ownerEmail.split('@')[0] || 'Admin',
+    settings: finalSettings,
+    license: finalLicense,
+    reconcileSubAdmins: Boolean(cleanSettings),
+    reconcileWarehouses: Boolean(cleanSettings),
+  }).catch(() => false);
+
   if (!error) {
     void broadcastSupabaseDelta(user.uid, 'settings', 'updated', [user.uid]);
   }
@@ -2786,6 +2658,7 @@ export async function runSupabaseSaveWorkspaceSettings(
       ok,
       supabaseSaved: !error,
       mongoSaved: mongoOk,
+      registrySynced,
       ...(!ok && error?.message ? { error: error.message } : {}),
       ...(finalSettings ? { settings: finalSettings } : {}),
       ...(finalLicense ? { license: finalLicense } : {}),
