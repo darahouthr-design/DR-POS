@@ -894,7 +894,13 @@ export function App() {
           hasTrustedSettingsRef.current = true;
           setUsedBootCache(true);
           setWorkspace(cachedBoot.workspace);
-          setProblemCustomers(cachedBoot.problemCustomers);
+          setProblemCustomers(
+            cachedBoot.workspace.settings.problemCustomersRealtimeSync === false
+              ? cachedBoot.problemCustomers.filter(
+                  (c) => !c.ownerUid || c.ownerUid === fbUser.uid
+                )
+              : cachedBoot.problemCustomers
+          );
           setPagination(cachedBoot.pagination);
           setBootStage('ready');
           setInitializing(false);
@@ -3825,6 +3831,60 @@ export function App() {
                 problemCustomers={problemCustomers}
                 orders={visibleOrders}
                 readOnly={isExpired}
+                isMasterAdmin={isMasterAdmin}
+                currentWorkspaceUid={firebaseUser.uid}
+                realtimeProblemSyncEnabled={
+                  workspace.settings.problemCustomersRealtimeSync !== false
+                }
+                onToggleRealtimeProblemSync={async (nextEnabled) => {
+                  if (!isMasterAdmin || isExpired || !firebaseUser?.uid) return false;
+                  const baseSettings =
+                    latestWorkspaceRef.current?.settings || workspace.settings;
+                  const ok = await runFsMutation(() =>
+                    updateSettingsFs(firebaseUser.uid, baseSettings, {
+                      problemCustomersRealtimeSync: nextEnabled,
+                    })
+                  );
+                  if (ok) {
+                    const updatedSettings: WorkspaceSettings = {
+                      ...(latestWorkspaceRef.current?.settings || workspace.settings),
+                      problemCustomersRealtimeSync: nextEnabled,
+                    };
+                    const filteredProblems = nextEnabled
+                      ? problemCustomers
+                      : problemCustomers.filter(
+                          (c) => !c.ownerUid || c.ownerUid === firebaseUser.uid
+                        );
+                    if (!nextEnabled) {
+                      setProblemCustomers(filteredProblems);
+                    }
+                    if (latestWorkspaceRef.current) {
+                      const nextWs: WorkspaceData = {
+                        ...latestWorkspaceRef.current,
+                        settings: updatedSettings,
+                      };
+                      latestWorkspaceRef.current = nextWs;
+                      saveWorkspaceBootSnapshot(
+                        firebaseUser.uid,
+                        nextWs,
+                        filteredProblems,
+                        pagination
+                      );
+                    }
+                    setWorkspace((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            settings: {
+                              ...prev.settings,
+                              problemCustomersRealtimeSync: nextEnabled,
+                            },
+                          }
+                        : prev
+                    );
+                  }
+                  return ok;
+                }}
                 onAddProblemCustomer={async (payload) =>
                   runFsMutation(() => addProblemCustomerFs(firebaseUser.uid, payload))
                 }
@@ -3951,6 +4011,9 @@ export function App() {
                   if (isSaleRole) return false;
                   const baseSettings = latestWorkspaceRef.current?.settings || workspace.settings;
                   let nextPatch: Partial<WorkspaceSettings> = { ...patch };
+                  if ('problemCustomersRealtimeSync' in nextPatch && !isMasterAdmin) {
+                    delete nextPatch.problemCustomersRealtimeSync;
+                  }
                   if (Object.keys(nextPatch).length === 0) return false;
 
                   const targetAdminEmail = (effectiveAdminEmail || masterEmailLower)

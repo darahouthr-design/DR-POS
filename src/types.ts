@@ -74,6 +74,7 @@ export interface Order {
 
 export interface ProblemCustomer {
   id: string;
+  ownerUid?: string;
   name: string;
   phone: string;
   normalizedPhone: string;
@@ -189,6 +190,7 @@ export interface WorkspaceSettings {
   currency: CurrencyCode;
   adminCurrencies?: Record<string, CurrencyCode>;
   soundEnabled: boolean;
+  problemCustomersRealtimeSync?: boolean;
   warehouses: string[];
   stores: string[];
   groups: string[];

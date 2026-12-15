@@ -147,6 +147,8 @@ export type SupabaseBroadcastKind =
   | 'settings'
   | 'bulk';
 
+export const GLOBAL_PROBLEM_CUSTOMERS_TOPIC = 'drpos-global-problem-customers-v1';
+
 export async function broadcastSupabaseDelta(
   ownerUid: string,
   kind: SupabaseBroadcastKind,
@@ -185,6 +187,48 @@ export async function broadcastSupabaseDelta(
     });
   } catch {
     // Non-fatal: client adaptive delta poll & local BroadcastChannel remain active
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function broadcastGlobalProblemCustomerDelta(
+  action: string,
+  ids: string[] = [],
+  originUid = ''
+): Promise<void> {
+  if (!isSupabaseConfigured()) return;
+  const url = getSupabaseUrl();
+  const key = getSupabaseServiceRoleKey();
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 2000) : null;
+  try {
+    await fetch(`${url}/realtime/v1/api/broadcast`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        messages: [
+          {
+            topic: GLOBAL_PROBLEM_CUSTOMERS_TOPIC,
+            event: 'pos_delta',
+            payload: {
+              kind: 'problem_customer',
+              action,
+              ids: ids.slice(0, 100),
+              ...(originUid ? { originUid } : {}),
+              ts: Date.now(),
+            },
+          },
+        ],
+      }),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch {
+    // Non-fatal: periodic delta check / manual refresh remain active
   } finally {
     if (timer) clearTimeout(timer);
   }

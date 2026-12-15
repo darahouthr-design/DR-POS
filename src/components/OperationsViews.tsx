@@ -1,6 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Plus, Trash2, Upload, CheckCircle2, X, ChevronDown, Loader2, Clock3 } from 'lucide-react';
+import {
+  Plus,
+  Trash2,
+  Upload,
+  CheckCircle2,
+  X,
+  ChevronDown,
+  Loader2,
+  Clock3,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
 import { Icon3D } from './Icon3D';
 import { Button, Field, ProductImage, Surface, inputClass } from './ui';
 import { DatabaseProgressBar } from './DatabaseProgressBar';
@@ -594,6 +605,10 @@ export const ProblemCustomersView: React.FC<{
   problemCustomers: ProblemCustomer[];
   orders: Order[];
   readOnly?: boolean;
+  isMasterAdmin?: boolean;
+  currentWorkspaceUid?: string;
+  realtimeProblemSyncEnabled?: boolean;
+  onToggleRealtimeProblemSync?: (nextEnabled: boolean) => Promise<boolean>;
   onAddProblemCustomer: (payload: {
     name: string;
     phone: string;
@@ -605,6 +620,10 @@ export const ProblemCustomersView: React.FC<{
   problemCustomers,
   orders,
   readOnly = false,
+  isMasterAdmin = false,
+  currentWorkspaceUid = '',
+  realtimeProblemSyncEnabled = true,
+  onToggleRealtimeProblemSync,
   onAddProblemCustomer,
   onDeleteProblemCustomer,
 }) => {
@@ -615,6 +634,7 @@ export const ProblemCustomersView: React.FC<{
   const [note, setNote] = useState('');
   const [selectedOrderId, setSelectedOrderId] = useState('');
   const [busy, setBusy] = useState(false);
+  const [togglingSync, setTogglingSync] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
   const [feedback, setFeedback] = useState('');
 
@@ -708,6 +728,76 @@ export const ProblemCustomersView: React.FC<{
           )}
         </div>
 
+        {/* Per-Master-Admin On/Off Real-time Sync Control Bar */}
+        <div className="rounded-control border border-border/80 bg-background/60 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <span
+              className={`mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control border ${
+                realtimeProblemSyncEnabled
+                  ? 'border-primary/40 bg-primary/10 text-primary'
+                  : 'border-border/80 bg-surface text-muted'
+              }`}
+            >
+              {realtimeProblemSyncEnabled ? (
+                <Wifi className="h-4 w-4" />
+              ) : (
+                <WifiOff className="h-4 w-4" />
+              )}
+            </span>
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-[13px] sm:text-sm font-semibold text-foreground leading-snug">
+                {t.problemCustomers.realtimeSyncLabel}
+              </p>
+              <p className="text-xs text-muted leading-relaxed">
+                {realtimeProblemSyncEnabled
+                  ? t.problemCustomers.realtimeSyncDescOn
+                  : t.problemCustomers.realtimeSyncDescOff}
+              </p>
+            </div>
+          </div>
+
+          {isMasterAdmin && onToggleRealtimeProblemSync ? (
+            <Button
+              type="button"
+              tone={realtimeProblemSyncEnabled ? 'primary' : 'quiet'}
+              aria-pressed={realtimeProblemSyncEnabled}
+              disabled={readOnly || togglingSync}
+              onClick={async () => {
+                if (togglingSync || readOnly) return;
+                setTogglingSync(true);
+                try {
+                  await onToggleRealtimeProblemSync(!realtimeProblemSyncEnabled);
+                } finally {
+                  setTogglingSync(false);
+                }
+              }}
+              className="w-full sm:w-auto min-h-10 px-3.5 text-xs sm:text-[13px] font-semibold shrink-0 whitespace-nowrap justify-between sm:justify-center gap-2.5"
+            >
+              {togglingSync ? (
+                <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+              ) : realtimeProblemSyncEnabled ? (
+                <Wifi className="h-4 w-4 shrink-0" />
+              ) : (
+                <WifiOff className="h-4 w-4 shrink-0" />
+              )}
+              <span>
+                {realtimeProblemSyncEnabled
+                  ? t.problemCustomers.realtimeSyncOn
+                  : t.problemCustomers.realtimeSyncOff}
+              </span>
+            </Button>
+          ) : (
+            <div className="text-xs font-medium text-muted shrink-0">
+              {t.problemCustomers.realtimeSyncMasterOnlyHint} ·{' '}
+              <strong className={realtimeProblemSyncEnabled ? 'text-primary' : 'text-foreground'}>
+                {realtimeProblemSyncEnabled
+                  ? t.problemCustomers.realtimeSyncOn
+                  : t.problemCustomers.realtimeSyncOff}
+              </strong>
+            </div>
+          )}
+        </div>
+
         {feedback && (
           <div
             role="status"
@@ -748,35 +838,47 @@ export const ProblemCustomersView: React.FC<{
           <p className="py-8 text-center text-sm text-muted">{t.problemCustomers.emptyList}</p>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4">
-            {filtered.map((item) => (
-              <motion.div
-                key={item.id}
-                layout
-                initial={{ opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                className="rounded-card border border-danger/35 bg-surface p-3.5 sm:p-4 flex items-start justify-between gap-3"
-              >
-                <div className="flex items-start gap-3 min-w-0">
-                  <Icon3D name="problem-customers" size={32} />
-                  <div className="min-w-0 space-y-1">
-                    <p className="font-semibold text-sm text-foreground">{item.name}</p>
-                    <p className="text-xs font-mono font-semibold text-danger">{item.phone}</p>
-                    <p className="text-xs text-muted leading-snug">{item.note || t.problemCustomers.noNote}</p>
+            {filtered.map((item) => {
+              const isRemoteOwner = Boolean(
+                item.ownerUid && currentWorkspaceUid && item.ownerUid !== currentWorkspaceUid
+              );
+              return (
+                <motion.div
+                  key={item.id}
+                  layout
+                  initial={{ opacity: 0, y: 4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="rounded-card border border-danger/35 bg-surface p-3.5 sm:p-4 flex items-start justify-between gap-3"
+                >
+                  <div className="flex items-start gap-3 min-w-0">
+                    <Icon3D name="problem-customers" size={32} />
+                    <div className="min-w-0 space-y-1">
+                      <p className="font-semibold text-sm text-foreground">{item.name}</p>
+                      <p className="text-xs font-mono font-semibold text-danger">
+                        {item.phone}
+                        {isRemoteOwner && (
+                          <span className="font-sans font-normal text-muted">
+                            {' '}· {t.problemCustomers.sharedFromOtherAdmin}
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-xs text-muted leading-snug">{item.note || t.problemCustomers.noNote}</p>
+                    </div>
                   </div>
-                </div>
-                {!readOnly && (
-                  <Button
-                    tone="quiet"
-                    onClick={() => onDeleteProblemCustomer(item.id)}
-                    className="min-h-11 sm:min-h-9 px-3 text-danger shrink-0"
-                    title={t.common.delete}
-                    aria-label={t.common.delete}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
-                )}
-              </motion.div>
-            ))}
+                  {!readOnly && !isRemoteOwner && (
+                    <Button
+                      tone="quiet"
+                      onClick={() => onDeleteProblemCustomer(item.id)}
+                      className="min-h-11 sm:min-h-9 px-3 text-danger shrink-0"
+                      title={t.common.delete}
+                      aria-label={t.common.delete}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  )}
+                </motion.div>
+              );
+            })}
           </div>
         )}
       </Surface>

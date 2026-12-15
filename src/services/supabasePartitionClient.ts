@@ -57,6 +57,7 @@ export interface SupabaseDeltaPayload {
   activity?: SaleActivityLog;
   settings?: WorkspaceSettings;
   license?: WorkspaceLicense;
+  originUid?: string;
   ts: number;
 }
 
@@ -73,6 +74,11 @@ let activeRealtimeTopic = '';
 let realtimeSubscribed = false;
 let realtimeReconnectTimer: number | null = null;
 const realtimeStatusListeners = new Set<(subscribed: boolean) => void>();
+
+const GLOBAL_PROBLEM_CUSTOMERS_TOPIC = 'drpos-global-problem-customers-v1';
+const globalProblemListeners = new Set<(ev: SupabaseDeltaPayload) => void>();
+let globalProblemChannel: RealtimeChannel | null = null;
+let globalProblemReconnectTimer: number | null = null;
 
 function setRealtimeSubscribedState(next: boolean): void {
   if (realtimeSubscribed === next) return;
@@ -412,6 +418,84 @@ export function subscribeToSupabaseRealtimeBroadcast(
   };
 }
 
+function attachGlobalProblemChannel(url: string, anonKey: string): void {
+  const client = getBrowserRealtimeClient(url, anonKey);
+  if (globalProblemChannel) {
+    void client.removeChannel(globalProblemChannel).catch(() => {});
+    globalProblemChannel = null;
+  }
+  const ch = client
+    .channel(GLOBAL_PROBLEM_CUSTOMERS_TOPIC)
+    .on('broadcast', { event: 'pos_delta' }, (msg) => {
+      const payload = (msg?.payload || {}) as Partial<SupabaseDeltaPayload>;
+      const ev: SupabaseDeltaPayload = {
+        kind: payload.kind || 'problem_customer',
+        action: payload.action,
+        ids: Array.isArray(payload.ids) ? payload.ids : [],
+        ...(payload.originUid ? { originUid: String(payload.originUid) } : {}),
+        ts: Number(payload.ts) || Date.now(),
+      };
+      for (const cb of globalProblemListeners) {
+        try {
+          cb(ev);
+        } catch {
+          // Ignore listener errors
+        }
+      }
+    })
+    .subscribe((status) => {
+      if (globalProblemChannel !== ch) return;
+      if (status === 'SUBSCRIBED') {
+        if (globalProblemReconnectTimer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(globalProblemReconnectTimer);
+          globalProblemReconnectTimer = null;
+        }
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        if (
+          globalProblemListeners.size > 0 &&
+          typeof window !== 'undefined' &&
+          globalProblemReconnectTimer === null
+        ) {
+          globalProblemReconnectTimer = window.setTimeout(() => {
+            globalProblemReconnectTimer = null;
+            if (globalProblemListeners.size > 0) {
+              attachGlobalProblemChannel(url, anonKey);
+            }
+          }, 3500);
+        }
+      }
+    });
+  globalProblemChannel = ch;
+}
+
+export function subscribeToGlobalProblemCustomersRealtime(
+  onDelta: (ev: SupabaseDeltaPayload) => void
+): () => void {
+  globalProblemListeners.add(onDelta);
+  const envUrl = String(import.meta.env?.VITE_SUPABASE_URL || '').trim();
+  const envAnon = String(import.meta.env?.VITE_SUPABASE_ANON_KEY || '').trim();
+  const url = cachedRealtimeCfg?.url || envUrl;
+  const anonKey = cachedRealtimeCfg?.anonKey || envAnon;
+
+  if (url && anonKey && !globalProblemChannel) {
+    attachGlobalProblemChannel(url, anonKey);
+  }
+
+  return () => {
+    globalProblemListeners.delete(onDelta);
+    if (globalProblemListeners.size === 0) {
+      if (globalProblemReconnectTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(globalProblemReconnectTimer);
+        globalProblemReconnectTimer = null;
+      }
+      if (globalProblemChannel && browserSupaClient) {
+        void browserSupaClient.removeChannel(globalProblemChannel).catch(() => {});
+        globalProblemChannel = null;
+      }
+    }
+  };
+}
+
 async function callSupabaseApi<T extends object>(
   action: string,
   payload: Record<string, unknown>,
@@ -567,15 +651,43 @@ export interface SupabaseChangesResult {
 
 export async function fetchSupabaseChanges(
   since: string,
-  includeMonitoring = false
+  includeMonitoring = false,
+  globalProblemSync = true
 ): Promise<SupabaseChangesResult | null> {
   if (!isSupabaseActiveCached()) return null;
   const res = await callSupabaseApi<SupabaseChangesResult>('changes', {
     since,
     includeMonitoring,
+    globalProblemSync,
   });
   if (!res || !res.ok) return null;
   return res;
+}
+
+export async function fetchGlobalProblemCustomersSupabase(): Promise<{
+  ok: boolean;
+  serverNow?: string;
+  problemCustomers: ProblemCustomer[];
+  deletedProblemIds: string[];
+}> {
+  const active = await ensureSupabaseAvailable();
+  if (!active) {
+    return { ok: false, problemCustomers: [], deletedProblemIds: [] };
+  }
+  const res = await callSupabaseApi<{
+    serverNow?: string;
+    problemCustomers?: ProblemCustomer[];
+    deletedProblemIds?: string[];
+  }>('query-global-problem-customers', {});
+  if (!res?.ok) {
+    return { ok: false, problemCustomers: [], deletedProblemIds: [] };
+  }
+  return {
+    ok: true,
+    serverNow: res.serverNow,
+    problemCustomers: Array.isArray(res.problemCustomers) ? res.problemCustomers : [],
+    deletedProblemIds: Array.isArray(res.deletedProblemIds) ? res.deletedProblemIds : [],
+  };
 }
 
 export async function createOrderSupabase(payload: Record<string, unknown>): Promise<{

@@ -569,6 +569,13 @@ export interface TranslationDict {
     noNote: string;
     addNewBtn: string;
     saveSuccess: string;
+    realtimeSyncLabel: string;
+    realtimeSyncOn: string;
+    realtimeSyncOff: string;
+    realtimeSyncDescOn: string;
+    realtimeSyncDescOff: string;
+    realtimeSyncMasterOnlyHint: string;
+    sharedFromOtherAdmin: string;
   };
   duePayments: {
     title: string;
@@ -1419,6 +1426,15 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       noNote: 'គ្មានកំណត់ចំណាំ',
       addNewBtn: 'កំណត់ត្រាអតិថិជនមានបញ្ហា',
       saveSuccess: 'បានរក្សាទុកកំណត់ត្រាអតិថិជនមានបញ្ហាជោគជ័យ!',
+      realtimeSyncLabel: 'Real time sync អតិថិជនមានបញ្ហា',
+      realtimeSyncOn: 'បើក (Real-time Sync)',
+      realtimeSyncOff: 'បិទ (មិនទាញស្វ័យប្រវត្តិ)',
+      realtimeSyncDescOn:
+        'កំពុងទាញយក និងធ្វើបច្ចុប្បន្នភាពរបាយការណ៍អតិថិជនមានបញ្ហាពីគ្រប់ Master Admin ដោយស្វ័យប្រវត្តិ',
+      realtimeSyncDescOff:
+        'បានបិទ — របាយការណ៍អតិថិជនមានបញ្ហាពីគ្រប់ Master Admin មិនទាញចូលស្វ័យប្រវត្តិទេ លុះត្រាតែបើកវិញ',
+      realtimeSyncMasterOnlyHint: 'កំណត់ដោយ Master Admin',
+      sharedFromOtherAdmin: 'ពី Master Admin ផ្សេង',
     },
     duePayments: {
       title: 'បញ្ជីអតិថិជនណាត់ទូទាត់',
@@ -2292,6 +2308,15 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       noNote: 'No notes',
       addNewBtn: 'Add Problem Customer',
       saveSuccess: 'Problem customer record saved successfully!',
+      realtimeSyncLabel: 'Problem Customers Real-time Sync',
+      realtimeSyncOn: 'ON (Auto Sync)',
+      realtimeSyncOff: 'OFF (Paused)',
+      realtimeSyncDescOn:
+        'Automatically syncing problem customer reports across all Master Admins in real time',
+      realtimeSyncDescOff:
+        'Paused — problem customer reports across other Master Admins will not auto-sync until turned ON',
+      realtimeSyncMasterOnlyHint: 'Controlled by Master Admin',
+      sharedFromOtherAdmin: 'From another Master Admin',
     },
     duePayments: {
       title: 'Due Payments List',
@@ -3169,6 +3194,15 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       noNote: '메모 없음',
       addNewBtn: '주의 고객 기록 추가',
       saveSuccess: '주의 고객 기록이 저장되었습니다!',
+      realtimeSyncLabel: '주의 고객 실시간 동기화',
+      realtimeSyncOn: '켜짐 (자동 동기화)',
+      realtimeSyncOff: '꺼짐 (동기화 중지)',
+      realtimeSyncDescOn:
+        '모든 Master Admin 계정의 주의 고객 기록을 실시간으로 자동 동기화합니다',
+      realtimeSyncDescOff:
+        '꺼짐 — 다시 켜기 전까지 다른 Master Admin의 주의 고객 기록이 자동 동기화되지 않습니다',
+      realtimeSyncMasterOnlyHint: 'Master Admin 전용 설정',
+      sharedFromOtherAdmin: '타 Master Admin 공유',
     },
     duePayments: {
       title: '결제 예정 고객 목록',

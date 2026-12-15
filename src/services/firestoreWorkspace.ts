@@ -79,6 +79,7 @@ import {
   deleteWorkspaceFromSupabaseSync,
   ensureSupabaseAvailable,
   ensureSupabaseOrThrowIfConfigured,
+  fetchGlobalProblemCustomersSupabase,
   fetchSupabaseChanges,
   getSupabaseDiagnosticMessage,
   isSupabaseActiveCached,
@@ -96,6 +97,7 @@ import {
   saveStaffSupabase,
   saveWorkspaceSettingsSupabase,
   subscribeRealtimeStatusChange,
+  subscribeToGlobalProblemCustomersRealtime,
   subscribeToSupabaseRealtimeBroadcast,
   updateOrderSupabase,
   updateProductImageSupabase,
@@ -227,6 +229,10 @@ function unpackSettingsFromFirestore(
     sanitizeAdminCurrenciesMap(src.adminCurrencies);
   let extractedAdminInvoiceLanguages: Record<string, LanguageCode> =
     sanitizeAdminInvoiceLanguagesMap(src.adminInvoiceLanguages);
+  let extractedProblemSyncEnabled =
+    typeof src.problemCustomersRealtimeSync === 'boolean'
+      ? src.problemCustomersRealtimeSync
+      : undefined;
 
   for (const item of rawAccess) {
     if (!item || typeof item !== 'object') continue;
@@ -259,6 +265,10 @@ function unpackSettingsFromFirestore(
         ...extractedAdminInvoiceLanguages,
         ...sanitizeAdminInvoiceLanguagesMap(obj.languages),
       };
+    } else if (obj.__problemSyncPrefs === true) {
+      if (typeof obj.enabled === 'boolean') {
+        extractedProblemSyncEnabled = obj.enabled;
+      }
     } else {
       cleanAccessRules.push(item as UserAccessRule);
     }
@@ -294,6 +304,7 @@ function unpackSettingsFromFirestore(
     invoiceLanguage: normalizedInvoiceLang,
     adminInvoiceLanguages: extractedAdminInvoiceLanguages,
     adminCurrencies: extractedAdminCurrencies,
+    problemCustomersRealtimeSync: extractedProblemSyncEnabled !== false,
     saleProfiles: Array.isArray(src.saleProfiles) ? (src.saleProfiles as SaleProfile[]) : [],
     adminProfiles: unpackedAdminProfiles,
     accessRules: cleanAccessRules,
@@ -310,7 +321,8 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
         !obj.__whProfile &&
         !obj.__invoicePrefs &&
         !obj.__adminCurrencies &&
-        !obj.__adminInvoiceLanguages
+        !obj.__adminInvoiceLanguages &&
+        !obj.__problemSyncPrefs
       );
     })
     .slice(0, 56);
@@ -429,6 +441,10 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
       ...packedInvoicePrefs,
       ...packedAdminCurrencies,
       ...packedAdminInvoiceLanguages,
+      {
+        __problemSyncPrefs: true,
+        enabled: settings.problemCustomersRealtimeSync !== false,
+      },
     ],
     saleProfiles: (Array.isArray(settings.saleProfiles) ? settings.saleProfiles : []).slice(0, 100),
     adminProfiles: packedAdminProfiles,
@@ -614,6 +630,7 @@ function defaultSettings(email: string, displayName: string): WorkspaceSettings 
     currency: 'en',
     adminCurrencies: {},
     soundEnabled: true,
+    problemCustomersRealtimeSync: true,
     warehouses: [],
     stores: [],
     groups: [],
@@ -927,6 +944,7 @@ function stripStockLog(d: DocumentData): StockLogEntry {
 function stripProblemCustomer(d: DocumentData): ProblemCustomer {
   return {
     id: String(d.id || ''),
+    ...(d.ownerUid ? { ownerUid: String(d.ownerUid) } : {}),
     name: String(d.name || ''),
     phone: String(d.phone || ''),
     normalizedPhone: String(d.normalizedPhone || ''),
@@ -1142,6 +1160,9 @@ export function subscribeToWorkspace(
   let lastSupabaseDeltaCursor = '';
   let supabaseDeltaInFlight = false;
   let supabaseRealtimeUnsub: () => void = () => {};
+  let globalProblemRealtimeUnsub: () => void = () => {};
+  let globalProblemRealtimeAttached = false;
+  let globalProblemPullInFlight = false;
   let supabasePollTimer: number | null = null;
   let supabaseRecoveryTimer: number | null = null;
   let supabaseDeltaDebounceTimer: number | null = null;
@@ -1149,6 +1170,9 @@ export function subscribeToWorkspace(
   const deletedStaffIds = new Set<string>();
   const deletedPriceIds = new Set<string>();
   const deletedProblemIds = new Set<string>();
+
+  const isGlobalProblemSyncEnabled = () =>
+    !isWarehouseViewer && currentSettings.problemCustomersRealtimeSync !== false;
 
   const runFullHistoricalArchiveToMongo = async () => {
     if (isWarehouseViewer || disposed || nonRetryableHalted || typeof window === 'undefined') return;
@@ -2339,7 +2363,13 @@ export function subscribeToWorkspace(
       mutated = true;
     }
 
-    if (ev.problemCustomer?.id && !deletedProblemIds.has(ev.problemCustomer.id)) {
+    if (
+      ev.problemCustomer?.id &&
+      !deletedProblemIds.has(ev.problemCustomer.id) &&
+      (isGlobalProblemSyncEnabled() ||
+        !ev.problemCustomer.ownerUid ||
+        ev.problemCustomer.ownerUid === uid)
+    ) {
       const idx = problemCustomers.findIndex((c) => c.id === ev.problemCustomer!.id);
       if (idx >= 0) problemCustomers[idx] = ev.problemCustomer;
       else problemCustomers = [ev.problemCustomer, ...problemCustomers];
@@ -2357,12 +2387,14 @@ export function subscribeToWorkspace(
 
     if (ev.kind === 'settings' && !isWarehouseViewer) {
       if (ev.settings) {
+        const prevGlobalSync = isGlobalProblemSyncEnabled();
         currentSettings = {
           ...defaultSettings(currentEmail, displayName),
           ...ev.settings,
         };
         hasTrustedSettings = true;
         hasAuthoritativeSupabaseSettings = true;
+        reconcileGlobalProblemSyncState(prevGlobalSync);
         mutated = true;
       }
       if (ev.license) {
@@ -2377,11 +2409,77 @@ export function subscribeToWorkspace(
     return newlyArrived;
   };
 
+  const pullGlobalProblemCustomersNow = async () => {
+    if (
+      disposed ||
+      !supabaseModeActive ||
+      !isGlobalProblemSyncEnabled() ||
+      globalProblemPullInFlight
+    ) {
+      return;
+    }
+    globalProblemPullInFlight = true;
+    try {
+      const res = await fetchGlobalProblemCustomersSupabase();
+      if (disposed || !res.ok || !isGlobalProblemSyncEnabled()) return;
+      for (const delId of res.deletedProblemIds) {
+        deletedProblemIds.add(delId);
+      }
+      const nextMap = new Map<string, ProblemCustomer>();
+      for (const ownC of problemCustomers) {
+        if (ownC?.id && (!ownC.ownerUid || ownC.ownerUid === uid) && !deletedProblemIds.has(ownC.id)) {
+          nextMap.set(ownC.id, ownC);
+        }
+      }
+      for (const c of res.problemCustomers) {
+        if (c?.id && !deletedProblemIds.has(c.id)) {
+          nextMap.set(c.id, c);
+        }
+      }
+      problemCustomers = Array.from(nextMap.values());
+      problemsDirty = true;
+      emit();
+    } finally {
+      globalProblemPullInFlight = false;
+    }
+  };
+
+  function reconcileGlobalProblemSyncState(prevEnabled: boolean, pullIfEnabled = false): void {
+    if (disposed || !supabaseModeActive || isWarehouseViewer) return;
+    const nowEnabled = isGlobalProblemSyncEnabled();
+    if (nowEnabled) {
+      if (!globalProblemRealtimeAttached) {
+        globalProblemRealtimeUnsub();
+        globalProblemRealtimeAttached = true;
+        globalProblemRealtimeUnsub = subscribeToGlobalProblemCustomersRealtime((ev) => {
+          if (disposed || !supabaseModeActive || !isGlobalProblemSyncEnabled()) return;
+          if (ev.originUid && ev.originUid === uid) return;
+          scheduleSupabaseDeltaCheck();
+        });
+      }
+      if (!prevEnabled || pullIfEnabled) {
+        void pullGlobalProblemCustomersNow();
+      }
+    } else {
+      if (globalProblemRealtimeAttached) {
+        globalProblemRealtimeUnsub();
+        globalProblemRealtimeUnsub = () => {};
+        globalProblemRealtimeAttached = false;
+      }
+      const ownOnly = problemCustomers.filter((c) => !c.ownerUid || c.ownerUid === uid);
+      if (ownOnly.length !== problemCustomers.length) {
+        problemCustomers = ownOnly;
+        problemsDirty = true;
+      }
+    }
+  }
+
   const runSupabaseDeltaCheck = async () => {
     if (disposed || !supabaseModeActive || supabaseDeltaInFlight || !lastSupabaseDeltaCursor) return;
     supabaseDeltaInFlight = true;
     try {
-      const delta = await fetchSupabaseChanges(lastSupabaseDeltaCursor, false);
+      const globalSyncAtStart = isGlobalProblemSyncEnabled();
+      const delta = await fetchSupabaseChanges(lastSupabaseDeltaCursor, false, globalSyncAtStart);
       if (disposed || !delta || !delta.ok) return;
       if (delta.serverNow) {
         lastSupabaseDeltaCursor = delta.serverNow;
@@ -2498,7 +2596,28 @@ export function subscribeToWorkspace(
         mutated = true;
       }
 
-      if (delta.tombstones.problemCustomers.length > 0 || delta.problemCustomers.length > 0) {
+      if (!isWarehouseViewer) {
+        if (delta.workspaceSettings) {
+          const prevGlobalSync = isGlobalProblemSyncEnabled();
+          currentSettings = {
+            ...defaultSettings(currentEmail, displayName),
+            ...delta.workspaceSettings,
+          };
+          hasTrustedSettings = true;
+          hasAuthoritativeSupabaseSettings = true;
+          reconcileGlobalProblemSyncState(prevGlobalSync);
+          mutated = true;
+        }
+        if (delta.workspaceLicense) {
+          docLicense = delta.workspaceLicense;
+          mutated = true;
+        }
+      }
+
+      if (
+        (delta.tombstones.problemCustomers.length > 0 || delta.problemCustomers.length > 0) &&
+        isGlobalProblemSyncEnabled()
+      ) {
         const rm = new Set(delta.tombstones.problemCustomers);
         for (const id of delta.tombstones.problemCustomers) deletedProblemIds.add(id);
         const map = new Map(
@@ -2510,22 +2629,22 @@ export function subscribeToWorkspace(
         problemCustomers = Array.from(map.values());
         problemsDirty = true;
         mutated = true;
-      }
-
-      if (!isWarehouseViewer) {
-        if (delta.workspaceSettings) {
-          currentSettings = {
-            ...defaultSettings(currentEmail, displayName),
-            ...delta.workspaceSettings,
-          };
-          hasTrustedSettings = true;
-          hasAuthoritativeSupabaseSettings = true;
-          mutated = true;
+      } else if (delta.tombstones.problemCustomers.length > 0 || delta.problemCustomers.length > 0) {
+        const rm = new Set(delta.tombstones.problemCustomers);
+        for (const id of delta.tombstones.problemCustomers) deletedProblemIds.add(id);
+        const map = new Map(
+          problemCustomers
+            .filter((c) => !rm.has(c.id) && (!c.ownerUid || c.ownerUid === uid))
+            .map((c) => [c.id, c])
+        );
+        for (const c of delta.problemCustomers) {
+          if (c?.id && !deletedProblemIds.has(c.id) && (!c.ownerUid || c.ownerUid === uid)) {
+            map.set(c.id, c);
+          }
         }
-        if (delta.workspaceLicense) {
-          docLicense = delta.workspaceLicense;
-          mutated = true;
-        }
+        problemCustomers = Array.from(map.values());
+        problemsDirty = true;
+        mutated = true;
       }
 
       if (mutated) {
@@ -2844,6 +2963,10 @@ export function subscribeToWorkspace(
         }
       }
 
+      if (!isGlobalProblemSyncEnabled()) {
+        problemCustomers = problemCustomers.filter((c) => !c.ownerUid || c.ownerUid === uid);
+      }
+
       initialProductsLoaded = true;
       initialOrdersLoaded = true;
       initialStaffLoaded = true;
@@ -2888,6 +3011,8 @@ export function subscribeToWorkspace(
           scheduleSupabaseDeltaCheck();
         }
       });
+
+      reconcileGlobalProblemSyncState(isGlobalProblemSyncEnabled(), false);
 
       const scheduleNextSupaPoll = () => {
         if (disposed || !supabaseModeActive || typeof window === 'undefined') return;
@@ -3691,6 +3816,9 @@ export function subscribeToWorkspace(
       clearAllRetryTimers();
       unsubLocalBroadcast();
       supabaseRealtimeUnsub();
+      globalProblemRealtimeUnsub();
+      globalProblemRealtimeUnsub = () => {};
+      globalProblemRealtimeAttached = false;
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', onVisibleOrOnline);
         window.removeEventListener('online', onVisibleOrOnline);
@@ -4871,6 +4999,7 @@ export async function updateSettingsFs(
       rawMerged.currency === 'kh' || rawMerged.currency === 'kr' ? rawMerged.currency : 'en',
     adminCurrencies: sanitizeAdminCurrenciesMap(rawMerged.adminCurrencies),
     soundEnabled: Boolean(rawMerged.soundEnabled),
+    problemCustomersRealtimeSync: rawMerged.problemCustomersRealtimeSync !== false,
     warehouses: (Array.isArray(rawMerged.warehouses) ? rawMerged.warehouses : [])
       .map((x) => String(x || ''))
       .slice(0, 100),

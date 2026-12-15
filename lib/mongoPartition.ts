@@ -1918,6 +1918,9 @@ export function sanitizeWorkspaceSettingsForPartition(
         }
         continue;
       }
+      if (obj.__problemSyncPrefs === true) {
+        continue;
+      }
       const ruleEmail = String(obj.email || '').trim().toLowerCase().slice(0, 200);
       if (!ruleEmail) continue;
       const blockedPages = Array.isArray(obj.blockedPages)
@@ -2008,6 +2011,21 @@ export function sanitizeWorkspaceSettingsForPartition(
     ).slice(0, 100);
   };
 
+  let extractedProblemSyncEnabled =
+    typeof src.problemCustomersRealtimeSync === 'boolean'
+      ? src.problemCustomersRealtimeSync
+      : undefined;
+  if (extractedProblemSyncEnabled === undefined && Array.isArray(src.accessRules)) {
+    for (const rawRule of src.accessRules) {
+      if (!rawRule || typeof rawRule !== 'object') continue;
+      const obj = rawRule as Record<string, unknown>;
+      if (obj.__problemSyncPrefs === true && typeof obj.enabled === 'boolean') {
+        extractedProblemSyncEnabled = obj.enabled;
+        break;
+      }
+    }
+  }
+
   return {
     personalName: String(src.personalName || fallbackDisplayName || '').slice(0, 200),
     personalPhone: String(src.personalPhone || '').slice(0, 64),
@@ -2019,6 +2037,7 @@ export function sanitizeWorkspaceSettingsForPartition(
     currency: normalizeCurrencyCode(src.currency, 'en'),
     adminCurrencies,
     soundEnabled: src.soundEnabled !== false,
+    problemCustomersRealtimeSync: extractedProblemSyncEnabled !== false,
     warehouses: cleanStringList(src.warehouses, ['ឃ្លាំងគោល', 'ឃ្លាំង A', 'ឃ្លាំង B']),
     stores: cleanStringList(src.stores, ['ហាងកណ្តាល', 'សាខាទី ២']),
     groups: cleanStringList(src.groups, ['VIP', 'ទូទៅ', 'បោះដុំ']),

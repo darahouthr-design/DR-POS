@@ -34,6 +34,7 @@ import {
   type FirebaseVerifiedUser,
 } from './mongoPartition.js';
 import {
+  broadcastGlobalProblemCustomerDelta,
   broadcastSupabaseDelta,
   getRealtimeTopicForUid,
   getSupabaseAdminClient,
@@ -508,8 +509,10 @@ function rowToStockLog(row: Record<string, unknown>): StockLogEntry {
 
 function rowToProblemCustomer(row: Record<string, unknown>): ProblemCustomer {
   const phone = String(row.phone || '');
+  const ownerUid = String(row.owner_uid || '').trim();
   return {
     id: String(row.id || ''),
+    ...(ownerUid ? { ownerUid } : {}),
     name: String(row.name || ''),
     phone,
     normalizedPhone: String(row.normalized_phone || normalizePhone(phone)),
@@ -1183,6 +1186,35 @@ export async function runSupabaseBootstrap(
     }
   }
 
+  let finalProblemsRows = (problemsRes.data || []) as Array<Record<string, unknown>>;
+  if (!scope.isWarehouse && bootSettings?.problemCustomersRealtimeSync !== false) {
+    const [globalProbsRes, globalProbsTombRes] = await Promise.all([
+      client
+        .from('drpos_problem_customers')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(1000),
+      client
+        .from('drpos_tombstones')
+        .select('doc_id')
+        .eq('kind', 'problem_customer')
+        .limit(1000),
+    ]);
+    if (!globalProbsRes.error && Array.isArray(globalProbsRes.data)) {
+      finalProblemsRows = globalProbsRes.data as Array<Record<string, unknown>>;
+    }
+    if (!globalProbsTombRes.error && Array.isArray(globalProbsTombRes.data)) {
+      const seenProbTomb = new Set(deletedProblemIds);
+      for (const row of globalProbsTombRes.data as Array<{ doc_id?: string }>) {
+        const docId = String(row.doc_id || '').trim();
+        if (docId && !seenProbTomb.has(docId)) {
+          seenProbTomb.add(docId);
+          deletedProblemIds.push(docId);
+        }
+      }
+    }
+  }
+
   return {
     status: 200,
     body: {
@@ -1204,9 +1236,7 @@ export async function runSupabaseBootstrap(
       ),
       stockLogs: stockLogs.filter((l) => !delStkSet.has(l.id)),
       hasMoreStockLogs,
-      problemCustomers: (problemsRes.data || []).map((r) =>
-        rowToProblemCustomer(r as Record<string, unknown>)
-      ),
+      problemCustomers: finalProblemsRows.map((r) => rowToProblemCustomer(r)),
       salePresence: (presenceRes.data || []).map((r) =>
         rowToSalePresence(r as Record<string, unknown>)
       ),
@@ -1252,6 +1282,7 @@ export async function runSupabaseChanges(
     ? new Date(parsedSinceMs - 1500).toISOString()
     : new Date(Date.now() - 60_000).toISOString();
   const includeMonitoring = Boolean(payload.includeMonitoring) && !scope.isWarehouse;
+  const allowGlobalProblems = !scope.isWarehouse && payload.globalProblemSync !== false;
   const serverNow = new Date().toISOString();
 
   const [
@@ -1262,6 +1293,7 @@ export async function runSupabaseChanges(
     stockLogsRes,
     problemsRes,
     tombstonesRes,
+    globalProbTombRes,
     presenceRes,
     activityRes,
     wsSettingsRes,
@@ -1307,6 +1339,13 @@ export async function runSupabaseChanges(
           .limit(80),
     scope.isWarehouse
       ? Promise.resolve({ data: [], error: null })
+      : allowGlobalProblems
+      ? client
+          .from('drpos_problem_customers')
+          .select('*')
+          .gte('server_updated_at', sinceIso)
+          .order('created_at', { ascending: false })
+          .limit(300)
       : client
           .from('drpos_problem_customers')
           .select('*')
@@ -1319,6 +1358,14 @@ export async function runSupabaseChanges(
       .eq('owner_uid', uid)
       .gte('deleted_at', sinceIso)
       .limit(1000),
+    allowGlobalProblems
+      ? client
+          .from('drpos_tombstones')
+          .select('doc_id')
+          .eq('kind', 'problem_customer')
+          .gte('deleted_at', sinceIso)
+          .limit(300)
+      : Promise.resolve({ data: [], error: null }),
     includeMonitoring
       ? client
           .from('drpos_sale_presence')
@@ -1418,6 +1465,25 @@ export async function runSupabaseChanges(
     workspaceLicense = pickedDelta.license;
   }
 
+  const effectiveGlobalProblems =
+    allowGlobalProblems &&
+    !(workspaceSettings && workspaceSettings.problemCustomersRealtimeSync === false);
+
+  if (effectiveGlobalProblems && !globalProbTombRes.error && Array.isArray(globalProbTombRes.data)) {
+    const seenProb = new Set(tombstones.problemCustomers);
+    for (const row of globalProbTombRes.data as Array<{ doc_id?: string }>) {
+      const docId = String(row.doc_id || '').trim();
+      if (docId && !seenProb.has(docId)) {
+        seenProb.add(docId);
+        tombstones.problemCustomers.push(docId);
+      }
+    }
+  }
+
+  const mappedProblemCustomers = (problemsRes.data || [])
+    .map((r) => rowToProblemCustomer(r as Record<string, unknown>))
+    .filter((c) => effectiveGlobalProblems || !c.ownerUid || c.ownerUid === uid);
+
   return {
     status: 200,
     body: {
@@ -1436,9 +1502,7 @@ export async function runSupabaseChanges(
       stockLogs: (stockLogsRes.data || []).map((r) =>
         rowToStockLog(r as Record<string, unknown>)
       ),
-      problemCustomers: (problemsRes.data || []).map((r) =>
-        rowToProblemCustomer(r as Record<string, unknown>)
-      ),
+      problemCustomers: mappedProblemCustomers,
       salePresence: (presenceRes.data || []).map((r) =>
         rowToSalePresence(r as Record<string, unknown>)
       ),
@@ -2417,11 +2481,64 @@ export async function runSupabaseAddProblemCustomer(
 
   if (error) return { status: 500, body: { error: error.message } };
   void broadcastSupabaseDelta(user.uid, 'problem_customer', 'created', [id]);
+  void broadcastGlobalProblemCustomerDelta('created', [id], user.uid);
   return {
     status: 200,
     body: {
       ok: true,
       problemCustomer: rowToProblemCustomer(data as Record<string, unknown>),
+    },
+  };
+}
+
+export async function runSupabaseQueryGlobalProblemCustomers(
+  headers: Record<string, string | string[] | undefined>,
+  _payload: Record<string, unknown>
+): Promise<ApiResult> {
+  if (!isSupabaseConfigured()) return { status: 200, body: { configured: false, ok: false } };
+  const user = await verifyFirebaseIdToken(headers);
+  if (!user) return { status: 401, body: { error: 'Unauthorized Firebase session' } };
+  const scope = await resolveSupabaseCallerScope(user);
+  if (scope.isWarehouse || scope.forbidden) return { status: 403, body: { error: 'Forbidden' } };
+  const client = getSupabaseAdminClient();
+  if (!client) return { status: 503, body: { error: 'Supabase unavailable' } };
+
+  const serverNow = new Date().toISOString();
+  const [probsRes, tombRes] = await Promise.all([
+    client
+      .from('drpos_problem_customers')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(1000),
+    client
+      .from('drpos_tombstones')
+      .select('doc_id')
+      .eq('kind', 'problem_customer')
+      .limit(1000),
+  ]);
+
+  if (probsRes.error) {
+    return { status: 500, body: { ok: false, error: probsRes.error.message } };
+  }
+
+  const deletedProblemIds = Array.from(
+    new Set(
+      ((tombRes.data || []) as Array<{ doc_id?: string }>)
+        .map((r) => String(r.doc_id || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  return {
+    status: 200,
+    body: {
+      configured: true,
+      ok: true,
+      serverNow,
+      problemCustomers: (probsRes.data || []).map((r) =>
+        rowToProblemCustomer(r as Record<string, unknown>)
+      ),
+      deletedProblemIds,
     },
   };
 }
@@ -2453,6 +2570,7 @@ export async function runSupabaseDeleteProblemCustomer(
     { onConflict: 'owner_uid,kind,doc_id' }
   );
   void broadcastSupabaseDelta(user.uid, 'problem_customer', 'deleted', [id]);
+  void broadcastGlobalProblemCustomerDelta('deleted', [id], user.uid);
   return { status: 200, body: { ok: true } };
 }
 

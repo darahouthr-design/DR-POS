@@ -25,6 +25,8 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { createOrRecoverWarehouseAuthUser } from '../firebase';
@@ -2576,6 +2578,77 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <span>{t.settings.invoiceLanguageHint}</span>
                             <strong className="text-foreground font-bold uppercase shrink-0 ml-2">
                               {(settings.invoiceLanguage || 'kr').toUpperCase()}
+                            </strong>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Per-Master-Admin Problem Customers Real-time Sync On/Off Toggle */}
+                      <div className="rounded-control border border-border/80 bg-background/60 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <span
+                            className={`mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control border ${
+                              settings.problemCustomersRealtimeSync !== false
+                                ? 'border-primary/40 bg-primary/10 text-primary'
+                                : 'border-border/80 bg-surface text-muted'
+                            }`}
+                          >
+                            {settings.problemCustomersRealtimeSync !== false ? (
+                              <Wifi className="h-4 w-4" />
+                            ) : (
+                              <WifiOff className="h-4 w-4" />
+                            )}
+                          </span>
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="text-[13px] sm:text-sm font-semibold text-foreground leading-snug">
+                              {t.problemCustomers.realtimeSyncLabel}
+                            </p>
+                            <p className="text-xs text-muted leading-relaxed">
+                              {settings.problemCustomersRealtimeSync !== false
+                                ? t.problemCustomers.realtimeSyncDescOn
+                                : t.problemCustomers.realtimeSyncDescOff}
+                            </p>
+                          </div>
+                        </div>
+
+                        {isMasterAdmin ? (
+                          <Button
+                            type="button"
+                            tone={settings.problemCustomersRealtimeSync !== false ? 'primary' : 'quiet'}
+                            aria-pressed={settings.problemCustomersRealtimeSync !== false}
+                            disabled={isExpired}
+                            onClick={() =>
+                              onSaveSettings({
+                                problemCustomersRealtimeSync:
+                                  settings.problemCustomersRealtimeSync === false,
+                              })
+                            }
+                            className="w-full sm:w-auto min-h-10 px-3.5 text-xs sm:text-[13px] font-semibold shrink-0 whitespace-nowrap"
+                          >
+                            {settings.problemCustomersRealtimeSync !== false ? (
+                              <Wifi className="h-4 w-4 shrink-0" />
+                            ) : (
+                              <WifiOff className="h-4 w-4 shrink-0" />
+                            )}
+                            <span>
+                              {settings.problemCustomersRealtimeSync !== false
+                                ? t.problemCustomers.realtimeSyncOn
+                                : t.problemCustomers.realtimeSyncOff}
+                            </span>
+                          </Button>
+                        ) : (
+                          <div className="text-xs font-medium text-muted shrink-0">
+                            {t.problemCustomers.realtimeSyncMasterOnlyHint} ·{' '}
+                            <strong
+                              className={
+                                settings.problemCustomersRealtimeSync !== false
+                                  ? 'text-primary'
+                                  : 'text-foreground'
+                              }
+                            >
+                              {settings.problemCustomersRealtimeSync !== false
+                                ? t.problemCustomers.realtimeSyncOn
+                                : t.problemCustomers.realtimeSyncOff}
                             </strong>
                           </div>
                         )}
