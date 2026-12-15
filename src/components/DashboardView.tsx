@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
+  AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
   Clock,
+  Loader2,
   Monitor,
   Smartphone,
   Tablet,
@@ -49,6 +51,9 @@ interface DashboardViewProps {
   loadingActivityLogs?: boolean;
   onClearExpiredActivityLogs?: () => Promise<number>;
   autoClearedActivityCount?: number | null;
+  readOnly?: boolean;
+  onLoadDueOrders?: () => Promise<Order[]>;
+  onUpdateOrder?: (id: string, payload: Partial<Order>) => Promise<boolean>;
   onNavigate: (page: PageId) => void;
 }
 
@@ -112,6 +117,12 @@ interface PlotPoint {
   y: number;
 }
 
+function parseIsoUtcMs(iso: string): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+  if (!m) return NaN;
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+}
+
 function buildSmoothLinePath(points: PlotPoint[], baselineY: number, topY: number): string {
   if (points.length === 0) return '';
   if (points.length === 1) return `M ${points[0].x} ${points[0].y}`;
@@ -159,6 +170,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   loadingActivityLogs = false,
   onClearExpiredActivityLogs,
   autoClearedActivityCount = null,
+  readOnly = false,
+  onLoadDueOrders,
+  onUpdateOrder,
   onNavigate,
 }) => {
   const { t, lang } = useI18n();
@@ -175,9 +189,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [hoveredBarIso, setHoveredBarIso] = useState<string | null>(null);
   const [hoveredMonthIdx, setHoveredMonthIdx] = useState<number | null>(null);
   const [recentStatusFilter, setRecentStatusFilter] = useState<'all' | 'paid' | 'unpaid'>('all');
+  const [dueAlertFilter, setDueAlertFilter] = useState<'all' | 'overdue' | 'today'>('all');
+  const [loadingDueAlert, setLoadingDueAlert] = useState(false);
+  const [markingPaidId, setMarkingPaidId] = useState<string | null>(null);
+  const loadedDueScopeRef = useRef('');
   const [presenceFilter, setPresenceFilter] = useState<'all' | 'online'>('all');
   const [presenceNowMs, setPresenceNowMs] = useState<number>(() => Date.now());
   const [mongoReport, setMongoReport] = useState<MongoAnalyticsReport | null>(null);
+
+  useEffect(() => {
+    if (!onLoadDueOrders) return;
+    const scopeSig = `${operatorEmail || ''}|${saleName || ''}`;
+    if (loadedDueScopeRef.current === scopeSig) return;
+    loadedDueScopeRef.current = scopeSig;
+    let cancelled = false;
+    setLoadingDueAlert(true);
+    void onLoadDueOrders().finally(() => {
+      if (!cancelled) setLoadingDueAlert(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [onLoadDueOrders, operatorEmail, saleName]);
 
   useEffect(() => {
     if (!isMasterAdmin) return;
@@ -318,6 +351,87 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         .sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999')),
     [orders]
   );
+
+  const dueAlertSummary = useMemo(() => {
+    const todayUtcMs = parseIsoUtcMs(today);
+    const items: Array<{
+      order: Order;
+      dueDate: string;
+      isOverdue: boolean;
+      overdueDays: number;
+    }> = [];
+
+    for (const o of orders) {
+      if (o.paymentStatus === 'paid') continue;
+      if (o.paymentStatus !== 'unpaid' && !o.dueDate) continue;
+      const dueDate = String(o.dueDate || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) continue;
+      if (dueDate > today) continue;
+      const dueUtcMs = parseIsoUtcMs(dueDate);
+      const diffDays =
+        Number.isFinite(todayUtcMs) && Number.isFinite(dueUtcMs)
+          ? Math.max(0, Math.round((todayUtcMs - dueUtcMs) / 86_400_000))
+          : 0;
+      const isOverdue = dueDate < today && diffDays > 0;
+      items.push({
+        order: o,
+        dueDate,
+        isOverdue,
+        overdueDays: isOverdue ? diffDays : 0,
+      });
+    }
+
+    items.sort((a, b) => {
+      const dateCmp = a.dueDate.localeCompare(b.dueDate);
+      if (dateCmp !== 0) return dateCmp;
+      return (b.order.createdAt || '').localeCompare(a.order.createdAt || '');
+    });
+
+    const overdueItems = items.filter((x) => x.isOverdue);
+    const dueTodayItems = items.filter((x) => !x.isOverdue);
+    const totalAmount = items.reduce((sum, x) => sum + (Number(x.order.totalAmount) || 0), 0);
+    const overdueAmount = overdueItems.reduce(
+      (sum, x) => sum + (Number(x.order.totalAmount) || 0),
+      0
+    );
+    const dueTodayAmount = dueTodayItems.reduce(
+      (sum, x) => sum + (Number(x.order.totalAmount) || 0),
+      0
+    );
+
+    return {
+      all: items,
+      overdue: overdueItems,
+      dueToday: dueTodayItems,
+      totalAmount,
+      overdueAmount,
+      dueTodayAmount,
+    };
+  }, [orders, today]);
+
+  const filteredDueAlertItems =
+    dueAlertFilter === 'overdue'
+      ? dueAlertSummary.overdue
+      : dueAlertFilter === 'today'
+      ? dueAlertSummary.dueToday
+      : dueAlertSummary.all;
+
+  const filteredDueAlertTotal =
+    dueAlertFilter === 'overdue'
+      ? dueAlertSummary.overdueAmount
+      : dueAlertFilter === 'today'
+      ? dueAlertSummary.dueTodayAmount
+      : dueAlertSummary.totalAmount;
+
+  const handleMarkDueOrderPaid = async (orderId: string) => {
+    if (!onUpdateOrder || readOnly || markingPaidId !== null) return;
+    setMarkingPaidId(orderId);
+    try {
+      await onUpdateOrder(orderId, { paymentStatus: 'paid', dueDate: '' });
+    } finally {
+      setMarkingPaidId(null);
+    }
+  };
 
   const localDuePaymentTotal = useMemo(
     () => duePaymentOrders.reduce((s, o) => s + o.totalAmount, 0),
@@ -716,6 +830,294 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   return (
     <div className="space-y-4 sm:space-y-6">
+      {/* 0. Due Today & Overdue Customers Report (Top Priority Alert Section) */}
+      {dueAlertSummary.all.length > 0 && (
+        <motion.div
+          initial={prefersReducedMotion ? false : { opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+        >
+          <Surface className="p-4 sm:p-6 border-danger/35">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-border/50 pb-4">
+              <div className="flex items-center gap-3 min-w-0">
+                <Icon3D name="due-payments" size={36} />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-sm sm:text-base font-semibold text-foreground">
+                      {t.dashboard.dueAlertReportTitle}
+                    </h2>
+                    {loadingDueAlert && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
+                    )}
+                  </div>
+                  <p className="text-xs text-muted leading-snug tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
+                    {dueAlertSummary.overdue.length > 0 && (
+                      <span className="font-semibold text-danger">
+                        {t.dashboard.dueAlertOverdueCountLabel}:{' '}
+                        {formatCompactCount(dueAlertSummary.overdue.length)}
+                      </span>
+                    )}
+                    {dueAlertSummary.overdue.length > 0 && dueAlertSummary.dueToday.length > 0 && (
+                      <span aria-hidden="true">·</span>
+                    )}
+                    {dueAlertSummary.dueToday.length > 0 && (
+                      <span className="font-semibold text-amber-600 dark:text-amber-400">
+                        {t.dashboard.dueAlertTodayCountLabel}:{' '}
+                        {formatCompactCount(dueAlertSummary.dueToday.length)}
+                      </span>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {t.dashboard.dueAlertTotalLabel}:{' '}
+                      <strong className="text-foreground">
+                        {formatMoney(filteredDueAlertTotal, currency)}
+                      </strong>
+                    </span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div
+                  role="tablist"
+                  aria-label={t.dashboard.dueAlertReportTitle}
+                  className="inline-flex items-center gap-1 rounded-control border border-border bg-background/70 p-1"
+                >
+                  {(
+                    [
+                      {
+                        id: 'all' as const,
+                        label: `${t.dashboard.dueAlertFilterAll} (${formatCompactCount(
+                          dueAlertSummary.all.length
+                        )})`,
+                      },
+                      {
+                        id: 'overdue' as const,
+                        label: `${t.dashboard.dueAlertFilterOverdue} (${formatCompactCount(
+                          dueAlertSummary.overdue.length
+                        )})`,
+                      },
+                      {
+                        id: 'today' as const,
+                        label: `${t.dashboard.dueAlertFilterToday} (${formatCompactCount(
+                          dueAlertSummary.dueToday.length
+                        )})`,
+                      },
+                    ] as const
+                  ).map((tab) => {
+                    const active = dueAlertFilter === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setDueAlertFilter(tab.id)}
+                        className={`min-h-9 sm:min-h-8 px-2.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                          active
+                            ? 'bg-primary text-primary-foreground shadow-xs'
+                            : 'text-muted hover:text-foreground'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <Button
+                  tone="quiet"
+                  onClick={() => onNavigate('due-payments')}
+                  className="min-h-10 sm:min-h-9 px-3 text-xs shrink-0 whitespace-nowrap"
+                >
+                  {t.dashboard.viewAllBtn} <ArrowUpRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
+
+            {filteredDueAlertItems.length === 0 ? (
+              <p className="py-6 text-center text-sm text-muted">
+                {t.dashboard.dueAlertEmptyFilter}
+              </p>
+            ) : (
+              <>
+                {/* Mobile Stacked List */}
+                <div className="sm:hidden mt-2 max-h-[420px] overflow-y-auto divide-y divide-border/50">
+                  {filteredDueAlertItems.map((item) => {
+                    const ord = item.order;
+                    const isBusy = markingPaidId === ord.id;
+                    return (
+                      <div key={ord.id} className="py-3 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <span
+                              className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                                item.isOverdue
+                                  ? 'text-danger'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              {item.isOverdue ? (
+                                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                              ) : (
+                                <Clock className="h-3.5 w-3.5 shrink-0" />
+                              )}
+                              <span>
+                                {item.isOverdue
+                                  ? t.dashboard.dueAlertStatusOverdueDays.replace(
+                                      '{n}',
+                                      String(item.overdueDays)
+                                    )
+                                  : t.dashboard.dueAlertStatusDueToday}
+                              </span>
+                            </span>
+                            <p className="font-semibold text-sm text-foreground truncate mt-0.5">
+                              {ord.customerName}
+                            </p>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <span className="text-sm font-bold tabular-nums text-foreground block">
+                              {formatMoney(ord.totalAmount, currency)}
+                            </span>
+                            <span className="text-xs text-muted tabular-nums">
+                              {item.dueDate}
+                            </span>
+                          </div>
+                        </div>
+
+                        <p className="text-xs text-muted tabular-nums truncate">
+                          {ord.customerPhone || '-'} · {ord.orderNumber} · {ord.staffName} ·{' '}
+                          {ord.storeName}
+                        </p>
+
+                        {!readOnly && onUpdateOrder && (
+                          <div className="pt-1 flex justify-end">
+                            <Button
+                              tone="quiet"
+                              disabled={markingPaidId !== null}
+                              onClick={() => handleMarkDueOrderPaid(ord.id)}
+                              className="min-h-10 px-3 text-xs border border-border"
+                            >
+                              {isBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <CheckCircle2 className="h-3.5 w-3.5 text-primary" />
+                              )}
+                              <span>{t.duePayments.markPaidBtn}</span>
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop High-Density Table */}
+                <div className="hidden sm:block mt-3 max-h-[420px] overflow-auto">
+                  <table className="w-full text-sm">
+                    <thead className="sticky top-0 z-10 bg-surface border-b border-border/60 text-left text-xs text-muted">
+                      <tr>
+                        <th className="py-2.5 pr-4 font-medium whitespace-nowrap">
+                          {t.dashboard.dueAlertColStatus}
+                        </th>
+                        <th className="py-2.5 pr-4 font-medium whitespace-nowrap">
+                          {t.dashboard.colDueDate}
+                        </th>
+                        <th className="py-2.5 pr-4 font-medium">
+                          {t.dashboard.colCustomerPhone}
+                        </th>
+                        <th className="py-2.5 pr-4 font-medium">
+                          {t.dashboard.colStaff} / {t.dashboard.colStore}
+                        </th>
+                        <th className="py-2.5 text-right font-medium whitespace-nowrap">
+                          {t.dashboard.colTotal}
+                        </th>
+                        {!readOnly && onUpdateOrder && (
+                          <th className="py-2.5 pl-4 text-right font-medium whitespace-nowrap">
+                            {t.dashboard.colStatus}
+                          </th>
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/50">
+                      {filteredDueAlertItems.map((item) => {
+                        const ord = item.order;
+                        const isBusy = markingPaidId === ord.id;
+                        return (
+                          <tr
+                            key={ord.id}
+                            className={`transition-colors ${
+                              item.isOverdue ? 'hover:bg-danger/5' : 'hover:bg-amber-500/5'
+                            }`}
+                          >
+                            <td className="py-2.5 pr-4 whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center gap-1.5 text-xs font-semibold tabular-nums ${
+                                  item.isOverdue
+                                    ? 'text-danger'
+                                    : 'text-amber-600 dark:text-amber-400'
+                                }`}
+                              >
+                                {item.isOverdue ? (
+                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                ) : (
+                                  <Clock className="h-3.5 w-3.5 shrink-0" />
+                                )}
+                                <span>
+                                  {item.isOverdue
+                                    ? t.dashboard.dueAlertStatusOverdueDays.replace(
+                                        '{n}',
+                                        String(item.overdueDays)
+                                      )
+                                    : t.dashboard.dueAlertStatusDueToday}
+                                </span>
+                              </span>
+                            </td>
+                            <td className="py-2.5 pr-4 tabular-nums font-medium text-foreground whitespace-nowrap">
+                              {item.dueDate}
+                            </td>
+                            <td className="py-2.5 pr-4 min-w-[170px]">
+                              <div className="font-medium text-foreground">{ord.customerName}</div>
+                              <div className="text-xs text-muted tabular-nums">
+                                {ord.customerPhone || '-'} · {ord.orderNumber}
+                              </div>
+                            </td>
+                            <td className="py-2.5 pr-4 min-w-[140px]">
+                              <div className="text-foreground">{ord.staffName}</div>
+                              <div className="text-xs text-muted">{ord.storeName}</div>
+                            </td>
+                            <td className="py-2.5 text-right font-bold tabular-nums text-foreground whitespace-nowrap">
+                              {formatMoney(ord.totalAmount, currency)}
+                            </td>
+                            {!readOnly && onUpdateOrder && (
+                              <td className="py-2.5 pl-4 text-right whitespace-nowrap">
+                                <Button
+                                  tone="quiet"
+                                  disabled={markingPaidId !== null}
+                                  onClick={() => handleMarkDueOrderPaid(ord.id)}
+                                  className="min-h-8 px-2.5 text-xs border border-border"
+                                >
+                                  {isBusy ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <CheckCircle2 className="h-3.5 w-3.5 text-primary" />
+                                  )}
+                                  <span>{t.duePayments.markPaidBtn}</span>
+                                </Button>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </Surface>
+        </motion.div>
+      )}
+
       {/* 1. Daily Sales Summary Form Card */}
       <motion.div
         initial={prefersReducedMotion ? false : { opacity: 0, y: 10 }}

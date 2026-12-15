@@ -2509,6 +2509,15 @@ export function App() {
     [visibleOrders, session?.role]
   );
 
+  const dueAlertItems = useMemo(() => {
+    const todayIso = todayLocalISO();
+    return duePaymentItems.filter((o) => {
+      if (o.paymentStatus === 'paid') return false;
+      const d = String(o.dueDate || '').trim();
+      return /^\d{4}-\d{2}-\d{2}$/.test(d) && d <= todayIso;
+    });
+  }, [duePaymentItems]);
+
   const activePageDbDeps = PAGE_DB_DEPS[activePage] || [];
   const activePageLoadedCount = activePageDbDeps.filter((k) => collectionsLoaded[k]).length;
   const isActivePageDbFetching =
@@ -3151,14 +3160,35 @@ export function App() {
             networkSignalButton={networkSignalButtonNode}
             bellPopover={bellPopoverNode}
             banners={
-              (isExpired ||
+              (dueAlertItems.length > 0 ||
+                isExpired ||
                 showTopApiErrorBanner ||
                 (!isExpired &&
                   !pushBannerDismissed &&
                   effectiveSoundEnabled &&
                   (pushState === 'permission-default' ||
                     pushState === 'ios-install-required'))) ? (
-                <div className="w-full max-w-xl mx-auto px-1">{alertBannersNode}</div>
+                <div className="w-full max-w-xl mx-auto px-4 sm:px-6 space-y-2">
+                  {dueAlertItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => navigatePage('dashboard')}
+                      className="w-full min-h-11 rounded-control border border-danger/35 bg-danger/5 px-3.5 py-2.5 text-left text-xs font-semibold text-danger flex items-center justify-between gap-2 cursor-pointer hover:bg-danger/10 transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-2 min-w-0">
+                        <AlertTriangle className="h-4 w-4 shrink-0" />
+                        <span className="truncate">
+                          {t.dashboard.dueAlertMobileNotice.replace(
+                            '{n}',
+                            String(dueAlertItems.length)
+                          )}
+                        </span>
+                      </span>
+                      <span className="shrink-0 underline">{t.dashboard.viewAllBtn}</span>
+                    </button>
+                  )}
+                  {alertBannersNode}
+                </div>
               ) : null
             }
           />
@@ -3557,6 +3587,26 @@ export function App() {
                   isMasterAdmin ? () => runActivityLogAutoPurge(true) : undefined
                 }
                 autoClearedActivityCount={isMasterAdmin ? autoClearedActivityCount : null}
+                readOnly={isExpired}
+                onLoadDueOrders={handleLoadDueOrders}
+                onUpdateOrder={async (id, payload) => {
+                  const targetOrder = visibleOrders.find((o) => o.id === id);
+                  const ok = await runFsMutation(() => updateOrderFs(firebaseUser.uid, id, payload));
+                  if (ok) {
+                    const nextStatus = payload.paymentStatus ?? targetOrder?.paymentStatus;
+                    const statusText =
+                      nextStatus === 'paid' ? t.common.paid : t.common.unpaid;
+                    recordSaleActivity({
+                      actionType: 'payment_updated',
+                      targetId: id,
+                      orderNumber: targetOrder?.orderNumber,
+                      customerName: targetOrder?.customerName,
+                      amount: targetOrder?.totalAmount,
+                      summary: `${statusText}${payload.dueDate ? ` · ${payload.dueDate}` : ''}`,
+                    });
+                  }
+                  return ok;
+                }}
                 onNavigate={navigatePage}
               />
             )}

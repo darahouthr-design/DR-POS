@@ -235,6 +235,18 @@ export interface TranslationDict {
     activityAutoClearBtn: string;
     activityAutoClearedResult: string;
     activityAutoClearNone: string;
+    dueAlertReportTitle: string;
+    dueAlertFilterAll: string;
+    dueAlertFilterOverdue: string;
+    dueAlertFilterToday: string;
+    dueAlertOverdueCountLabel: string;
+    dueAlertTodayCountLabel: string;
+    dueAlertTotalLabel: string;
+    dueAlertStatusOverdueDays: string;
+    dueAlertStatusDueToday: string;
+    dueAlertColStatus: string;
+    dueAlertEmptyFilter: string;
+    dueAlertMobileNotice: string;
   };
   pos: {
     title: string;
@@ -1091,6 +1103,18 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       activityAutoClearBtn: 'សម្អាតចាស់ជាង ៣០ ថ្ងៃ',
       activityAutoClearedResult: 'បានសម្អាតកំណត់ត្រាចាស់លើស ៣០ ថ្ងៃចំនួន {count} រួចរាល់',
       activityAutoClearNone: 'មិនមានកំណត់ត្រាចាស់លើស ៣០ ថ្ងៃទេ',
+      dueAlertReportTitle: 'របាយការណ៍អតិថិជនដល់ថ្ងៃ & លើសថ្ងៃណាត់ទូទាត់',
+      dueAlertFilterAll: 'ទាំងអស់',
+      dueAlertFilterOverdue: 'លើសថ្ងៃណាត់',
+      dueAlertFilterToday: 'ដល់ថ្ងៃណាត់',
+      dueAlertOverdueCountLabel: 'លើសថ្ងៃណាត់',
+      dueAlertTodayCountLabel: 'ដល់ថ្ងៃណាត់ថ្ងៃនេះ',
+      dueAlertTotalLabel: 'សរុប',
+      dueAlertStatusOverdueDays: 'លើសថ្ងៃ {n} ថ្ងៃ',
+      dueAlertStatusDueToday: 'ដល់ថ្ងៃណាត់ថ្ងៃនេះ',
+      dueAlertColStatus: 'ស្ថានភាពណាត់',
+      dueAlertEmptyFilter: 'មិនមានអតិថិជនក្នុងក្រុមនេះទេ។',
+      dueAlertMobileNotice: 'មានអតិថិជនដល់ថ្ងៃ / លើសថ្ងៃណាត់ទូទាត់ {n} នាក់',
     },
     pos: {
       title: 'ផ្ទាំងលក់ទំនិញ',
@@ -1974,6 +1998,18 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       activityAutoClearBtn: 'Clear >30 Days',
       activityAutoClearedResult: 'Cleared {count} activity record(s) older than 30 days',
       activityAutoClearNone: 'No activity records older than 30 days',
+      dueAlertReportTitle: 'Due Today & Overdue Customers',
+      dueAlertFilterAll: 'All',
+      dueAlertFilterOverdue: 'Overdue',
+      dueAlertFilterToday: 'Due Today',
+      dueAlertOverdueCountLabel: 'Overdue',
+      dueAlertTodayCountLabel: 'Due Today',
+      dueAlertTotalLabel: 'Total',
+      dueAlertStatusOverdueDays: 'Overdue {n}d',
+      dueAlertStatusDueToday: 'Due Today',
+      dueAlertColStatus: 'Due Status',
+      dueAlertEmptyFilter: 'No customers match this filter.',
+      dueAlertMobileNotice: '{n} customer(s) due today or overdue',
     },
     pos: {
       title: 'POS Terminal',
@@ -2860,6 +2896,18 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       activityAutoClearBtn: '30일 경과 정리',
       activityAutoClearedResult: '30일이 지난 활동 기록 {count}건을 정리했습니다',
       activityAutoClearNone: '30일이 지난 활동 기록이 없습니다',
+      dueAlertReportTitle: '오늘 결제 예정 및 연체 고객 리포트',
+      dueAlertFilterAll: '전체',
+      dueAlertFilterOverdue: '연체',
+      dueAlertFilterToday: '오늘 예정',
+      dueAlertOverdueCountLabel: '연체',
+      dueAlertTodayCountLabel: '오늘 예정',
+      dueAlertTotalLabel: '합계',
+      dueAlertStatusOverdueDays: '{n}일 연체',
+      dueAlertStatusDueToday: '오늘 결제일',
+      dueAlertColStatus: '결제 상태',
+      dueAlertEmptyFilter: '선택한 조건에 해당하는 고객이 없습니다.',
+      dueAlertMobileNotice: '결제일 도래/연체 고객 {n}건',
     },
     pos: {
       title: '판매 포스 (POS Terminal)',
