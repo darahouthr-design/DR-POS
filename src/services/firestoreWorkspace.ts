@@ -6225,7 +6225,7 @@ export async function purgeNonManagementFirestoreDataFs(
     };
   }
 
-  if (isFirestoreQuotaCooldownActive()) {
+  if (options?.trigger !== 'manual' && isFirestoreQuotaCooldownActive()) {
     return {
       ok: false,
       totalDeleted: 0,
@@ -6233,6 +6233,9 @@ export async function purgeNonManagementFirestoreDataFs(
       quotaExceeded: true,
       skippedReason: 'quota-cooldown',
     };
+  }
+  if (options?.trigger === 'manual' && isFirestoreQuotaCooldownActive()) {
+    clearFirestoreQuotaExhausted();
   }
 
   // Confirm Supabase operational database is healthy and ready before purging Firestore operational subcollections
