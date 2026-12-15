@@ -1963,11 +1963,13 @@ export function sanitizeWorkspaceSettingsForPartition(
       if (validInvLang && !adminInvoiceLanguages[em]) {
         adminInvoiceLanguages[em] = validInvLang;
       }
+      const isMasterProfile = Boolean(rawAdm.isMaster || em === cleanEmail);
       adminProfiles.push({
-        id: String(rawAdm.id || (rawAdm.isMaster || em === cleanEmail ? 'adm-master' : `adm-${em}`)).slice(0, 128),
+        id: String(rawAdm.id || (isMasterProfile ? 'adm-master' : `adm-${em}`)).slice(0, 128),
         name: String(rawAdm.name || em.split('@')[0] || 'Admin').trim().slice(0, 200),
         email: em,
-        ...(rawAdm.isMaster || em === cleanEmail ? { isMaster: true } : {}),
+        ...(isMasterProfile ? { isMaster: true } : {}),
+        ...(!isMasterProfile && rawAdm.hiddenFromSale === true ? { hiddenFromSale: true } : {}),
         ...(validCur ? { currency: validCur } : {}),
         ...(validInvLang ? { invoiceLanguage: validInvLang } : {}),
         createdAt: String(rawAdm.createdAt || '').slice(0, 64),

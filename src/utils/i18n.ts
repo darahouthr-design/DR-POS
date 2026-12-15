@@ -678,6 +678,13 @@ export interface TranslationDict {
     switchAccountHeading: string;
     currentlyActiveBadge: string;
     switchBtn: string;
+    subAdminSaleVisible: string;
+    subAdminSaleHidden: string;
+    subAdminHideFromSaleBtn: string;
+    subAdminShowToSaleBtn: string;
+    subAdminHideFromSaleTitle: string;
+    subAdminHideFromSaleHint: string;
+    errToggleSubAdminSale: string;
     setPasswordTitle: string;
     setPasswordHint: string;
     newPasswordLabel: string;
@@ -1526,6 +1533,15 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       switchAccountHeading: 'ប្ដូរគណនី Admin នៅក្នុង DR-POS (Switch Account)៖',
       currentlyActiveBadge: 'កំពុងប្រើ',
       switchBtn: 'Switch',
+      subAdminSaleVisible: 'Sale មើលឃើញ',
+      subAdminSaleHidden: 'លាក់ពី Sale',
+      subAdminHideFromSaleBtn: 'បិទពី Sale',
+      subAdminShowToSaleBtn: 'បើកឱ្យ Sale',
+      subAdminHideFromSaleTitle: 'បិទមិនឱ្យ Sale មើលឃើញ Admin រងនេះ',
+      subAdminHideFromSaleHint:
+        'នៅពេលបិទ Sale នឹងមិនអាចមើលឃើញ ឬប្ដូរទៅគណនី ({email}) នៅក្នុងការកំណត់ Switch Account បានទេ។',
+      errToggleSubAdminSale:
+        'មិនអាចរក្សាទុកការកំណត់បិទ/បើក Admin រងសម្រាប់ Sale បានទេ។ សូមព្យាយាមម្ដងទៀត។',
       setPasswordTitle: 'កំណត់ ឬប្ដូរ Password គណនី Master Admin ({email}) សម្រាប់ Sale ចូលប្រើ',
       setPasswordHint: '',
       newPasswordLabel: 'Password ថ្មី (>= 6 តួអក្សរ)',
@@ -2392,6 +2408,15 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       switchAccountHeading: 'Switch Admin Account inside DR-POS:',
       currentlyActiveBadge: 'Active',
       switchBtn: 'Switch',
+      subAdminSaleVisible: 'Visible to Sale',
+      subAdminSaleHidden: 'Hidden from Sale',
+      subAdminHideFromSaleBtn: 'Hide from Sale',
+      subAdminShowToSaleBtn: 'Show to Sale',
+      subAdminHideFromSaleTitle: 'Hide Sub-Admin from Sale',
+      subAdminHideFromSaleHint:
+        'When hidden, Sale staff cannot see or switch to ({email}) in Settings.',
+      errToggleSubAdminSale:
+        'Unable to save Sub-Admin visibility for Sale. Please try again.',
       setPasswordTitle: 'Set or Change Master Admin ({email}) Password for Sale Login',
       setPasswordHint:
         'If you signed in with Google Popup, set a password here so Sale staff can sign in on phones & tablets.',
@@ -3260,6 +3285,15 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       switchAccountHeading: 'DR-POS 내부 관리자 전환 (Switch Account):',
       currentlyActiveBadge: '사용 중',
       switchBtn: 'Switch',
+      subAdminSaleVisible: 'Sale 표시됨',
+      subAdminSaleHidden: 'Sale 숨김',
+      subAdminHideFromSaleBtn: 'Sale에서 숨기기',
+      subAdminShowToSaleBtn: 'Sale에 표시',
+      subAdminHideFromSaleTitle: 'Sale에게 서브 관리자 숨기기',
+      subAdminHideFromSaleHint:
+        '숨기면 Sale 직원이 설정에서 ({email}) 계정을 보거나 전환할 수 없습니다.',
+      errToggleSubAdminSale:
+        'Sale용 서브 관리자 표시 설정을 저장하지 못했습니다. 다시 시도해 주세요.',
       setPasswordTitle: 'Sale 로그인용 마스터 관리자 ({email}) 비밀번호 설정/변경',
       setPasswordHint:
         'Google 팝업으로 로그인한 경우, 휴대폰/태블릿에서 Sale 직원이 로그인할 수 있도록 비밀번호를 설정하세요.',

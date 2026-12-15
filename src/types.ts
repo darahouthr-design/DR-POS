@@ -153,6 +153,7 @@ export interface AdminProfile {
   name: string;
   email: string;
   isMaster?: boolean;
+  hiddenFromSale?: boolean;
   currency?: CurrencyCode;
   invoiceLanguage?: LanguageCode;
   createdAt: string;

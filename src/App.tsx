@@ -1629,6 +1629,20 @@ export function App() {
     return set;
   }, [workspace]);
 
+  const hiddenSubAdminEmails = useMemo(() => {
+    const set = new Set<string>();
+    if (!workspace) return set;
+    const master = workspace.email.trim().toLowerCase();
+    for (const adm of workspace.settings.adminProfiles || []) {
+      const em = (adm.email || '').trim().toLowerCase();
+      if (!em || adm.isMaster || em === master) continue;
+      if (adm.hiddenFromSale === true) {
+        set.add(em);
+      }
+    }
+    return set;
+  }, [workspace]);
+
   const activeAdminEmail = useMemo(
     () => (session?.operatorEmail || session?.email || '').trim().toLowerCase(),
     [session?.operatorEmail, session?.email]
@@ -1786,11 +1800,16 @@ export function App() {
         .toLowerCase();
     }
     if (session.role === 'sale') {
+      const masterLower = workspace.email.trim().toLowerCase();
       const explicitOp = operatorEmailState.trim().toLowerCase();
-      if (explicitOp && knownAdminEmails.has(explicitOp)) {
+      if (explicitOp && knownAdminEmails.has(explicitOp) && !hiddenSubAdminEmails.has(explicitOp)) {
         return explicitOp;
       }
-      return (matchedSaleProfile?.ownerAdminEmail || workspace.email).trim().toLowerCase();
+      const ownerEmail = (matchedSaleProfile?.ownerAdminEmail || masterLower).trim().toLowerCase();
+      if (ownerEmail && knownAdminEmails.has(ownerEmail) && !hiddenSubAdminEmails.has(ownerEmail)) {
+        return ownerEmail;
+      }
+      return masterLower;
     }
     if (activeAdminEmail && knownAdminEmails.has(activeAdminEmail)) {
       return activeAdminEmail;
@@ -1802,6 +1821,7 @@ export function App() {
     firebaseUser?.uid,
     operatorEmailState,
     knownAdminEmails,
+    hiddenSubAdminEmails,
     matchedSaleProfile,
     activeAdminEmail,
   ]);
@@ -1821,11 +1841,31 @@ export function App() {
     }
     const cleanOp = operatorEmailState.trim().toLowerCase();
     const masterLower = workspace.email.trim().toLowerCase();
-    if (cleanOp && cleanOp !== masterLower && !knownAdminEmails.has(cleanOp)) {
-      saveOperatorEmailPref(firebaseUser.uid, masterLower);
-      setOperatorEmailState(masterLower);
+    const isInvalidOp = Boolean(cleanOp && cleanOp !== masterLower && !knownAdminEmails.has(cleanOp));
+    const isHiddenForSale = Boolean(
+      session?.role === 'sale' && cleanOp && hiddenSubAdminEmails.has(cleanOp)
+    );
+    if (isInvalidOp || isHiddenForSale) {
+      const ownerLower = (matchedSaleProfile?.ownerAdminEmail || '').trim().toLowerCase();
+      const fallbackEmail =
+        session?.role === 'sale' &&
+        ownerLower &&
+        knownAdminEmails.has(ownerLower) &&
+        !hiddenSubAdminEmails.has(ownerLower)
+          ? ownerLower
+          : masterLower;
+      saveOperatorEmailPref(firebaseUser.uid, fallbackEmail);
+      setOperatorEmailState(fallbackEmail);
     }
-  }, [firebaseUser?.uid, workspace, session?.role, operatorEmailState, knownAdminEmails]);
+  }, [
+    firebaseUser?.uid,
+    workspace,
+    session?.role,
+    operatorEmailState,
+    knownAdminEmails,
+    hiddenSubAdminEmails,
+    matchedSaleProfile?.ownerAdminEmail,
+  ]);
 
   const masterEmailLowerComputed = useMemo(
     () => (workspace?.email || firebaseUser?.email || '').trim().toLowerCase(),
@@ -2764,6 +2804,9 @@ export function App() {
   const handleQuickSwitchAdmin = (nextEmail: string) => {
     if (isWarehouseRole) return;
     const clean = nextEmail.trim().toLowerCase() || masterEmailLower;
+    if (isSaleRole && hiddenSubAdminEmails.has(clean)) {
+      return;
+    }
     saveOperatorEmailPref(firebaseUser.uid, clean);
     activeAdminEmailRef.current = clean;
     setOperatorEmailState(clean);

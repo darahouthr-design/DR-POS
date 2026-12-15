@@ -281,6 +281,7 @@ function unpackSettingsFromFirestore(
           ...adm,
           ...(validCur ? { currency: validCur } : {}),
           ...(validInv ? { invoiceLanguage: validInv } : {}),
+          ...(!adm?.isMaster && adm?.hiddenFromSale === true ? { hiddenFromSale: true } : {}),
         };
       })
     : [];
@@ -374,6 +375,7 @@ function packSettingsForFirestore(settings: WorkspaceSettings): Record<string, u
         name: String(adm?.name || ''),
         email: String(adm?.email || ''),
         ...(adm?.isMaster ? { isMaster: true } : {}),
+        ...(!adm?.isMaster && adm?.hiddenFromSale === true ? { hiddenFromSale: true } : {}),
         ...(resolvedProfileCur ? { currency: resolvedProfileCur } : {}),
         ...(resolvedProfileInvLang ? { invoiceLanguage: resolvedProfileInvLang } : {}),
         createdAt: String(adm?.createdAt || ''),

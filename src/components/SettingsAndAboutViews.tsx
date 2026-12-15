@@ -165,6 +165,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+  const [togglingSaleAdminEmail, setTogglingSaleAdminEmail] = useState<string | null>(null);
 
   // Warehouse Manager Creation & Assignment (Desktop Master Admin ONLY)
   const [whName, setWhName] = useState('');
@@ -722,9 +723,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const saleVisibleAdminProfiles = adminProfilesList.filter(
+    (adm) =>
+      adm.isMaster ||
+      adm.email.trim().toLowerCase() === masterEmailClean ||
+      adm.hiddenFromSale !== true
+  );
+
+  const visibleAdminsForCurrentSession = isAdminRole
+    ? adminProfilesList
+    : saleVisibleAdminProfiles;
+
   const activeAdminEntry =
-    adminProfilesList.find((a) => a.email.trim().toLowerCase() === activeOperatorClean) ||
-    adminProfilesList[0];
+    visibleAdminsForCurrentSession.find(
+      (a) => a.email.trim().toLowerCase() === activeOperatorClean
+    ) || visibleAdminsForCurrentSession[0];
+
+  const handleToggleSubAdminHiddenFromSale = async (adm: AdminProfile) => {
+    if (!isMasterAdmin || isExpired) return;
+    const targetEmail = adm.email.trim().toLowerCase();
+    if (!targetEmail || targetEmail === masterEmailClean || adm.isMaster) return;
+    setAdminActionFeedback(null);
+    setTogglingSaleAdminEmail(targetEmail);
+    try {
+      const nextHidden = !adm.hiddenFromSale;
+      const nextProfiles = adminProfilesList.map((item) => {
+        if (item.email.trim().toLowerCase() !== targetEmail) return item;
+        if (nextHidden) {
+          return { ...item, hiddenFromSale: true };
+        }
+        const copy = { ...item };
+        delete copy.hiddenFromSale;
+        return copy;
+      });
+      const saved = await onSaveSettings({ adminProfiles: nextProfiles });
+      if (saved === false) {
+        setAdminActionFeedback({
+          type: 'error',
+          message: t.settings.errToggleSubAdminSale,
+        });
+      }
+    } finally {
+      setTogglingSaleAdminEmail(null);
+    }
+  };
   const licenseInfo = getLicenseRemainingSummary(license);
   const telegramUrl = license?.telegramUrl || DEFAULT_TELEGRAM_URL;
 
@@ -1010,7 +1052,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {adminProfilesList.map((adm) => {
+            {saleVisibleAdminProfiles.map((adm) => {
               const isMaster =
                 adm.isMaster || adm.email.trim().toLowerCase() === masterEmailClean;
               const isCurrent = adm.email.trim().toLowerCase() === activeOperatorClean;
@@ -1069,7 +1111,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             })}
           </div>
 
-          {adminProfilesList.length <= 1 && (
+          {saleVisibleAdminProfiles.length <= 1 && (
             <p className="text-xs text-muted leading-relaxed">
               {t.settings.saleSingleAdminHint}
             </p>
@@ -1513,6 +1555,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             const isMaster =
                               adm.isMaster || adm.email.trim().toLowerCase() === masterEmailClean;
                             const isCurrent = adm.email.trim().toLowerCase() === activeOperatorClean;
+                            const isHiddenFromSale = !isMaster && adm.hiddenFromSale === true;
+                            const isToggleBusy =
+                              togglingSaleAdminEmail === adm.email.trim().toLowerCase();
                             const admCurrMeta = getCurrencyMeta(
                               adm.currency ||
                                 resolveAdminCurrency(settings, adm.email, masterEmailClean)
@@ -1520,7 +1565,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             return (
                               <div
                                 key={adm.id || adm.email}
-                                className={`rounded-control border p-3.5 flex items-center justify-between gap-3 transition-colors ${
+                                className={`rounded-control border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
                                   isCurrent
                                     ? 'border-primary/70 bg-primary/8'
                                     : 'border-border/70 bg-background/50'
@@ -1543,11 +1588,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                     <span className="text-xs font-semibold text-foreground tabular-nums whitespace-nowrap shrink-0">
                                       {admCurrMeta.inputLabel}
                                     </span>
+                                    {!isMaster && (
+                                      <>
+                                        <span aria-hidden="true" className="text-muted">·</span>
+                                        <span
+                                          className={`text-xs font-semibold whitespace-nowrap shrink-0 ${
+                                            isHiddenFromSale
+                                              ? 'text-danger'
+                                              : 'text-emerald-700 dark:text-emerald-300'
+                                          }`}
+                                        >
+                                          {isHiddenFromSale
+                                            ? t.settings.subAdminSaleHidden
+                                            : t.settings.subAdminSaleVisible}
+                                        </span>
+                                      </>
+                                    )}
                                   </div>
                                   <p className="text-xs text-muted truncate">{adm.email}</p>
                                 </div>
 
-                                <div className="flex items-center gap-1.5 shrink-0">
+                                <div className="flex items-center flex-wrap gap-1.5 shrink-0">
+                                  {isMasterAdmin && !isMaster && !isExpired && (
+                                    <button
+                                      type="button"
+                                      disabled={isToggleBusy}
+                                      aria-pressed={isHiddenFromSale}
+                                      onClick={() => void handleToggleSubAdminHiddenFromSale(adm)}
+                                      className={`inline-flex min-h-9 items-center gap-1.5 rounded-control border px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors disabled:opacity-60 ${
+                                        isHiddenFromSale
+                                          ? 'border-danger/45 bg-danger/10 text-danger hover:bg-danger/15'
+                                          : 'border-border bg-surface text-foreground hover:bg-background'
+                                      }`}
+                                    >
+                                      {isHiddenFromSale ? (
+                                        <Eye className="h-3.5 w-3.5 shrink-0" />
+                                      ) : (
+                                        <EyeOff className="h-3.5 w-3.5 shrink-0 text-muted" />
+                                      )}
+                                      <span>
+                                        {isHiddenFromSale
+                                          ? t.settings.subAdminShowToSaleBtn
+                                          : t.settings.subAdminHideFromSaleBtn}
+                                      </span>
+                                    </button>
+                                  )}
                                   {isCurrent ? (
                                     <span className="inline-flex min-h-9 items-center gap-1 rounded-control bg-primary/12 px-2.5 py-1 text-xs font-semibold text-primary whitespace-nowrap">
                                       <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
@@ -2531,8 +2616,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               new Set([
                                 session.email,
                                 session.operatorEmail,
+                                ...adminProfilesList.map((a) => a.email),
                                 ...settings.accessRules.map((r) => r.email),
-                              ].filter(Boolean))
+                              ]
+                                .map((em) => String(em || '').trim().toLowerCase())
+                                .filter(Boolean))
                             ).map((em) => (
                               <button
                                 key={em}
@@ -2610,6 +2698,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             {currentRule.hideWarehouseReports ? t.settings.hideWarehouseOn : t.settings.hideWarehouseOff}
                           </Button>
                         </div>
+
+                        {(() => {
+                          if (!isMasterAdmin) return null;
+                          const targetSubAdmin = adminProfilesList.find(
+                            (adm) =>
+                              !adm.isMaster &&
+                              adm.email.trim().toLowerCase() !== masterEmailClean &&
+                              adm.email.trim().toLowerCase() === normalizedTargetEmail
+                          );
+                          if (!targetSubAdmin) return null;
+                          const isSubAdminHidden = targetSubAdmin.hiddenFromSale === true;
+                          return (
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-border/50 pt-4">
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="text-sm font-semibold text-foreground">
+                                  {t.settings.subAdminHideFromSaleTitle}
+                                </p>
+                                <p className="text-xs text-muted leading-relaxed">
+                                  {t.settings.subAdminHideFromSaleHint.replace('{email}', normalizedTargetEmail)}
+                                </p>
+                              </div>
+                              <Button
+                                tone={isSubAdminHidden ? 'danger' : 'quiet'}
+                                disabled={
+                                  isExpired || togglingSaleAdminEmail === normalizedTargetEmail
+                                }
+                                aria-pressed={isSubAdminHidden}
+                                onClick={() => void handleToggleSubAdminHiddenFromSale(targetSubAdmin)}
+                                className="w-full sm:w-auto sm:min-w-48 whitespace-normal text-center shrink-0"
+                              >
+                                {isSubAdminHidden ? (
+                                  <Eye className="h-4 w-4 shrink-0" />
+                                ) : (
+                                  <EyeOff className="h-4 w-4 shrink-0" />
+                                )}
+                                <span>
+                                  {isSubAdminHidden
+                                    ? t.settings.subAdminShowToSaleBtn
+                                    : t.settings.subAdminHideFromSaleBtn}
+                                </span>
+                              </Button>
+                            </div>
+                          );
+                        })()}
 
                         <div className="space-y-3 border-t border-border/50 pt-4">
                           <div className="space-y-0.5">
