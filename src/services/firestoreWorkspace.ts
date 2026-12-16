@@ -1793,7 +1793,7 @@ export function subscribeToWorkspace(
             ap: (currentSettings.adminProfiles || []).map(
               (a) => `${a.email}:${a.name}:${a.currency || ''}:${a.invoiceLanguage || ''}`
             ),
-            sp: (currentSettings.saleProfiles || []).map((s) => `${s.name}:${s.active}:${s.ownerAdminEmail || ''}`),
+            sp: (currentSettings.saleProfiles || []).map((s) => `${s.name}:${s.active}:${s.ownerAdminEmail || ''}:${s.avatarUrl || ''}`),
             wp: (currentSettings.warehouseProfiles || []).map((w) => `${w.uid}:${w.email}:${w.active}:${w.assignedAdminEmail}`),
             ar: currentSettings.accessRules.length,
             st: currentSettings.stores,

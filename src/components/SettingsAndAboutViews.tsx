@@ -88,6 +88,7 @@ interface SettingsViewProps {
   session: AuthSession;
   settings: WorkspaceSettings;
   allSaleProfiles?: SaleProfile[];
+  saleAvatarUrl?: string;
   staff: StaffMember[];
   license?: WorkspaceLicense;
   isExpired?: boolean;
@@ -126,6 +127,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   session,
   settings,
   allSaleProfiles,
+  saleAvatarUrl,
   staff,
   license,
   isExpired = false,
@@ -824,7 +826,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const resolveSalePreviewAvatar = (sp: SaleProfile): string => {
-    if (typeof sp.avatarUrl === 'string') return sp.avatarUrl.trim();
+    if (typeof sp.avatarUrl === 'string' && sp.avatarUrl.trim()) return sp.avatarUrl.trim();
     const match = staff.find((st) => normalizeSaleKey(st.name) === normalizeSaleKey(sp.name));
     return (match?.photoUrl || '').trim();
   };
@@ -924,11 +926,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // Restricted Clean Settings View for Sale (Mobile & Tablet: ONLY Switch Account (Admin) + Sign out, always keeping Sale's own name)
   if (!isAdminRole) {
+    const cleanSaleAvatarUrl = String(saleAvatarUrl || '').trim();
     return (
       <div className="mx-auto w-full max-w-3xl space-y-4 sm:space-y-6">
         <Surface className="p-4 sm:p-6 space-y-4">
           <div className="flex items-center gap-3.5 border-b border-border/60 pb-4">
-            <Icon3D name="user" size={38} />
+            {cleanSaleAvatarUrl ? (
+              <button
+                type="button"
+                onClick={() =>
+                  onZoomImage(cleanSaleAvatarUrl, session.saleName || session.displayName)
+                }
+                aria-label={session.saleName || session.displayName}
+                className="h-12 w-12 shrink-0 rounded-full p-[2px] bg-gradient-to-tr from-[#22c8e5] via-[#2ed7cb] to-[#49e3c4] shadow-xs cursor-pointer"
+              >
+                <img
+                  src={cleanSaleAvatarUrl}
+                  alt={session.saleName || session.displayName}
+                  className="h-full w-full rounded-full object-cover bg-surface"
+                />
+              </button>
+            ) : (
+              <Icon3D name="user" size={38} />
+            )}
             <div className="min-w-0 flex-1">
               <h2 className="text-sm sm:text-base font-semibold text-foreground leading-snug">
                 {t.settings.userRestrictedTitle}

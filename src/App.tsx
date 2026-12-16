@@ -2860,14 +2860,73 @@ export function App() {
 
   const activeSaleAvatarUrl = (() => {
     if (!isSaleRole || !session.saleName) return '';
-    if (typeof matchedSaleProfile?.avatarUrl === 'string') {
+    const targetKey = normalizeSaleKey(session.saleName);
+    if (!targetKey) return '';
+    const allSaleProfiles = workspace.settings.saleProfiles || [];
+    const allStaff = workspace.staff || [];
+
+    // 1. Master Admin's SaleProfile avatar (stays identical when Sale switches Admin)
+    const masterSaleProfile =
+      allSaleProfiles.find(
+        (sp) =>
+          sp.active !== false &&
+          normalizeSaleKey(sp.name) === targetKey &&
+          (sp.ownerAdminEmail || masterEmailLower).trim().toLowerCase() === masterEmailLower &&
+          Boolean(sp.avatarUrl?.trim())
+      ) ||
+      allSaleProfiles.find(
+        (sp) =>
+          normalizeSaleKey(sp.name) === targetKey &&
+          (sp.ownerAdminEmail || masterEmailLower).trim().toLowerCase() === masterEmailLower &&
+          Boolean(sp.avatarUrl?.trim())
+      );
+    if (masterSaleProfile?.avatarUrl?.trim()) {
+      return masterSaleProfile.avatarUrl.trim();
+    }
+
+    // 2. Master Admin's Staff photo from full workspace.staff (not visibleStaff which is scoped per switched Admin)
+    const masterStaffPhoto = allStaff.find(
+      (st) =>
+        normalizeSaleKey(st.name) === targetKey &&
+        (st.operatorEmail || masterEmailLower).trim().toLowerCase() === masterEmailLower &&
+        Boolean(st.photoUrl?.trim())
+    );
+    if (masterStaffPhoto?.photoUrl?.trim()) {
+      return masterStaffPhoto.photoUrl.trim();
+    }
+
+    // 3. Fallback to matched/switched or any SaleProfile with a non-empty avatarUrl
+    if (matchedSaleProfile?.avatarUrl?.trim()) {
       return matchedSaleProfile.avatarUrl.trim();
     }
-    const targetKey = normalizeSaleKey(session.saleName);
-    const matchingStaff = visibleStaff.find(
+    const anySaleProfile =
+      allSaleProfiles.find(
+        (sp) =>
+          sp.active !== false &&
+          normalizeSaleKey(sp.name) === targetKey &&
+          Boolean(sp.avatarUrl?.trim())
+      ) ||
+      allSaleProfiles.find(
+        (sp) => normalizeSaleKey(sp.name) === targetKey && Boolean(sp.avatarUrl?.trim())
+      );
+    if (anySaleProfile?.avatarUrl?.trim()) {
+      return anySaleProfile.avatarUrl.trim();
+    }
+
+    // 4. Fallback to switched Admin's or any Admin's Staff photo
+    const activeStaffPhoto = allStaff.find(
+      (st) =>
+        normalizeSaleKey(st.name) === targetKey &&
+        (st.operatorEmail || masterEmailLower).trim().toLowerCase() === effectiveAdminEmail &&
+        Boolean(st.photoUrl?.trim())
+    );
+    if (activeStaffPhoto?.photoUrl?.trim()) {
+      return activeStaffPhoto.photoUrl.trim();
+    }
+    const anyStaffPhoto = allStaff.find(
       (st) => normalizeSaleKey(st.name) === targetKey && Boolean(st.photoUrl?.trim())
     );
-    return (matchingStaff?.photoUrl || '').trim();
+    return (anyStaffPhoto?.photoUrl || '').trim();
   })();
 
   const networkSignalButtonNode = (
@@ -3265,35 +3324,56 @@ export function App() {
                 </select>
               </div>
             )}
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-muted">
-                <span
-                  className={`flex items-center gap-1.5 font-medium ${
-                    isNetworkOnline ? 'text-success' : 'text-danger'
-                  }`}
+            <div className="flex items-center gap-2.5">
+              {isSaleRole && activeSaleAvatarUrl && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setZoomState({
+                      url: activeSaleAvatarUrl,
+                      title: session.saleName || session.displayName,
+                    })
+                  }
+                  title={session.saleName || session.displayName}
+                  className="h-9 w-9 shrink-0 rounded-full p-[1.5px] bg-gradient-to-tr from-[#22c8e5] via-[#2ed7cb] to-[#49e3c4] cursor-pointer"
                 >
-                  {isNetworkOnline ? (
-                    <Wifi className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  ) : (
-                    <WifiOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  )}
-                  {isNetworkOnline ? 'Realtime Sync' : 'Offline'}
-                </span>
-                <span className="font-semibold text-primary truncate max-w-[130px]">
+                  <img
+                    src={activeSaleAvatarUrl}
+                    alt={session.saleName || session.displayName}
+                    className="h-full w-full rounded-full object-cover bg-surface"
+                  />
+                </button>
+              )}
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-center justify-between text-muted">
+                  <span
+                    className={`flex items-center gap-1.5 font-medium ${
+                      isNetworkOnline ? 'text-success' : 'text-danger'
+                    }`}
+                  >
+                    {isNetworkOnline ? (
+                      <Wifi className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <WifiOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    {isNetworkOnline ? 'Realtime Sync' : 'Offline'}
+                  </span>
+                  <span className="font-semibold text-primary truncate max-w-[130px]">
+                    {isWarehouseRole
+                      ? t.common.warehouseManager
+                      : session.role === 'sale'
+                      ? `Sale: ${session.saleName}`
+                      : activeAdminEmail === masterEmailLower
+                      ? t.common.masterAdmin
+                      : t.common.subAdmin}
+                  </span>
+                </div>
+                <p className="truncate font-medium text-foreground" title={effectiveAdminEmail}>
                   {isWarehouseRole
-                    ? t.common.warehouseManager
-                    : session.role === 'sale'
-                    ? `Sale: ${session.saleName}`
-                    : activeAdminEmail === masterEmailLower
-                    ? t.common.masterAdmin
-                    : t.common.subAdmin}
-                </span>
+                    ? `${session.warehouseName || session.displayName} · ${activeAdminLabel}`
+                    : effectiveAdminEmail}
+                </p>
               </div>
-              <p className="truncate font-medium text-foreground" title={effectiveAdminEmail}>
-                {isWarehouseRole
-                  ? `${session.warehouseName || session.displayName} · ${activeAdminLabel}`
-                  : effectiveAdminEmail}
-              </p>
             </div>
             {isWarehouseRole && (
               <Button
@@ -4026,6 +4106,7 @@ export function App() {
                 }}
                 settings={scopedSettings}
                 allSaleProfiles={workspace.settings.saleProfiles}
+                saleAvatarUrl={isSaleRole ? activeSaleAvatarUrl : undefined}
                 staff={visibleStaff}
                 license={workspace.license}
                 isExpired={isExpired}
@@ -4046,14 +4127,30 @@ export function App() {
                       saleProfiles: updatedSaleProfiles,
                     })
                   );
-                  if (ok && latestWorkspaceRef.current) {
-                    latestWorkspaceRef.current = {
-                      ...latestWorkspaceRef.current,
-                      settings: {
-                        ...latestWorkspaceRef.current.settings,
-                        saleProfiles: updatedSaleProfiles,
-                      },
+                  if (ok) {
+                    const updatedSettings: WorkspaceSettings = {
+                      ...(latestWorkspaceRef.current?.settings || workspace.settings),
+                      saleProfiles: updatedSaleProfiles,
                     };
+                    if (latestWorkspaceRef.current) {
+                      const nextWs: WorkspaceData = {
+                        ...latestWorkspaceRef.current,
+                        settings: updatedSettings,
+                      };
+                      latestWorkspaceRef.current = nextWs;
+                      saveWorkspaceBootSnapshot(firebaseUser.uid, nextWs, problemCustomers, pagination);
+                    }
+                    setWorkspace((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            settings: {
+                              ...prev.settings,
+                              saleProfiles: updatedSaleProfiles,
+                            },
+                          }
+                        : prev
+                    );
                   }
                   return ok;
                 }}
