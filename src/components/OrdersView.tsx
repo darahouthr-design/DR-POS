@@ -19,6 +19,7 @@ import {
   cleanSaleNameDisplay,
   normalizeSaleKey,
 } from '../utils/helpers';
+import { auth } from '../firebase';
 import { useI18n } from '../utils/i18nContext';
 import { getInvoiceCopy, normalizeInvoiceLanguage } from '../utils/invoiceI18n';
 import type { TranslationDict } from '../utils/i18n';
@@ -555,6 +556,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     [products]
   );
 
+  const productImagesMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const p of products) {
+      const img = (p.imageUrl || '').trim();
+      if (!img) continue;
+      map[p.id] = img;
+      const nameKey = `name:${p.name.trim().toLowerCase()}`;
+      if (!map[nameKey]) {
+        map[nameKey] = img;
+      }
+    }
+    return map;
+  }, [products]);
+
   const matchesActiveFilters = (o: Order, filters: typeof deferredFilters): boolean => {
     const {
       dateFrom: df,
@@ -931,6 +946,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       await downloadOrderInvoiceAsPng(order, currency, activePaperWidth, bluetoothOnly, {
         hidePrices,
         invoiceLanguage,
+        productImages: productImagesMap,
+        getAuthToken: () => (auth.currentUser ? auth.currentUser.getIdToken() : Promise.resolve(null)),
       });
     } finally {
       setDownloadingId(null);
@@ -1353,18 +1370,37 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         <span className="min-w-0">{invoiceCopy.itemQtyHeader}</span>
                         {!hidePrices && <span className="shrink-0">{invoiceCopy.amountHeader}</span>}
                       </div>
-                      {printPreviewOrder.order.items.map((it, idx) => (
-                        <div key={idx} className="flex justify-between gap-2">
-                          <span className="min-w-0 break-words">
-                            {it.productName} × {it.quantity}
-                          </span>
-                          {!hidePrices && (
-                            <span className="tabular-nums font-medium shrink-0">
-                              {formatMoney(it.unitPrice * it.quantity, currency)}
-                            </span>
-                          )}
-                        </div>
-                      ))}
+                      {printPreviewOrder.order.items.map((it, idx) => {
+                        const prodImage =
+                          productById.get(it.productId)?.imageUrl ||
+                          productImagesMap[`name:${it.productName.trim().toLowerCase()}`] ||
+                          '';
+                        return (
+                          <div key={idx} className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              {prodImage && (
+                                <img
+                                  src={prodImage}
+                                  alt={it.productName}
+                                  className="h-9 w-9 shrink-0 rounded border border-neutral-300 object-cover bg-neutral-100"
+                                  loading="lazy"
+                                  onError={(e) => {
+                                    e.currentTarget.style.display = 'none';
+                                  }}
+                                />
+                              )}
+                              <span className="min-w-0 break-words">
+                                {it.productName} × {it.quantity}
+                              </span>
+                            </div>
+                            {!hidePrices && (
+                              <span className="tabular-nums font-medium shrink-0">
+                                {formatMoney(it.unitPrice * it.quantity, currency)}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 

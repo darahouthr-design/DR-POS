@@ -1,5 +1,8 @@
 import crypto from 'crypto';
+import dns from 'dns/promises';
+import net from 'net';
 import type { IncomingMessage, ServerResponse } from 'http';
+import { verifyFirebaseIdToken } from '../lib/mongoPartition.js';
 import {
   readJsonBody,
   runAuthGateCheck,
@@ -70,6 +73,61 @@ const MAX_PROBE_BYTES = 512 * 1024;
 const MIN_PROBE_BYTES = 32 * 1024;
 const DEFAULT_PROBE_BYTES = 256 * 1024;
 const PROBE_BUFFER = crypto.randomBytes(MAX_PROBE_BYTES);
+const MAX_PROXY_IMAGE_BYTES = 4 * 1024 * 1024;
+
+function isPrivateOrBlockedIp(ip: string): boolean {
+  const clean = ip.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!clean) return true;
+  if (clean === '::1' || clean === '::') return true;
+  if (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) return true;
+  if (clean.startsWith('::ffff:')) {
+    return isPrivateOrBlockedIp(clean.slice(7));
+  }
+  const parts = clean.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return net.isIP(clean) === 0 ? false : true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+async function assertSafeExternalImageUrl(rawUrl: string): Promise<URL | null> {
+  if (!rawUrl || rawUrl.length > 2000) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.arpa')
+  ) {
+    return null;
+  }
+  if (net.isIP(host) !== 0) {
+    return isPrivateOrBlockedIp(host) ? null : parsed;
+  }
+  try {
+    const lookedUp = await dns.lookup(host, { all: true });
+    if (!Array.isArray(lookedUp) || lookedUp.length === 0) return null;
+    if (lookedUp.some((entry) => isPrivateOrBlockedIp(entry.address))) return null;
+  } catch {
+    return null;
+  }
+  return parsed;
+}
 
 function resolveApiRoute(req: IncomingMessage): { route: string; url: URL } {
   const parsed = new URL(req.url || '/api', 'http://localhost');
@@ -129,6 +187,75 @@ export default async function handler(
       res.setHeader('Content-Encoding', 'identity');
       res.setHeader('X-Probe-Bytes', String(chunk.byteLength));
       res.end(chunk);
+      return;
+    }
+
+    if (route === 'image-proxy') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'Method Not Allowed' });
+        return;
+      }
+      const user = await verifyFirebaseIdToken(headers);
+      if (!user) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return;
+      }
+      const rawTarget = String(url.searchParams.get('url') || '').trim();
+      let safeUrl = await assertSafeExternalImageUrl(rawTarget);
+      if (!safeUrl) {
+        sendJson(res, 400, { error: 'Invalid or blocked image URL' });
+        return;
+      }
+      let upstream: Response | null = null;
+      for (let hop = 0; hop < 3; hop++) {
+        const resp = await fetch(safeUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(5000),
+          headers: { Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.5' },
+        });
+        if (resp.status >= 300 && resp.status < 400) {
+          const loc = resp.headers.get('location');
+          if (!loc) break;
+          const nextResolved = new URL(loc, safeUrl).toString();
+          safeUrl = await assertSafeExternalImageUrl(nextResolved);
+          if (!safeUrl) {
+            sendJson(res, 400, { error: 'Blocked redirect target' });
+            return;
+          }
+          continue;
+        }
+        upstream = resp;
+        break;
+      }
+      if (!upstream || !upstream.ok) {
+        sendJson(res, 502, { error: 'Failed to load image' });
+        return;
+      }
+      const contentType = String(upstream.headers.get('content-type') || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (!contentType.startsWith('image/') || contentType.includes('svg')) {
+        sendJson(res, 415, { error: 'Unsupported media type' });
+        return;
+      }
+      const contentLen = Number(upstream.headers.get('content-length') || 0);
+      if (Number.isFinite(contentLen) && contentLen > MAX_PROXY_IMAGE_BYTES) {
+        sendJson(res, 413, { error: 'Image too large' });
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.byteLength === 0 || buf.byteLength > MAX_PROXY_IMAGE_BYTES) {
+        sendJson(res, 413, { error: 'Image size out of range' });
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Length', String(buf.byteLength));
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.end(buf);
       return;
     }
 

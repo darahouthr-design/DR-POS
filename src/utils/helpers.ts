@@ -888,6 +888,117 @@ function wrapCanvasText(
   return lines.length > 0 ? lines : [safe];
 }
 
+function drawInvoiceRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+function loadImageElementFromSrc(src: string, timeoutMs = 4500): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    }, timeoutMs);
+    img.onload = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(img);
+    };
+    img.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(null);
+    };
+    img.src = src;
+  });
+}
+
+async function loadCanvasSafeProductImage(
+  rawUrl: string,
+  getAuthToken?: () => Promise<string | null>
+): Promise<{ img: HTMLImageElement; objectUrlToRevoke?: string } | null> {
+  const cleanUrl = resolveImageUrl(rawUrl).trim();
+  if (!cleanUrl) return null;
+
+  if (cleanUrl.startsWith('data:') || cleanUrl.startsWith('blob:')) {
+    const img = await loadImageElementFromSrc(cleanUrl, 3000);
+    return img ? { img } : null;
+  }
+
+  if (!/^https?:\/\//i.test(cleanUrl)) return null;
+
+  const tryFetchBlobImage = async (
+    targetUrl: string,
+    headers?: Record<string, string>
+  ): Promise<{ img: HTMLImageElement; objectUrlToRevoke: string } | null> => {
+    try {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 4500);
+      const res = await fetch(targetUrl, {
+        method: 'GET',
+        mode: headers ? 'same-origin' : 'cors',
+        headers,
+        signal: controller.signal,
+      }).finally(() => window.clearTimeout(timeoutId));
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || blob.size === 0 || (blob.type && !blob.type.startsWith('image/'))) {
+        return null;
+      }
+      const objectUrl = URL.createObjectURL(blob);
+      const img = await loadImageElementFromSrc(objectUrl, 3000);
+      if (!img) {
+        URL.revokeObjectURL(objectUrl);
+        return null;
+      }
+      return { img, objectUrlToRevoke: objectUrl };
+    } catch {
+      return null;
+    }
+  };
+
+  // 1. Try direct CORS fetch first (fast path for Cloudinary / CORS-enabled CDNs)
+  const direct = await tryFetchBlobImage(cleanUrl);
+  if (direct) return direct;
+
+  // 2. Fallback via authenticated same-origin /api/image-proxy for non-CORS hosts
+  if (getAuthToken) {
+    const token = await getAuthToken().catch(() => null);
+    if (token) {
+      const proxied = await tryFetchBlobImage(
+        `/api/image-proxy?url=${encodeURIComponent(cleanUrl)}`,
+        { Authorization: `Bearer ${token}` }
+      );
+      if (proxied) return proxied;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Renders the DR-POS Receipt / Invoice to a crisp high-DPI HTML5 canvas
  * matching the selected thermal width ('58mm' | '70mm' | '80mm') and Master-Admin invoiceLanguage ('en' | 'kr' | 'kh').
@@ -897,7 +1008,12 @@ export async function downloadOrderInvoiceAsPng(
   currency: CurrencyCode,
   paperWidth: '58mm' | '70mm' | '80mm' = '80mm',
   bluetoothOnly = false,
-  options?: { hidePrices?: boolean; invoiceLanguage?: LanguageCode }
+  options?: {
+    hidePrices?: boolean;
+    invoiceLanguage?: LanguageCode;
+    productImages?: Record<string, string>;
+    getAuthToken?: () => Promise<string | null>;
+  }
 ): Promise<void> {
   const hidePrices = Boolean(options?.hidePrices);
   const copy = getInvoiceCopy(options?.invoiceLanguage || 'kr');
@@ -908,365 +1024,532 @@ export async function downloadOrderInvoiceAsPng(
       ? '"Figtree", "Noto Sans KR", "Kantumruy Pro", sans-serif'
       : '"Noto Sans KR", "Kantumruy Pro", "Figtree", sans-serif';
 
-  if (typeof document !== 'undefined' && 'fonts' in document) {
-    try {
-      const primaryFont =
-        copy.lang === 'kh'
-          ? '"Kantumruy Pro"'
-          : copy.lang === 'en'
-          ? '"Figtree"'
-          : '"Noto Sans KR"';
-      await Promise.race([
-        Promise.allSettled([
-          document.fonts.ready,
-          document.fonts.load(`400 11px ${primaryFont}`, copy.headerSubtitle + order.customerAddress),
-          document.fonts.load(`600 11px ${primaryFont}`, copy.addressLabel + copy.paymentStatusLabel),
-          document.fonts.load(`700 18px ${primaryFont}`, copy.headerTitle),
-        ]),
-        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
-      ]);
-    } catch {
-      // Proceed even if font readiness rejects
+  const getItemImageUrl = (item: Order['items'][number]): string => {
+    const map = options?.productImages;
+    if (!map) return '';
+    const byId = item.productId ? map[item.productId] : '';
+    if (byId) {
+      const resolved = resolveImageUrl(byId).trim();
+      if (resolved) return resolved;
     }
-  }
+    const byName = item.productName
+      ? map[`name:${item.productName.trim().toLowerCase()}`]
+      : '';
+    return resolveImageUrl(byName).trim();
+  };
 
-  const width = paperWidth === '58mm' ? 320 : paperWidth === '70mm' ? 360 : 400;
-  const padding = 22;
-  const contentWidth = width - padding * 2;
-  const lineStep = copy.lang === 'kh' ? 18 : 16;
+  const loadedImagesMap = new Map<string, HTMLImageElement>();
+  const objectUrlsToRevoke: string[] = [];
 
-  const renderReceipt = (
-    ctx: CanvasRenderingContext2D,
-    draw: boolean,
-    canvasHeight = 0
-  ): number => {
-    // Always keep textAlign='left' and direction='ltr' to avoid iOS WebKit CoreText
-    // alignment offset bugs when rendering Khmer / Korean / mixed webfonts onto Canvas.
-    ctx.direction = 'ltr';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
+  try {
+    const fontLoadPromise =
+      typeof document !== 'undefined' && 'fonts' in document
+        ? Promise.race([
+            Promise.allSettled([
+              document.fonts.ready,
+              document.fonts.load(
+                `400 11px ${
+                  copy.lang === 'kh'
+                    ? '"Kantumruy Pro"'
+                    : copy.lang === 'en'
+                    ? '"Figtree"'
+                    : '"Noto Sans KR"'
+                }`,
+                copy.headerSubtitle + order.customerAddress
+              ),
+              document.fonts.load(
+                `600 11px ${
+                  copy.lang === 'kh'
+                    ? '"Kantumruy Pro"'
+                    : copy.lang === 'en'
+                    ? '"Figtree"'
+                    : '"Noto Sans KR"'
+                }`,
+                copy.addressLabel + copy.paymentStatusLabel
+              ),
+              document.fonts.load(
+                `700 18px ${
+                  copy.lang === 'kh'
+                    ? '"Kantumruy Pro"'
+                    : copy.lang === 'en'
+                    ? '"Figtree"'
+                    : '"Noto Sans KR"'
+                }`,
+                copy.headerTitle
+              ),
+            ]),
+            new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+          ]).catch(() => {})
+        : Promise.resolve();
 
-    if (draw) {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, width, canvasHeight);
+    const uniqueImgUrls = !bluetoothOnly
+      ? Array.from(new Set(order.items.map(getItemImageUrl).filter(Boolean)))
+      : [];
 
-      ctx.strokeStyle = '#d4d4d4';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(0.5, 0.5, width - 1, canvasHeight - 1);
-    }
+    const imageLoadPromise =
+      uniqueImgUrls.length > 0
+        ? Promise.all(
+            uniqueImgUrls.map(async (url) => {
+              const loaded = await loadCanvasSafeProductImage(url, options?.getAuthToken);
+              if (loaded) {
+                loadedImagesMap.set(url, loaded.img);
+                if (loaded.objectUrlToRevoke) {
+                  objectUrlsToRevoke.push(loaded.objectUrlToRevoke);
+                }
+              }
+            })
+          )
+        : Promise.resolve();
 
-    let y = 32;
+    await Promise.all([fontLoadPromise, imageLoadPromise]);
 
-    const drawCenterText = (text: string, currY: number) => {
-      if (!draw) return;
-      const textW = getCanvasTextWidth(ctx, text);
-      const x = Math.max(padding, Math.min(width - padding - textW, width / 2 - textW / 2));
+    const hasAnyItemThumb =
+      !bluetoothOnly &&
+      order.items.some((item) => {
+        const u = getItemImageUrl(item);
+        return Boolean(u && loadedImagesMap.has(u));
+      });
+
+    const width = paperWidth === '58mm' ? 320 : paperWidth === '70mm' ? 360 : 400;
+    const padding = 22;
+    const contentWidth = width - padding * 2;
+    const lineStep = copy.lang === 'kh' ? 18 : 16;
+    const thumbSize = paperWidth === '58mm' ? 34 : paperWidth === '70mm' ? 38 : 42;
+    const thumbGap = 8;
+
+    const renderReceipt = (
+      ctx: CanvasRenderingContext2D,
+      draw: boolean,
+      canvasHeight = 0
+    ): number => {
+      // Always keep textAlign='left' and direction='ltr' to avoid iOS WebKit CoreText
+      // alignment offset bugs when rendering Khmer / Korean / mixed webfonts onto Canvas.
+      ctx.direction = 'ltr';
       ctx.textAlign = 'left';
-      ctx.fillText(text, x, currY);
-    };
+      ctx.textBaseline = 'alphabetic';
 
-    const drawRightText = (text: string, currY: number, minX = padding) => {
-      if (!draw) return;
-      const textW = getCanvasTextWidth(ctx, text);
-      const x = Math.max(minX, width - padding - textW);
-      ctx.textAlign = 'left';
-      ctx.fillText(text, x, currY);
-    };
+      if (draw) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, canvasHeight);
 
-    const drawDashedDivider = (currY: number) => {
-      if (!draw) return;
-      ctx.save();
-      ctx.beginPath();
-      ctx.setLineDash([4, 3]);
-      ctx.moveTo(padding, currY);
-      ctx.lineTo(width - padding, currY);
-      ctx.strokeStyle = '#a3a3a3';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.restore();
-    };
-
-    // Header
-    ctx.font = `700 18px ${fontFamily}`;
-    const titleLines = wrapCanvasText(ctx, copy.headerTitle, contentWidth);
-    if (draw) {
-      ctx.fillStyle = '#000000';
-      titleLines.forEach((line, idx) => drawCenterText(line, y + idx * 22));
-    }
-    y += titleLines.length * 22 - 3;
-
-    ctx.font = `400 11px ${fontFamily}`;
-    const subtitleLines = wrapCanvasText(ctx, copy.headerSubtitle, contentWidth);
-    if (draw) {
-      ctx.fillStyle = '#525252';
-      subtitleLines.forEach((line, idx) => drawCenterText(line, y + idx * lineStep));
-    }
-    y += subtitleLines.length * lineStep - 2;
-
-    drawDashedDivider(y);
-    y += 18;
-
-    // Order Metadata Rows
-    const drawInfoRow = (label: string, value: string, valueFontWeight = 400) => {
-      ctx.font = `600 11px ${fontFamily}`;
-      const labelW = getCanvasTextWidth(ctx, label);
-      const minGap = 10;
-      const availRightW = contentWidth - labelW - minGap;
-
-      if (availRightW >= 96) {
-        ctx.font = `${valueFontWeight} 11px ${fontFamily}`;
-        const valLines = wrapCanvasText(ctx, value || '-', availRightW);
-        if (draw) {
-          ctx.fillStyle = '#000000';
-          ctx.font = `600 11px ${fontFamily}`;
-          ctx.fillText(label, padding, y);
-
-          ctx.font = `${valueFontWeight} 11px ${fontFamily}`;
-          valLines.forEach((line, idx) => {
-            drawRightText(line, y + idx * lineStep, padding + labelW + minGap);
-          });
-        }
-        y += valLines.length * lineStep + 2;
-      } else {
-        ctx.font = `${valueFontWeight} 11px ${fontFamily}`;
-        const valLines = wrapCanvasText(ctx, value || '-', contentWidth - 8);
-        if (draw) {
-          ctx.fillStyle = '#000000';
-          ctx.font = `600 11px ${fontFamily}`;
-          ctx.fillText(label, padding, y);
-
-          ctx.font = `${valueFontWeight} 11px ${fontFamily}`;
-          valLines.forEach((line, idx) => {
-            ctx.fillText(line, padding + 8, y + (idx + 1) * lineStep);
-          });
-        }
-        y += (valLines.length + 1) * lineStep + 2;
+        ctx.strokeStyle = '#d4d4d4';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(0.5, 0.5, width - 1, canvasHeight - 1);
       }
-    };
 
-    drawInfoRow(copy.orderNumberLabel, order.orderNumber, 500);
-    drawInfoRow(copy.dateTimeLabel, `${order.date} ${order.time}`);
-    drawInfoRow(copy.customerNameLabel, order.customerName);
-    drawInfoRow(copy.phoneLabel, order.customerPhone || '-');
-    drawInfoRow(copy.addressLabel, order.customerAddress || '-');
-    drawInfoRow(copy.storeGroupLabel, `${order.storeName || '-'} / ${order.groupName || '-'}`);
-    drawInfoRow(copy.staffLabel, order.staffName || '-');
+      let y = 32;
 
-    if (!bluetoothOnly) {
-      // Items Section Divider & Table Header
-      y += 4;
+      const drawCenterText = (text: string, currY: number) => {
+        if (!draw) return;
+        const textW = getCanvasTextWidth(ctx, text);
+        const x = Math.max(padding, Math.min(width - padding - textW, width / 2 - textW / 2));
+        ctx.textAlign = 'left';
+        ctx.fillText(text, x, currY);
+      };
+
+      const drawRightText = (text: string, currY: number, minX = padding) => {
+        if (!draw) return;
+        const textW = getCanvasTextWidth(ctx, text);
+        const x = Math.max(minX, width - padding - textW);
+        ctx.textAlign = 'left';
+        ctx.fillText(text, x, currY);
+      };
+
+      const drawDashedDivider = (currY: number) => {
+        if (!draw) return;
+        ctx.save();
+        ctx.beginPath();
+        ctx.setLineDash([4, 3]);
+        ctx.moveTo(padding, currY);
+        ctx.lineTo(width - padding, currY);
+        ctx.strokeStyle = '#a3a3a3';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.restore();
+      };
+
+      // Header
+      ctx.font = `700 18px ${fontFamily}`;
+      const titleLines = wrapCanvasText(ctx, copy.headerTitle, contentWidth);
+      if (draw) {
+        ctx.fillStyle = '#000000';
+        titleLines.forEach((line, idx) => drawCenterText(line, y + idx * 22));
+      }
+      y += titleLines.length * 22 - 3;
+
+      ctx.font = `400 11px ${fontFamily}`;
+      const subtitleLines = wrapCanvasText(ctx, copy.headerSubtitle, contentWidth);
+      if (draw) {
+        ctx.fillStyle = '#525252';
+        subtitleLines.forEach((line, idx) => drawCenterText(line, y + idx * lineStep));
+      }
+      y += subtitleLines.length * lineStep - 2;
+
       drawDashedDivider(y);
       y += 18;
 
-      ctx.font = `700 11px ${fontFamily}`;
-      const amountHdrW = hidePrices ? 0 : getCanvasTextWidth(ctx, copy.amountHeader);
-      if (draw) {
-        ctx.fillStyle = '#000000';
-        ctx.fillText(copy.itemQtyHeader, padding, y);
-        if (!hidePrices) {
-          drawRightText(copy.amountHeader, y, padding + contentWidth - amountHdrW - 4);
+      // Order Metadata Rows
+      const drawInfoRow = (label: string, value: string, valueFontWeight = 400) => {
+        ctx.font = `600 11px ${fontFamily}`;
+        const labelW = getCanvasTextWidth(ctx, label);
+        const minGap = 10;
+        const availRightW = contentWidth - labelW - minGap;
+
+        if (availRightW >= 96) {
+          ctx.font = `${valueFontWeight} 11px ${fontFamily}`;
+          const valLines = wrapCanvasText(ctx, value || '-', availRightW);
+          if (draw) {
+            ctx.fillStyle = '#000000';
+            ctx.font = `600 11px ${fontFamily}`;
+            ctx.fillText(label, padding, y);
+
+            ctx.font = `${valueFontWeight} 11px ${fontFamily}`;
+            valLines.forEach((line, idx) => {
+              drawRightText(line, y + idx * lineStep, padding + labelW + minGap);
+            });
+          }
+          y += valLines.length * lineStep + 2;
+        } else {
+          ctx.font = `${valueFontWeight} 11px ${fontFamily}`;
+          const valLines = wrapCanvasText(ctx, value || '-', contentWidth - 8);
+          if (draw) {
+            ctx.fillStyle = '#000000';
+            ctx.font = `600 11px ${fontFamily}`;
+            ctx.fillText(label, padding, y);
+
+            ctx.font = `${valueFontWeight} 11px ${fontFamily}`;
+            valLines.forEach((line, idx) => {
+              ctx.fillText(line, padding + 8, y + (idx + 1) * lineStep);
+            });
+          }
+          y += (valLines.length + 1) * lineStep + 2;
         }
-      }
-      y += 19;
+      };
 
-      // Items List
-      for (const item of order.items) {
-        const priceText = hidePrices ? '' : formatMoney(item.unitPrice * item.quantity, currency);
-        ctx.font = `500 11px ${fontFamily}`;
-        const priceWidth = hidePrices ? 0 : getCanvasTextWidth(ctx, priceText);
-        const maxTitleWidth = hidePrices
-          ? contentWidth
-          : Math.max(96, contentWidth - priceWidth - 12);
+      drawInfoRow(copy.orderNumberLabel, order.orderNumber, 500);
+      drawInfoRow(copy.dateTimeLabel, `${order.date} ${order.time}`);
+      drawInfoRow(copy.customerNameLabel, order.customerName);
+      drawInfoRow(copy.phoneLabel, order.customerPhone || '-');
+      drawInfoRow(copy.addressLabel, order.customerAddress || '-');
+      drawInfoRow(copy.storeGroupLabel, `${order.storeName || '-'} / ${order.groupName || '-'}`);
+      drawInfoRow(copy.staffLabel, order.staffName || '-');
 
-        ctx.font = `400 11px ${fontFamily}`;
-        const titleLines = wrapCanvasText(
-          ctx,
-          `${item.productName} × ${item.quantity}`,
-          maxTitleWidth
-        );
+      if (!bluetoothOnly) {
+        // Items Section Divider & Table Header
+        y += 4;
+        drawDashedDivider(y);
+        y += 18;
 
+        ctx.font = `700 11px ${fontFamily}`;
+        const amountHdrW = hidePrices ? 0 : getCanvasTextWidth(ctx, copy.amountHeader);
         if (draw) {
           ctx.fillStyle = '#000000';
-          ctx.font = `400 11px ${fontFamily}`;
-          titleLines.forEach((line, idx) => {
-            ctx.fillText(line, padding, y + idx * lineStep);
-          });
-
+          ctx.fillText(copy.itemQtyHeader, padding, y);
           if (!hidePrices) {
-            ctx.font = `500 11px ${fontFamily}`;
-            drawRightText(priceText, y, padding + maxTitleWidth + 6);
+            drawRightText(copy.amountHeader, y, padding + contentWidth - amountHdrW - 4);
           }
         }
-        y += titleLines.length * lineStep + 3;
-      }
-    }
+        y += 19;
 
-    y += 3;
-    drawDashedDivider(y);
-    y += 18;
+        // Items List (with product image thumbnails when available)
+        order.items.forEach((item, itemIdx) => {
+          const priceText = hidePrices ? '' : formatMoney(item.unitPrice * item.quantity, currency);
+          ctx.font = `500 11px ${fontFamily}`;
+          const priceWidth = hidePrices ? 0 : getCanvasTextWidth(ctx, priceText);
 
-    // Totals & Payment Status
-    if (!hidePrices && !bluetoothOnly && (order.discountAmount || 0) > 0) {
-      const subtotal =
-        order.subtotalAmount ??
-        order.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
+          if (hasAnyItemThumb) {
+            const textStartX = padding + thumbSize + thumbGap;
+            const availTitleW = hidePrices
+              ? Math.max(84, contentWidth - thumbSize - thumbGap)
+              : Math.max(72, contentWidth - thumbSize - thumbGap - priceWidth - 10);
 
-      ctx.font = `400 11px ${fontFamily}`;
-      const subLabelW = getCanvasTextWidth(ctx, copy.subtotalLabel);
-      if (draw) {
-        ctx.fillStyle = '#525252';
-        ctx.fillText(copy.subtotalLabel, padding, y);
-        drawRightText(formatMoney(subtotal, currency), y, padding + subLabelW + 8);
-      }
-      y += lineStep + 2;
-
-      const colonSuffix = copy.lang === 'kh' ? '៖' : ':';
-      const discountLabel =
-        order.discountType === 'percent' && order.discountValue
-          ? `${copy.discountLabel} (${order.discountValue}%)${colonSuffix}`
-          : `${copy.discountLabel}${colonSuffix}`;
-      ctx.font = `600 11px ${fontFamily}`;
-      const discLabelW = getCanvasTextWidth(ctx, discountLabel);
-      if (draw) {
-        ctx.fillStyle = '#b91c1c';
-        ctx.fillText(discountLabel, padding, y);
-        drawRightText(`-${formatMoney(order.discountAmount || 0, currency)}`, y, padding + discLabelW + 8);
-      }
-      y += lineStep + 3;
-    }
-
-    if (!hidePrices) {
-      ctx.font = `700 14px ${fontFamily}`;
-      const totalLabelW = getCanvasTextWidth(ctx, copy.totalAmountLabel);
-      if (draw) {
-        ctx.fillStyle = '#000000';
-        ctx.fillText(copy.totalAmountLabel, padding, y);
-        drawRightText(formatMoney(order.totalAmount, currency), y, padding + totalLabelW + 8);
-      }
-      y += 21;
-    }
-
-    ctx.font = `600 11px ${fontFamily}`;
-    const payLabelW = getCanvasTextWidth(ctx, copy.paymentStatusLabel);
-    if (draw) {
-      ctx.fillStyle = '#000000';
-      ctx.fillText(copy.paymentStatusLabel, padding, y);
-      ctx.font = `700 11px ${fontFamily}`;
-      drawRightText(
-        order.paymentStatus === 'paid' ? copy.paidLabel : copy.unpaidLabel,
-        y,
-        padding + payLabelW + 8
-      );
-    }
-    y += lineStep + 2;
-
-    if (!bluetoothOnly && order.dueDate) {
-      ctx.font = `600 11px ${fontFamily}`;
-      const dueLabelW = getCanvasTextWidth(ctx, copy.dueDateLabel);
-      if (draw) {
-        ctx.fillStyle = '#000000';
-        ctx.fillText(copy.dueDateLabel, padding, y);
-        ctx.font = `400 11px ${fontFamily}`;
-        drawRightText(order.dueDate, y, padding + dueLabelW + 8);
-      }
-      y += lineStep + 2;
-    }
-
-    if (!bluetoothOnly && order.note) {
-      ctx.font = `600 11px ${fontFamily}`;
-      const prefixW = getCanvasTextWidth(ctx, copy.notePrefix);
-      ctx.font = `400 11px ${fontFamily}`;
-      const firstLineMaxW = Math.max(80, contentWidth - prefixW);
-      const rawNoteLines = wrapCanvasText(ctx, order.note, contentWidth);
-      // Ensure line 0 fits beside bold notePrefix
-      const firstChunks = wrapCanvasText(ctx, rawNoteLines[0] || '', firstLineMaxW);
-      const noteLines = [...firstChunks, ...rawNoteLines.slice(1)];
-
-      if (draw) {
-        ctx.fillStyle = '#000000';
-        noteLines.forEach((line, idx) => {
-          if (idx === 0) {
-            ctx.font = `600 11px ${fontFamily}`;
-            ctx.fillText(copy.notePrefix, padding, y);
             ctx.font = `400 11px ${fontFamily}`;
-            ctx.fillText(line, padding + prefixW, y);
+            const titleLines = wrapCanvasText(
+              ctx,
+              `${item.productName} × ${item.quantity}`,
+              availTitleW
+            );
+            const textBlockH = titleLines.length * lineStep;
+            const rowH = Math.max(thumbSize, textBlockH);
+            const rowTopY = y - 11;
+            const textOffsetY =
+              textBlockH < thumbSize ? Math.round((thumbSize - textBlockH) / 2) + 2 : 0;
+
+            if (draw) {
+              const imgUrl = getItemImageUrl(item);
+              const imgEl = imgUrl ? loadedImagesMap.get(imgUrl) : undefined;
+
+              ctx.save();
+              drawInvoiceRoundedRect(ctx, padding, rowTopY, thumbSize, thumbSize, 5);
+              ctx.fillStyle = '#f8fafc';
+              ctx.fill();
+              if (imgEl && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
+                ctx.clip();
+                const coverScale = Math.max(
+                  thumbSize / imgEl.naturalWidth,
+                  thumbSize / imgEl.naturalHeight
+                );
+                const dw = imgEl.naturalWidth * coverScale;
+                const dh = imgEl.naturalHeight * coverScale;
+                const dx = padding + (thumbSize - dw) / 2;
+                const dy = rowTopY + (thumbSize - dh) / 2;
+                ctx.drawImage(imgEl, dx, dy, dw, dh);
+                ctx.restore();
+              } else {
+                ctx.restore();
+                // Subtle placeholder camera outline for items without image
+                ctx.save();
+                ctx.strokeStyle = '#cbd5e1';
+                ctx.lineWidth = 1.2;
+                const cx = padding + thumbSize / 2;
+                const cy = rowTopY + thumbSize / 2;
+                ctx.strokeRect(cx - 7, cy - 5, 14, 10);
+                ctx.beginPath();
+                ctx.arc(cx, cy, 2.4, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.restore();
+              }
+
+              // Crisp hairline frame around thumbnail
+              ctx.save();
+              drawInvoiceRoundedRect(ctx, padding, rowTopY, thumbSize, thumbSize, 5);
+              ctx.strokeStyle = '#cbd5e1';
+              ctx.lineWidth = 1;
+              ctx.stroke();
+              ctx.restore();
+
+              ctx.fillStyle = '#000000';
+              ctx.font = `400 11px ${fontFamily}`;
+              titleLines.forEach((line, idx) => {
+                ctx.fillText(line, textStartX, y + textOffsetY + idx * lineStep);
+              });
+
+              if (!hidePrices) {
+                ctx.font = `500 11px ${fontFamily}`;
+                drawRightText(priceText, y + textOffsetY, textStartX + availTitleW + 6);
+              }
+
+              if (itemIdx < order.items.length - 1) {
+                ctx.save();
+                ctx.strokeStyle = '#f1f5f9';
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(padding, rowTopY + rowH + 4);
+                ctx.lineTo(width - padding, rowTopY + rowH + 4);
+                ctx.stroke();
+                ctx.restore();
+              }
+            }
+
+            y += rowH + 8;
           } else {
+            const maxTitleWidth = hidePrices
+              ? contentWidth
+              : Math.max(96, contentWidth - priceWidth - 12);
+
             ctx.font = `400 11px ${fontFamily}`;
-            ctx.fillText(line, padding, y + idx * lineStep);
+            const titleLines = wrapCanvasText(
+              ctx,
+              `${item.productName} × ${item.quantity}`,
+              maxTitleWidth
+            );
+
+            if (draw) {
+              ctx.fillStyle = '#000000';
+              ctx.font = `400 11px ${fontFamily}`;
+              titleLines.forEach((line, idx) => {
+                ctx.fillText(line, padding, y + idx * lineStep);
+              });
+
+              if (!hidePrices) {
+                ctx.font = `500 11px ${fontFamily}`;
+                drawRightText(priceText, y, padding + maxTitleWidth + 6);
+              }
+            }
+            y += titleLines.length * lineStep + 3;
           }
         });
       }
-      y += noteLines.length * lineStep + 2;
-    }
 
-    // Footer
-    y += 6;
-    drawDashedDivider(y);
-    y += 18;
+      y += 3;
+      drawDashedDivider(y);
+      y += 18;
 
-    ctx.font = `400 10px ${fontFamily}`;
-    const footerLines = wrapCanvasText(ctx, copy.footerText, contentWidth);
-    if (draw) {
-      ctx.fillStyle = '#525252';
-      footerLines.forEach((line, idx) => drawCenterText(line, y + idx * 14));
-    }
-    y += footerLines.length * 14 + 6;
+      // Totals & Payment Status
+      if (!hidePrices && !bluetoothOnly && (order.discountAmount || 0) > 0) {
+        const subtotal =
+          order.subtotalAmount ??
+          order.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
 
-    return y;
-  };
-
-  // Pass 1: Measure exact height without cutting off any items/notes/addresses
-  const measureCanvas = document.createElement('canvas');
-  measureCanvas.width = width;
-  measureCanvas.height = 32;
-  const measureCtx = measureCanvas.getContext('2d');
-  if (!measureCtx) return;
-  const exactHeight = renderReceipt(measureCtx, false);
-
-  // Pass 2: Render crisp high-DPI receipt image safely within mobile canvas limits
-  const rawScale = Math.min(3, Math.max(2, Math.ceil(window.devicePixelRatio || 2)));
-  const maxSafeDim = 4096;
-  const scale =
-    exactHeight * rawScale > maxSafeDim ? Math.max(1.5, maxSafeDim / exactHeight) : rawScale;
-
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.round(width * scale);
-  canvas.height = Math.round(exactHeight * scale);
-
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
-  ctx.scale(scale, scale);
-  renderReceipt(ctx, true, exactHeight);
-
-  // Trigger reliable PNG download via Blob URL (with DataURL fallback)
-  const fileName = `DR-POS_Invoice_${order.orderNumber}_${order.date}.png`;
-  const triggerDownload = (href: string, revokeAfter = false) => {
-    const link = document.createElement('a');
-    link.download = fileName;
-    link.href = href;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    if (revokeAfter) {
-      window.setTimeout(() => URL.revokeObjectURL(href), 4000);
-    }
-  };
-
-  await new Promise<void>((resolve) => {
-    if (typeof canvas.toBlob === 'function') {
-      canvas.toBlob((blob) => {
-        if (blob) {
-          triggerDownload(URL.createObjectURL(blob), true);
-        } else {
-          triggerDownload(canvas.toDataURL('image/png'));
+        ctx.font = `400 11px ${fontFamily}`;
+        const subLabelW = getCanvasTextWidth(ctx, copy.subtotalLabel);
+        if (draw) {
+          ctx.fillStyle = '#525252';
+          ctx.fillText(copy.subtotalLabel, padding, y);
+          drawRightText(formatMoney(subtotal, currency), y, padding + subLabelW + 8);
         }
+        y += lineStep + 2;
+
+        const colonSuffix = copy.lang === 'kh' ? '៖' : ':';
+        const discountLabel =
+          order.discountType === 'percent' && order.discountValue
+            ? `${copy.discountLabel} (${order.discountValue}%)${colonSuffix}`
+            : `${copy.discountLabel}${colonSuffix}`;
+        ctx.font = `600 11px ${fontFamily}`;
+        const discLabelW = getCanvasTextWidth(ctx, discountLabel);
+        if (draw) {
+          ctx.fillStyle = '#b91c1c';
+          ctx.fillText(discountLabel, padding, y);
+          drawRightText(
+            `-${formatMoney(order.discountAmount || 0, currency)}`,
+            y,
+            padding + discLabelW + 8
+          );
+        }
+        y += lineStep + 3;
+      }
+
+      if (!hidePrices) {
+        ctx.font = `700 14px ${fontFamily}`;
+        const totalLabelW = getCanvasTextWidth(ctx, copy.totalAmountLabel);
+        if (draw) {
+          ctx.fillStyle = '#000000';
+          ctx.fillText(copy.totalAmountLabel, padding, y);
+          drawRightText(formatMoney(order.totalAmount, currency), y, padding + totalLabelW + 8);
+        }
+        y += 21;
+      }
+
+      ctx.font = `600 11px ${fontFamily}`;
+      const payLabelW = getCanvasTextWidth(ctx, copy.paymentStatusLabel);
+      if (draw) {
+        ctx.fillStyle = '#000000';
+        ctx.fillText(copy.paymentStatusLabel, padding, y);
+        ctx.font = `700 11px ${fontFamily}`;
+        drawRightText(
+          order.paymentStatus === 'paid' ? copy.paidLabel : copy.unpaidLabel,
+          y,
+          padding + payLabelW + 8
+        );
+      }
+      y += lineStep + 2;
+
+      if (!bluetoothOnly && order.dueDate) {
+        ctx.font = `600 11px ${fontFamily}`;
+        const dueLabelW = getCanvasTextWidth(ctx, copy.dueDateLabel);
+        if (draw) {
+          ctx.fillStyle = '#000000';
+          ctx.fillText(copy.dueDateLabel, padding, y);
+          ctx.font = `400 11px ${fontFamily}`;
+          drawRightText(order.dueDate, y, padding + dueLabelW + 8);
+        }
+        y += lineStep + 2;
+      }
+
+      if (!bluetoothOnly && order.note) {
+        ctx.font = `600 11px ${fontFamily}`;
+        const prefixW = getCanvasTextWidth(ctx, copy.notePrefix);
+        ctx.font = `400 11px ${fontFamily}`;
+        const firstLineMaxW = Math.max(80, contentWidth - prefixW);
+        const rawNoteLines = wrapCanvasText(ctx, order.note, contentWidth);
+        // Ensure line 0 fits beside bold notePrefix
+        const firstChunks = wrapCanvasText(ctx, rawNoteLines[0] || '', firstLineMaxW);
+        const noteLines = [...firstChunks, ...rawNoteLines.slice(1)];
+
+        if (draw) {
+          ctx.fillStyle = '#000000';
+          noteLines.forEach((line, idx) => {
+            if (idx === 0) {
+              ctx.font = `600 11px ${fontFamily}`;
+              ctx.fillText(copy.notePrefix, padding, y);
+              ctx.font = `400 11px ${fontFamily}`;
+              ctx.fillText(line, padding + prefixW, y);
+            } else {
+              ctx.font = `400 11px ${fontFamily}`;
+              ctx.fillText(line, padding, y + idx * lineStep);
+            }
+          });
+        }
+        y += noteLines.length * lineStep + 2;
+      }
+
+      // Footer
+      y += 6;
+      drawDashedDivider(y);
+      y += 18;
+
+      ctx.font = `400 10px ${fontFamily}`;
+      const footerLines = wrapCanvasText(ctx, copy.footerText, contentWidth);
+      if (draw) {
+        ctx.fillStyle = '#525252';
+        footerLines.forEach((line, idx) => drawCenterText(line, y + idx * 14));
+      }
+      y += footerLines.length * 14 + 6;
+
+      return y;
+    };
+
+    // Pass 1: Measure exact height without cutting off any items/notes/addresses
+    const measureCanvas = document.createElement('canvas');
+    measureCanvas.width = width;
+    measureCanvas.height = 32;
+    const measureCtx = measureCanvas.getContext('2d');
+    if (!measureCtx) return;
+    const exactHeight = renderReceipt(measureCtx, false);
+
+    // Pass 2: Render crisp high-DPI receipt image safely within mobile canvas limits
+    const rawScale = Math.min(3, Math.max(2, Math.ceil(window.devicePixelRatio || 2)));
+    const maxSafeDim = 4096;
+    const scale =
+      exactHeight * rawScale > maxSafeDim ? Math.max(1.5, maxSafeDim / exactHeight) : rawScale;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(exactHeight * scale);
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.scale(scale, scale);
+    renderReceipt(ctx, true, exactHeight);
+
+    // Trigger reliable PNG download via Blob URL (with DataURL fallback)
+    const fileName = `DR-POS_Invoice_${order.orderNumber}_${order.date}.png`;
+    const triggerDownload = (href: string, revokeAfter = false) => {
+      const link = document.createElement('a');
+      link.download = fileName;
+      link.href = href;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      if (revokeAfter) {
+        window.setTimeout(() => URL.revokeObjectURL(href), 4000);
+      }
+    };
+
+    await new Promise<void>((resolve) => {
+      if (typeof canvas.toBlob === 'function') {
+        canvas.toBlob((blob) => {
+          if (blob) {
+            triggerDownload(URL.createObjectURL(blob), true);
+          } else {
+            triggerDownload(canvas.toDataURL('image/png'));
+          }
+          resolve();
+        }, 'image/png');
+      } else {
+        triggerDownload(canvas.toDataURL('image/png'));
         resolve();
-      }, 'image/png');
-    } else {
-      triggerDownload(canvas.toDataURL('image/png'));
-      resolve();
+      }
+    });
+  } finally {
+    for (const objUrl of objectUrlsToRevoke) {
+      try {
+        URL.revokeObjectURL(objUrl);
+      } catch {
+        // Ignore revoke errors
+      }
     }
-  });
+  }
 }
 
