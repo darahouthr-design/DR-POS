@@ -211,8 +211,12 @@ export default async function handler(
         const resp = await fetch(safeUrl.toString(), {
           method: 'GET',
           redirect: 'manual',
-          signal: AbortSignal.timeout(5000),
-          headers: { Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.5' },
+          signal: AbortSignal.timeout(10000),
+          headers: {
+            Accept: 'image/jpeg,image/png,image/webp,image/*;q=0.8',
+            'User-Agent':
+              'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+          },
         });
         if (resp.status >= 300 && resp.status < 400) {
           const loc = resp.headers.get('location');

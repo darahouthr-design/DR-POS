@@ -449,6 +449,7 @@ const OrderCard = React.memo<OrderCardProps>(
 interface OrdersViewProps {
   orders: Order[];
   products: Product[];
+  allProducts?: Product[];
   staff: StaffMember[];
   allStaff?: StaffMember[];
   allSaleProfiles?: WorkspaceSettings['saleProfiles'];
@@ -482,6 +483,7 @@ interface OrdersViewProps {
 export const OrdersView: React.FC<OrdersViewProps> = ({
   orders,
   products,
+  allProducts,
   staff,
   allStaff,
   allSaleProfiles,
@@ -558,17 +560,41 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
   const productImagesMap = useMemo(() => {
     const map: Record<string, string> = {};
-    for (const p of products) {
+    const addProduct = (p: Product) => {
       const img = (p.imageUrl || '').trim();
-      if (!img) continue;
-      map[p.id] = img;
-      const nameKey = `name:${p.name.trim().toLowerCase()}`;
-      if (!map[nameKey]) {
-        map[nameKey] = img;
+      if (!img) return;
+      if (!map[p.id]) {
+        map[p.id] = img;
       }
+      const normKey = `name:${normalizeSaleKey(p.name)}`;
+      if (!map[normKey]) {
+        map[normKey] = img;
+      }
+      const lowerKey = `name:${p.name.trim().toLowerCase()}`;
+      if (!map[lowerKey]) {
+        map[lowerKey] = img;
+      }
+    };
+    for (const p of products) addProduct(p);
+    if (allProducts) {
+      for (const p of allProducts) addProduct(p);
     }
     return map;
-  }, [products]);
+  }, [products, allProducts]);
+
+  const resolveOrderItemImage = (item: OrderItem): string => {
+    const byVisible = productById.get(item.productId)?.imageUrl?.trim();
+    if (byVisible) return byVisible;
+    const byId = productImagesMap[item.productId];
+    if (byId) return byId;
+    if (item.productName) {
+      const byNorm = productImagesMap[`name:${normalizeSaleKey(item.productName)}`];
+      if (byNorm) return byNorm;
+      const byLower = productImagesMap[`name:${item.productName.trim().toLowerCase()}`];
+      if (byLower) return byLower;
+    }
+    return '';
+  };
 
   const matchesActiveFilters = (o: Order, filters: typeof deferredFilters): boolean => {
     const {
@@ -1371,10 +1397,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         {!hidePrices && <span className="shrink-0">{invoiceCopy.amountHeader}</span>}
                       </div>
                       {printPreviewOrder.order.items.map((it, idx) => {
-                        const prodImage =
-                          productById.get(it.productId)?.imageUrl ||
-                          productImagesMap[`name:${it.productName.trim().toLowerCase()}`] ||
-                          '';
+                        const prodImage = resolveOrderItemImage(it);
                         return (
                           <div key={idx} className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-2 min-w-0">
@@ -1382,6 +1405,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                                 <img
                                   src={prodImage}
                                   alt={it.productName}
+                                  referrerPolicy="no-referrer"
                                   className="h-9 w-9 shrink-0 rounded border border-neutral-300 object-cover bg-neutral-100"
                                   loading="lazy"
                                   onError={(e) => {
@@ -2304,7 +2328,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                     </h4>
                     <div className="divide-y divide-border/50 border-y border-border/50">
                       {reportOrder.items.map((it, idx) => {
-                        const prodImage = productById.get(it.productId)?.imageUrl || '';
+                        const prodImage = resolveOrderItemImage(it);
                         return (
                           <motion.div
                             key={`${it.productId}-${idx}`}

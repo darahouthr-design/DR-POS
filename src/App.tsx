@@ -3781,6 +3781,7 @@ export function App() {
               <OrdersView
                 orders={visibleOrders}
                 products={visibleProducts}
+                allProducts={workspace.products}
                 staff={visibleStaff}
                 settings={scopedSettings}
                 currency={currency}

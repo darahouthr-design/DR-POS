@@ -910,89 +910,195 @@ function drawInvoiceRoundedRect(
   ctx.closePath();
 }
 
-function loadImageElementFromSrc(src: string, timeoutMs = 4500): Promise<HTMLImageElement | null> {
+function loadImageElementFromSrc(
+  src: string,
+  timeoutMs = 6000,
+  crossOrigin?: 'anonymous'
+): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const img = new Image();
     let settled = false;
-    const timer = window.setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        resolve(null);
-      }
-    }, timeoutMs);
+    const finish = (result: HTMLImageElement | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = window.setTimeout(() => finish(null), timeoutMs);
+    if (crossOrigin) {
+      img.crossOrigin = crossOrigin;
+    }
     img.onload = () => {
       if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      resolve(img);
+      if (typeof img.decode === 'function') {
+        img
+          .decode()
+          .catch(() => {})
+          .finally(() => {
+            finish(img.naturalWidth > 0 && img.naturalHeight > 0 ? img : null);
+          });
+      } else {
+        finish(img.naturalWidth > 0 && img.naturalHeight > 0 ? img : null);
+      }
     };
-    img.onerror = () => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      resolve(null);
-    };
+    img.onerror = () => finish(null);
     img.src = src;
   });
+}
+
+function blobToDataUrl(blob: Blob): Promise<string | null> {
+  if (typeof FileReader === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      resolve(typeof reader.result === 'string' && reader.result.startsWith('data:') ? reader.result : null);
+    };
+    reader.onerror = () => resolve(null);
+    try {
+      reader.readAsDataURL(blob);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function toFastInvoiceThumbUrl(cleanUrl: string): string {
+  try {
+    const parsed = new URL(cleanUrl);
+    if (
+      parsed.hostname.endsWith('res.cloudinary.com') &&
+      parsed.pathname.includes('/image/upload/') &&
+      !/\.svg($|\?)/i.test(parsed.pathname)
+    ) {
+      const marker = '/image/upload/';
+      const idx = parsed.pathname.indexOf(marker);
+      const after = parsed.pathname.slice(idx + marker.length);
+      if (after && !after.startsWith('w_') && !after.startsWith('c_')) {
+        parsed.pathname = `${parsed.pathname.slice(0, idx + marker.length)}w_160,h_160,c_fill,f_jpg,q_auto/${after}`;
+        return parsed.toString();
+      }
+    }
+  } catch {
+    // Ignore URL parse errors and return original
+  }
+  return cleanUrl;
+}
+
+function appendCorsCacheBuster(targetUrl: string): string {
+  try {
+    const parsed = new URL(targetUrl);
+    parsed.searchParams.set('drpos_img', '1');
+    return parsed.toString();
+  } catch {
+    return targetUrl;
+  }
 }
 
 async function loadCanvasSafeProductImage(
   rawUrl: string,
   getAuthToken?: () => Promise<string | null>
 ): Promise<{ img: HTMLImageElement; objectUrlToRevoke?: string } | null> {
-  const cleanUrl = resolveImageUrl(rawUrl).trim();
+  let cleanUrl = resolveImageUrl(rawUrl).trim();
   if (!cleanUrl) return null;
 
+  if (cleanUrl.startsWith('//')) {
+    cleanUrl = `https:${cleanUrl}`;
+  }
+
   if (cleanUrl.startsWith('data:') || cleanUrl.startsWith('blob:')) {
-    const img = await loadImageElementFromSrc(cleanUrl, 3000);
+    const img = await loadImageElementFromSrc(cleanUrl, 5000);
     return img ? { img } : null;
   }
 
-  if (!/^https?:\/\//i.test(cleanUrl)) return null;
+  const isRelativeSameOrigin =
+    cleanUrl.startsWith('/') || cleanUrl.startsWith('./') || cleanUrl.startsWith('../');
+
+  if (!isRelativeSameOrigin && !/^https?:\/\//i.test(cleanUrl)) {
+    return null;
+  }
 
   const tryFetchBlobImage = async (
     targetUrl: string,
+    sameOrigin: boolean,
     headers?: Record<string, string>
-  ): Promise<{ img: HTMLImageElement; objectUrlToRevoke: string } | null> => {
+  ): Promise<{ img: HTMLImageElement; objectUrlToRevoke?: string } | null> => {
     try {
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 4500);
+      const timeoutId = window.setTimeout(() => controller.abort(), 12000);
       const res = await fetch(targetUrl, {
         method: 'GET',
-        mode: headers ? 'same-origin' : 'cors',
+        mode: sameOrigin ? 'same-origin' : 'cors',
+        cache: 'no-store',
         headers,
         signal: controller.signal,
       }).finally(() => window.clearTimeout(timeoutId));
       if (!res.ok) return null;
       const blob = await res.blob();
-      if (!blob || blob.size === 0 || (blob.type && !blob.type.startsWith('image/'))) {
+      const mime = String(blob?.type || '').toLowerCase();
+      if (
+        !blob ||
+        blob.size === 0 ||
+        mime.includes('svg') ||
+        mime.startsWith('text/') ||
+        mime.includes('json')
+      ) {
         return null;
       }
+
       const objectUrl = URL.createObjectURL(blob);
-      const img = await loadImageElementFromSrc(objectUrl, 3000);
-      if (!img) {
-        URL.revokeObjectURL(objectUrl);
-        return null;
+      const imgFromBlob = await loadImageElementFromSrc(objectUrl, 6000);
+      if (imgFromBlob) {
+        return { img: imgFromBlob, objectUrlToRevoke: objectUrl };
       }
-      return { img, objectUrlToRevoke: objectUrl };
+      URL.revokeObjectURL(objectUrl);
+
+      // Mobile Safari / WebKit standalone PWA fallback via Data URL
+      if (blob.size <= 3 * 1024 * 1024) {
+        const dataUrl = await blobToDataUrl(blob);
+        if (dataUrl) {
+          const imgFromData = await loadImageElementFromSrc(dataUrl, 6000);
+          if (imgFromData) {
+            return { img: imgFromData };
+          }
+        }
+      }
+      return null;
     } catch {
       return null;
     }
   };
 
-  // 1. Try direct CORS fetch first (fast path for Cloudinary / CORS-enabled CDNs)
-  const direct = await tryFetchBlobImage(cleanUrl);
-  if (direct) return direct;
+  if (isRelativeSameOrigin) {
+    return tryFetchBlobImage(cleanUrl, true);
+  }
 
-  // 2. Fallback via authenticated same-origin /api/image-proxy for non-CORS hosts
+  const thumbUrl = toFastInvoiceThumbUrl(cleanUrl);
+  const candidates = thumbUrl !== cleanUrl ? [thumbUrl, cleanUrl] : [cleanUrl];
+
+  // 1. Direct CORS fetch (with cache:'no-store' so non-CORS cached <img> responses on Mobile Safari/Chrome never poison CORS)
+  for (const candidate of candidates) {
+    const direct = await tryFetchBlobImage(candidate, false);
+    if (direct) return direct;
+  }
+
+  // 2. Fallback via <img crossOrigin="anonymous"> with cache-buster parameter
+  for (const candidate of candidates) {
+    const imgDirect = await loadImageElementFromSrc(appendCorsCacheBuster(candidate), 6000, 'anonymous');
+    if (imgDirect) return { img: imgDirect };
+  }
+
+  // 3. Fallback via authenticated same-origin /api/image-proxy (handles http://, non-CORS hosts, and restrictive CDNs)
   if (getAuthToken) {
     const token = await getAuthToken().catch(() => null);
     if (token) {
-      const proxied = await tryFetchBlobImage(
-        `/api/image-proxy?url=${encodeURIComponent(cleanUrl)}`,
-        { Authorization: `Bearer ${token}` }
-      );
-      if (proxied) return proxied;
+      for (const candidate of candidates) {
+        const proxied = await tryFetchBlobImage(
+          `/api/image-proxy?url=${encodeURIComponent(candidate)}`,
+          true,
+          { Authorization: `Bearer ${token}` }
+        );
+        if (proxied) return proxied;
+      }
     }
   }
 
@@ -1032,10 +1138,19 @@ export async function downloadOrderInvoiceAsPng(
       const resolved = resolveImageUrl(byId).trim();
       if (resolved) return resolved;
     }
-    const byName = item.productName
-      ? map[`name:${item.productName.trim().toLowerCase()}`]
-      : '';
-    return resolveImageUrl(byName).trim();
+    if (item.productName) {
+      const byNormName = map[`name:${normalizeSaleKey(item.productName)}`];
+      if (byNormName) {
+        const resolved = resolveImageUrl(byNormName).trim();
+        if (resolved) return resolved;
+      }
+      const byLowerName = map[`name:${item.productName.trim().toLowerCase()}`];
+      if (byLowerName) {
+        const resolved = resolveImageUrl(byLowerName).trim();
+        if (resolved) return resolved;
+      }
+    }
+    return '';
   };
 
   const loadedImagesMap = new Map<string, HTMLImageElement>();
