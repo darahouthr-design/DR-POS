@@ -7,9 +7,13 @@ import { useI18n } from '../utils/i18nContext';
 interface SaleMobileHomeProps {
   saleName: string;
   avatarUrl?: string;
+  activeAdminLabel?: string;
   totalBellAlerts: number;
   bellOpen: boolean;
   onToggleBell: () => void;
+  profileSwitchOpen?: boolean;
+  onToggleProfileSwitch?: () => void;
+  profileSwitchPopover?: React.ReactNode;
   onSelectPage: (page: PageId) => void;
   networkSignalButton?: React.ReactNode;
   bellPopover?: React.ReactNode;
@@ -645,9 +649,13 @@ const LAUNCHER_TILES: LauncherTileConfig[] = [
 export const SaleMobileHome: React.FC<SaleMobileHomeProps> = ({
   saleName,
   avatarUrl,
+  activeAdminLabel,
   totalBellAlerts,
   bellOpen,
   onToggleBell,
+  profileSwitchOpen = false,
+  onToggleProfileSwitch,
+  profileSwitchPopover,
   onSelectPage,
   networkSignalButton,
   bellPopover,
@@ -662,11 +670,16 @@ export const SaleMobileHome: React.FC<SaleMobileHomeProps> = ({
       {/* Top Profile, Online Signal & Notification Row (Solid surface avoids iOS WebKit sticky backdrop-filter artifacts) */}
       <header className="sticky top-0 z-30 bg-[#fcfbfd] dark:bg-background pt-[max(1rem,env(safe-area-inset-top,0px))] pb-3">
         <div className="w-full max-w-xl mx-auto px-5 sm:px-6 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3.5 min-w-0 flex-1">
-            {/* Read-only Sale Avatar controlled exclusively by Master Admin */}
-            <div
-              aria-label={saleName}
-              className="relative h-15 w-15 sm:h-16 sm:w-16 shrink-0 rounded-full p-[3px] bg-gradient-to-tr from-[#22c8e5] via-[#2ed7cb] to-[#49e3c4] shadow-sm select-none isolate"
+          <div className="relative flex items-center gap-3.5 min-w-0 flex-1">
+            {/* Interactive Sale Avatar -> opens Switch Account Card */}
+            <motion.button
+              type="button"
+              onClick={onToggleProfileSwitch}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+              aria-label={`${saleName} · ${t.settings.saleSwitchAdminTitle}`}
+              aria-expanded={profileSwitchOpen}
+              aria-haspopup="dialog"
+              className="relative h-15 w-15 sm:h-16 sm:w-16 shrink-0 rounded-full p-[3px] bg-gradient-to-tr from-[#22c8e5] via-[#2ed7cb] to-[#49e3c4] shadow-sm select-none isolate cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
             >
               <div className="h-full w-full rounded-full bg-white dark:bg-surface p-[2.5px] overflow-hidden">
                 {cleanAvatarUrl ? (
@@ -682,11 +695,20 @@ export const SaleMobileHome: React.FC<SaleMobileHomeProps> = ({
                   </div>
                 )}
               </div>
+            </motion.button>
+
+            <div className="min-w-0">
+              <h1 className="text-[22px] sm:text-2xl font-bold tracking-tight text-foreground truncate leading-snug">
+                {saleName}
+              </h1>
+              {activeAdminLabel && (
+                <p className="text-xs font-medium text-muted truncate leading-tight">
+                  {activeAdminLabel}
+                </p>
+              )}
             </div>
 
-            <h1 className="text-[22px] sm:text-2xl font-bold tracking-tight text-foreground truncate leading-snug">
-              {saleName}
-            </h1>
+            {profileSwitchPopover}
           </div>
 
           {/* Right Bar: Online Signal Tower + Clean Notification Bell */}

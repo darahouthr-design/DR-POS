@@ -5,9 +5,11 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   Bell,
+  CheckCircle2,
   LogOut,
   Menu,
   Send,
+  User as UserIcon,
   Wifi,
   WifiOff,
   X,
@@ -429,6 +431,7 @@ export function App() {
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
+  const [saleSwitchOpen, setSaleSwitchOpen] = useState(false);
   const [apiError, setApiError] = useState('');
   const [firestoreSyncErrorKind, setFirestoreSyncErrorKind] = useState<
     'none' | 'quota' | 'permission' | 'transient'
@@ -653,6 +656,7 @@ export function App() {
     const onPopState = () => {
       setSaleMobileView('home');
       setBellOpen(false);
+      setSaleSwitchOpen(false);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -662,6 +666,7 @@ export function App() {
     (page: PageId) => {
       setActivePage(page);
       setBellOpen(false);
+      setSaleSwitchOpen(false);
       if (roleState.role === 'sale' && !isDesktop) {
         if (saleMobileView !== 'page') {
           try {
@@ -680,6 +685,7 @@ export function App() {
   const handleSaleMobileBackToHome = useCallback(() => {
     setSaleMobileView('home');
     setBellOpen(false);
+    setSaleSwitchOpen(false);
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
@@ -1615,6 +1621,18 @@ export function App() {
     }, 650);
     return () => window.clearTimeout(timer);
   }, [firebaseUser, workspace, session?.role]);
+
+  useEffect(() => {
+    if (!saleSwitchOpen && !bellOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSaleSwitchOpen(false);
+        setBellOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [saleSwitchOpen, bellOpen]);
 
   // Access Control Rules for active operator email
   const activeAccessRule = useMemo(() => {
@@ -2811,6 +2829,11 @@ export function App() {
         })),
       ];
 
+  const saleVisibleAdminSwitchOptions = adminSwitchOptions.filter((adm) => {
+    const em = adm.email.trim().toLowerCase();
+    return adm.isMaster || em === masterEmailLower || !hiddenSubAdminEmails.has(em);
+  });
+
   const activeAdminOption =
     adminSwitchOptions.find((a) => a.email.trim().toLowerCase() === effectiveAdminEmail) ||
     adminSwitchOptions[0];
@@ -2826,11 +2849,14 @@ export function App() {
     activeAdminEmailRef.current = clean;
     setOperatorEmailState(clean);
     setBellOpen(false);
+    setSaleSwitchOpen(false);
     setMobileMenuOpen(false);
     setZoomState({ url: null, title: '' });
   };
 
   const handleSignOut = async () => {
+    setSaleSwitchOpen(false);
+    setBellOpen(false);
     licenseSyncSeqRef.current += 1;
     try {
       const tk = await firebaseUser.getIdToken().catch(() => '');
@@ -2936,6 +2962,156 @@ export function App() {
       onOnlineChange={setIsNetworkOnline}
     />
   );
+
+  const saleDisplayName = session.saleName || session.displayName || 'Sale';
+  const saleInitials = (() => {
+    const parts = saleDisplayName.trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0].slice(0, 1)}${parts[1].slice(0, 1)}`.toUpperCase();
+    }
+    return saleDisplayName.slice(0, 2).toUpperCase() || 'S';
+  })();
+
+  const renderSaleSwitchPopover = (align: 'left' | 'right') => {
+    if (!isSaleRole) return null;
+    const positionClass =
+      align === 'left'
+        ? 'fixed inset-x-3 top-21 sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-2.5 sm:w-96 z-50'
+        : 'fixed inset-x-3 top-16 sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2.5 sm:w-96 z-50';
+
+    return (
+      <AnimatePresence>
+        {saleSwitchOpen && (
+          <>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16, ease: 'easeOut' }}
+              className="fixed inset-0 z-40 bg-foreground/20 backdrop-blur-[1px]"
+              onClick={() => setSaleSwitchOpen(false)}
+              aria-hidden="true"
+            />
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-label={t.settings.saleSwitchAdminTitle}
+              initial={{ opacity: 0, scale: 0.94, y: -8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: -6 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              style={{ transformOrigin: align === 'left' ? 'top left' : 'top right' }}
+              className={positionClass}
+            >
+              <Surface className="p-4 shadow-float space-y-3.5 max-h-[75dvh] overflow-y-auto rounded-2xl">
+                <div className="flex items-center justify-between gap-3 border-b border-border/60 pb-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="h-11 w-11 shrink-0 rounded-full p-[2px] bg-gradient-to-tr from-[#22c8e5] via-[#2ed7cb] to-[#49e3c4]">
+                      <div className="h-full w-full rounded-full bg-surface overflow-hidden flex items-center justify-center text-xs font-bold text-foreground">
+                        {activeSaleAvatarUrl ? (
+                          <img
+                            src={activeSaleAvatarUrl}
+                            alt={saleDisplayName}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          saleInitials
+                        )}
+                      </div>
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-foreground truncate leading-snug">
+                        {saleDisplayName}
+                      </p>
+                      <p className="text-xs text-muted truncate">
+                        {t.settings.saleSwitchAdminTitle}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSaleSwitchOpen(false)}
+                    aria-label={t.common.close}
+                    className="inline-flex min-h-11 min-w-11 sm:min-h-9 sm:min-w-9 items-center justify-center rounded-full text-muted hover:text-foreground hover:bg-background cursor-pointer transition-colors shrink-0"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {saleVisibleAdminSwitchOptions.map((adm) => {
+                    const admEmail = adm.email.trim().toLowerCase();
+                    const isMaster = adm.isMaster || admEmail === masterEmailLower;
+                    const isCurrent = admEmail === effectiveAdminEmail;
+                    const admCurrMeta = getCurrencyMeta(
+                      adm.currency ||
+                        resolveAdminCurrency(workspace.settings, adm.email, masterEmailLower)
+                    );
+                    return (
+                      <motion.button
+                        key={adm.id || admEmail}
+                        type="button"
+                        whileTap={{ scale: 0.985 }}
+                        onClick={() => handleQuickSwitchAdmin(adm.email)}
+                        className={`w-full min-h-[56px] rounded-control border px-3.5 py-2.5 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                          isCurrent
+                            ? 'border-primary/70 bg-primary/8'
+                            : 'border-border/70 bg-background/55 hover:border-primary/50 hover:bg-background'
+                        }`}
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-1.5 text-xs sm:text-sm min-w-0 flex-wrap">
+                            <span className="font-semibold text-foreground truncate">
+                              {adm.name}
+                            </span>
+                            <span aria-hidden="true" className="text-muted">·</span>
+                            <span
+                              className={`text-xs font-medium whitespace-nowrap shrink-0 ${
+                                isMaster
+                                  ? 'text-primary'
+                                  : 'text-amber-700 dark:text-amber-300'
+                              }`}
+                            >
+                              {isMaster ? t.common.masterAdmin : t.common.subAdmin}
+                            </span>
+                            <span aria-hidden="true" className="text-muted">·</span>
+                            <span className="text-xs font-semibold text-foreground tabular-nums whitespace-nowrap shrink-0">
+                              {admCurrMeta.inputLabel}
+                            </span>
+                          </div>
+                          <p className="text-xs text-muted truncate">{adm.email}</p>
+                        </div>
+
+                        <div className="shrink-0">
+                          {isCurrent ? (
+                            <span className="inline-flex items-center gap-1 text-xs font-semibold text-primary whitespace-nowrap">
+                              <CheckCircle2 className="h-4 w-4 shrink-0" />
+                              <span>{t.settings.currentlyActiveBadge}</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5 rounded-control bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground whitespace-nowrap shadow-xs">
+                              <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" />
+                              <span>{t.settings.switchBtn}</span>
+                            </span>
+                          )}
+                        </div>
+                      </motion.button>
+                    );
+                  })}
+                </div>
+
+                {saleVisibleAdminSwitchOptions.length <= 1 && (
+                  <p className="text-xs text-muted leading-relaxed">
+                    {t.settings.saleSingleAdminHint}
+                  </p>
+                )}
+              </Surface>
+            </motion.div>
+          </>
+        )}
+      </AnimatePresence>
+    );
+  };
 
   const bellPopoverNode = (
     <AnimatePresence>
@@ -3212,9 +3388,19 @@ export function App() {
           <SaleMobileHome
             saleName={session.saleName || session.displayName}
             avatarUrl={activeSaleAvatarUrl}
+            activeAdminLabel={activeAdminLabel}
             totalBellAlerts={totalBellAlerts}
             bellOpen={bellOpen}
-            onToggleBell={() => setBellOpen((v) => !v)}
+            onToggleBell={() => {
+              setSaleSwitchOpen(false);
+              setBellOpen((v) => !v);
+            }}
+            profileSwitchOpen={saleSwitchOpen}
+            onToggleProfileSwitch={() => {
+              setBellOpen(false);
+              setSaleSwitchOpen((v) => !v);
+            }}
+            profileSwitchPopover={renderSaleSwitchPopover('left')}
             onSelectPage={navigatePage}
             networkSignalButton={networkSignalButtonNode}
             bellPopover={bellPopoverNode}
@@ -3561,6 +3747,41 @@ export function App() {
             </div>
 
             <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+              {/* Sale Profile Switch Account Trigger in Top Bar */}
+              {isSaleRole && (
+                <div className="relative shrink-0">
+                  <motion.button
+                    type="button"
+                    onClick={() => {
+                      setBellOpen(false);
+                      setSaleSwitchOpen((v) => !v);
+                    }}
+                    whileTap={{ scale: 0.92 }}
+                    aria-label={`${saleDisplayName} · ${t.settings.saleSwitchAdminTitle}`}
+                    aria-expanded={saleSwitchOpen}
+                    aria-haspopup="dialog"
+                    className="inline-flex h-11 w-11 items-center justify-center rounded-full cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                  >
+                    <span className="h-9 w-9 rounded-full p-[2px] bg-gradient-to-tr from-[#22c8e5] via-[#2ed7cb] to-[#49e3c4] shadow-xs block">
+                      <span className="h-full w-full rounded-full bg-surface overflow-hidden flex items-center justify-center text-xs font-bold text-foreground">
+                        {activeSaleAvatarUrl ? (
+                          <img
+                            src={activeSaleAvatarUrl}
+                            alt={saleDisplayName}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : saleDisplayName ? (
+                          saleInitials
+                        ) : (
+                          <UserIcon className="h-4 w-4" />
+                        )}
+                      </span>
+                    </span>
+                  </motion.button>
+                  {renderSaleSwitchPopover('right')}
+                </div>
+              )}
+
               {/* Accurate Online / Offline Signal Tower Indicator */}
               {networkSignalButtonNode}
 
@@ -3568,7 +3789,10 @@ export function App() {
               <div className="relative shrink-0">
                 <motion.button
                   type="button"
-                  onClick={() => setBellOpen((v) => !v)}
+                  onClick={() => {
+                    setSaleSwitchOpen(false);
+                    setBellOpen((v) => !v);
+                  }}
                   whileHover={{ rotate: [0, -12, 12, -8, 6, 0], transition: { duration: 0.65 } }}
                   whileTap={{ scale: 0.9 }}
                   aria-label={t.header.notifications}
