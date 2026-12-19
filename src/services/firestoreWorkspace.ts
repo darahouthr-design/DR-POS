@@ -1663,6 +1663,7 @@ export function subscribeToWorkspace(
 
   let legacyCleanupTimer: number | null = null;
   let initOperationalInFlight = false;
+  let activeInitOperationalPromise: Promise<void> | null = null;
 
   const activateQuotaRootFallbackIfReady = (): boolean => {
     if (disposed || !rootQuotaBlocked || rootReady) return rootReady;
@@ -2680,9 +2681,16 @@ export function subscribeToWorkspace(
     }, 15_000);
   };
 
-  const initOperationalBackend = async (forceStatusCheck = false) => {
-    if (disposed || supabaseModeActive || initOperationalInFlight) return;
+  const initOperationalBackend = async (forceStatusCheck = false): Promise<void> => {
+    if (disposed || supabaseModeActive) return;
+    if (initOperationalInFlight) {
+      if (activeInitOperationalPromise) {
+        await activeInitOperationalPromise;
+      }
+      return;
+    }
     initOperationalInFlight = true;
+    const runPromise = (async () => {
     try {
       const supaReady = await ensureSupabaseAvailable(forceStatusCheck);
       supabaseStatusChecked = true;
@@ -2804,8 +2812,17 @@ export function subscribeToWorkspace(
       for (const id of boot.tombstones.priceRecords) deletedPriceIds.add(id);
       for (const id of boot.tombstones.problemCustomers) deletedProblemIds.add(id);
 
+      const bootOrderIdSet = new Set(boot.orders.map((o) => o.id));
+      const priorLoadedOrders = [...liveOrders, ...olderOrders].filter(
+        (o) => o?.id && !deletedOrderIds.has(o.id) && !bootOrderIdSet.has(o.id)
+      );
       products = boot.products;
       liveOrders = boot.orders;
+      if (priorLoadedOrders.length > 0) {
+        olderOrders = mergePaginatedById(olderOrders, priorLoadedOrders, deletedOrderIds, (a, b) =>
+          b.createdAt.localeCompare(a.createdAt)
+        );
+      }
       staff = boot.staff;
       priceRecords = boot.priceRecords;
       liveStockLogs = boot.stockLogs;
@@ -3046,6 +3063,7 @@ export function subscribeToWorkspace(
       scheduleNextSupaPoll();
     } finally {
       initOperationalInFlight = false;
+      activeInitOperationalPromise = null;
       if (emitQueued && rootReady && !disposed) {
         if (emitTimerId !== null && typeof window !== 'undefined') {
           window.clearTimeout(emitTimerId);
@@ -3064,6 +3082,9 @@ export function subscribeToWorkspace(
         pendingRootQuotaError = null;
       }
     }
+    })();
+    activeInitOperationalPromise = runPromise;
+    await runPromise;
   };
 
   void initOperationalBackend();
@@ -3079,11 +3100,12 @@ export function subscribeToWorkspace(
       const targetStaff = String(scope?.staffName || '').trim();
       const targetOpEmail = String(scope?.operatorEmail || '').trim().toLowerCase();
       const targetStaffKey = targetStaff ? normalizeSaleKey(targetStaff) : '';
+      const isScoped = Boolean(targetStaffKey || targetOpEmail);
 
       let oldestLoadedCreatedAt = '';
-      if (targetStaffKey) {
+      if (isScoped) {
         const combined = [...liveOrders, ...olderOrders].filter((o) => {
-          if (normalizeSaleKey(o.staffName) !== targetStaffKey) return false;
+          if (targetStaffKey && normalizeSaleKey(o.staffName) !== targetStaffKey) return false;
           if (!targetOpEmail) return true;
           const op = (o.operatorEmail || o.createdByEmail || currentEmail).trim().toLowerCase();
           return op === targetOpEmail;
@@ -3101,37 +3123,65 @@ export function subscribeToWorkspace(
           (liveOrders.length > 0 ? liveOrders[liveOrders.length - 1].createdAt : '');
       }
 
-      if (oldestLoadedCreatedAt && supabaseModeActive) {
-        const supaRes = await queryOrdersSupabase({
-          cursorCreatedAt: oldestLoadedCreatedAt,
-          ...(targetOpEmail ? { operatorEmail: targetOpEmail } : {}),
-          ...(targetStaff ? { staffName: targetStaff } : {}),
-          limit: ORDERS_PAGE_SIZE,
-        });
-        if (disposed) return false;
-        if (supaRes.usedSupabase) {
+      if (supabaseModeActive) {
+        let supaCursor = oldestLoadedCreatedAt;
+        const existingSet = new Set([
+          ...liveOrders.map((o) => o.id),
+          ...olderOrders.map((o) => o.id),
+        ]);
+        let collectedFresh: Order[] = [];
+        let supaUsedAny = false;
+        let lastHasMore = false;
+        let lastNextCursor = '';
+
+        for (let attempt = 0; attempt < 4 && !disposed; attempt++) {
+          const supaRes = await queryOrdersSupabase({
+            cursorCreatedAt: supaCursor,
+            ...(targetOpEmail ? { operatorEmail: targetOpEmail } : {}),
+            ...(targetStaff ? { staffName: targetStaff } : {}),
+            limit: ORDERS_PAGE_SIZE,
+          });
+          if (disposed) return false;
+          if (!supaRes.usedSupabase) break;
+          supaUsedAny = true;
           hasPaginatedOrders = true;
-          const existingSet = new Set([
-            ...liveOrders.map((o) => o.id),
-            ...olderOrders.map((o) => o.id),
-          ]);
+          lastHasMore = supaRes.hasMore;
+          lastNextCursor =
+            supaRes.nextCursor ||
+            (supaRes.orders.length > 0 ? supaRes.orders[supaRes.orders.length - 1].createdAt : '');
           const fresh = supaRes.orders.filter(
-            (o) => !existingSet.has(o.id) && !deletedOrderIds.has(o.id)
+            (o) => o?.id && !existingSet.has(o.id) && !deletedOrderIds.has(o.id)
           );
           for (const o of fresh) {
+            existingSet.add(o.id);
             knownOrderIds.add(o.id);
           }
-          if (fresh.length > 0) {
-            olderOrders = [...olderOrders, ...fresh];
+          collectedFresh = [...collectedFresh, ...fresh];
+          if (collectedFresh.length > 0 || !supaRes.hasMore || !lastNextCursor || lastNextCursor === supaCursor) {
+            break;
+          }
+          supaCursor = lastNextCursor;
+        }
+
+        if (supaUsedAny) {
+          if (collectedFresh.length > 0) {
+            olderOrders = [...olderOrders, ...collectedFresh];
             ordersDirty = true;
-            if (!targetStaffKey) {
-              mongoOrdersCursor = supaRes.nextCursor || fresh[fresh.length - 1].createdAt;
+            if (!isScoped) {
+              mongoOrdersCursor = lastNextCursor || collectedFresh[collectedFresh.length - 1].createdAt;
+              hasMoreOrders = lastHasMore;
+            } else if (targetStaffKey) {
+              hasMoreOrders = lastHasMore;
             }
-            hasMoreOrders = supaRes.hasMore;
             emit();
             return true;
           }
-          if (!supaRes.hasMore && targetStaffKey) {
+          if (!lastHasMore && !isScoped) {
+            hasMoreOrders = false;
+            emit();
+            return false;
+          }
+          if (!lastHasMore && targetStaffKey) {
             return false;
           }
         }
@@ -3164,10 +3214,12 @@ export function subscribeToWorkspace(
           if (fresh.length > 0) {
             olderOrders = [...olderOrders, ...fresh];
             ordersDirty = true;
-            if (!targetStaffKey) {
+            if (!isScoped) {
               mongoOrdersCursor = mongoRes.nextCursor || fresh[fresh.length - 1].createdAt;
+              hasMoreOrders = mongoRes.hasMore;
+            } else if (targetStaffKey) {
+              hasMoreOrders = mongoRes.hasMore;
             }
-            hasMoreOrders = mongoRes.hasMore;
             emit();
             return true;
           }
@@ -3371,8 +3423,21 @@ export function subscribeToWorkspace(
 
   const loadPeriodOrders = async (params: LoadPeriodOrdersParams): Promise<Order[]> => {
     if (disposed || isWarehouseViewer) return [];
-    const limitNum = Math.min(1000, Math.max(20, params.limit || 1000));
-    const maxPages = params.fetchAll ? 5 : 1;
+    // Wait for Supabase bootstrap if it is still initializing so early calls never return []
+    if (!supabaseModeActive && !params.mongoOnly && !disposed) {
+      const waitPromise =
+        activeInitOperationalPromise ||
+        (!supabaseStatusChecked ? initOperationalBackend(false) : null);
+      if (waitPromise) {
+        await Promise.race([
+          waitPromise.catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 8000)),
+        ]);
+      }
+      if (disposed) return [];
+    }
+    const limitNum = Math.min(999, Math.max(20, params.limit || 999));
+    const maxPages = params.fetchAll ? 20 : 1;
 
     const mergeIntoCache = (batch: Order[]) => {
       if (disposed || batch.length === 0) return;

@@ -1415,11 +1415,16 @@ export function App() {
     setLoadingMoreOrders(true);
     try {
       const roleNow = activeRoleRef.current;
+      const opEmail = activeAdminEmailRef.current || '';
       const scope =
         roleNow?.role === 'sale' && roleNow.saleName
           ? {
-              operatorEmail: activeAdminEmailRef.current || '',
+              operatorEmail: opEmail,
               staffName: roleNow.saleName.trim(),
+            }
+          : roleNow?.role === 'admin' && opEmail
+          ? {
+              operatorEmail: opEmail,
             }
           : undefined;
       await wsSubRef.current.loadMoreOrders(scope);
@@ -1974,7 +1979,7 @@ export function App() {
           operatorEmail: effectiveAdminEmail,
           staffName: cleanSaleName,
           fetchAll: true,
-          limit: 1000,
+          limit: 999,
         })
         .finally(() => {
           if (!cancelled) {
@@ -2427,6 +2432,46 @@ export function App() {
         effectiveAdminEmail
     );
   }, [workspace, session, effectiveAdminEmail]);
+
+  // Ensure Admin/Sub-Admin accounts whose orders are older than the initial global 40-order window
+  // immediately hydrate their own recent sales reports instead of appearing empty.
+  const preloadedAdminEmptyScopeRef = useRef('');
+  useEffect(() => {
+    if (
+      !firebaseUser?.uid ||
+      !hasWorkspace ||
+      session?.role !== 'admin' ||
+      !effectiveAdminEmail ||
+      visibleOrders.length > 0 ||
+      !pagination.hasMoreOrders ||
+      operationalSyncHalted
+    ) {
+      return;
+    }
+    const adminScopeSig = `${firebaseUser.uid}|${effectiveAdminEmail}`;
+    if (preloadedAdminEmptyScopeRef.current === adminScopeSig) return;
+    preloadedAdminEmptyScopeRef.current = adminScopeSig;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || !wsSubRef.current) return;
+      void wsSubRef.current.loadPeriodOrders({
+        operatorEmail: effectiveAdminEmail,
+        limit: 200,
+      });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    firebaseUser?.uid,
+    hasWorkspace,
+    session?.role,
+    effectiveAdminEmail,
+    visibleOrders.length,
+    pagination.hasMoreOrders,
+    operationalSyncHalted,
+  ]);
 
   const visibleProducts = useMemo(() => {
     if (!workspace || !session) return [];

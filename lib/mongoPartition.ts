@@ -1297,7 +1297,7 @@ export async function runMongoQueryOrders(
     const staffTokens = staffName.split(' ').filter(Boolean).map(escapeRegex);
     const staffRegex =
       staffTokens.length > 0 ? new RegExp(`^\\s*${staffTokens.join('\\s+')}\\s*$`, 'i') : null;
-    if (staffTokens.length > 1 && staffRegex) {
+    if (staffRegex) {
       andClauses.push({
         $or: [{ staffNameLower: staffName }, { staffName: staffRegex }],
       });
@@ -1523,7 +1523,7 @@ export async function runMongoAnalytics(
     const staffTokens = staffName.split(' ').filter(Boolean).map(escapeRegex);
     const staffRegex =
       staffTokens.length > 0 ? new RegExp(`^\\s*${staffTokens.join('\\s+')}\\s*$`, 'i') : null;
-    if (staffTokens.length > 1 && staffRegex) {
+    if (staffRegex) {
       baseClauses.push({
         $or: [{ staffNameLower: staffName }, { staffName: staffRegex }],
       });

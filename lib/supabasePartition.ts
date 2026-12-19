@@ -1651,10 +1651,14 @@ export async function runSupabaseUpdateOrder(
 
   const orderId = String(payload.orderId || '').trim();
   if (!orderId) return { status: 400, body: { error: 'Order ID is required' } };
-  const patch =
+  const rawPatch =
     payload.patch && typeof payload.patch === 'object' && !Array.isArray(payload.patch)
       ? (payload.patch as Record<string, unknown>)
       : {};
+  const patch: Record<string, unknown> = { ...rawPatch };
+  if (typeof patch.staffName === 'string') {
+    patch.staffName = cleanStaffNameDisplay(patch.staffName).slice(0, 120);
+  }
 
   const nowIso = new Date().toISOString();
   const { data, error } = await client.rpc('update_pos_order_atomic', {
@@ -1764,14 +1768,14 @@ export async function runSupabaseBulkDeleteOrders(
 
   if (delScope) {
     const targetOp = normalizeEmail(delScope.operatorEmail || '');
-    const targetStaff = String(delScope.staffName || '').trim().toLowerCase();
+    const targetStaff = normalizeStaffKey(delScope.staffName || '');
     const isMaster = Boolean(delScope.isMasterAdmin);
     if (targetOp || targetStaff || isMaster) {
       let query = client
         .from('drpos_orders')
         .select('id, operator_email, created_by_email, staff_name_lower')
         .eq('owner_uid', user.uid)
-        .limit(5000);
+        .limit(1000);
       if (targetStaff) {
         query = query.eq('staff_name_lower', targetStaff);
       }
@@ -2179,103 +2183,213 @@ export async function runSupabaseQueryOrders(
   const client = getSupabaseAdminClient();
   if (!client) return { status: 503, body: { error: 'Supabase unavailable' } };
 
+  const POSTGREST_MAX_ROWS = 1000;
   const uid = scope.targetUid;
-  const limitNum = Math.min(1000, Math.max(10, Number(payload.limit) || 40));
-  const cursorCreatedAt = String(payload.cursorCreatedAt || '').trim();
+  const limitNum = Math.min(POSTGREST_MAX_ROWS - 1, Math.max(10, Number(payload.limit) || 40));
+  const initialCursor = String(payload.cursorCreatedAt || '').trim();
   const dateFrom = String(payload.dateFrom || '').trim();
   const dateTo = String(payload.dateTo || '').trim();
   const datePrefix = String(payload.datePrefix || '').trim();
   const unpaidOnly = Boolean(payload.unpaidOnly);
   const paymentStatus = String(payload.paymentStatus || '').trim();
-  const rawStaffLower = String(payload.staffName || '').trim().toLowerCase();
   const staffName = normalizeStaffKey(payload.staffName);
   const search = String(payload.search || '').trim();
   const operatorEmail = scope.isWarehouse
     ? scope.forcedOperatorEmail
     : normalizeEmail(payload.operatorEmail || '');
 
-  const buildBaseQuery = (includeExactStaff: boolean) => {
-    let q = client.from('drpos_orders').select('*').eq('owner_uid', uid);
+  // Quote values safely for PostgREST `.or(...)` filter syntax
+  const quoteOrVal = (val: string) => `"${val.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 
-    if (cursorCreatedAt) {
-      q = q.lt('created_at', cursorCreatedAt);
+  const applyCommonFilters = (
+    q: ReturnType<ReturnType<typeof client.from>['select']>,
+    cursorIso: string
+  ) => {
+    let next = q.eq('owner_uid', uid);
+
+    if (operatorEmail) {
+      const opQuoted = quoteOrVal(operatorEmail);
+      if (operatorEmail === scope.masterEmail) {
+        next = next.or(
+          `operator_email.eq.${opQuoted},and(operator_email.eq."",created_by_email.eq.${opQuoted}),and(operator_email.eq."",created_by_email.eq."")`
+        );
+      } else {
+        next = next.or(
+          `operator_email.eq.${opQuoted},and(operator_email.eq."",created_by_email.eq.${opQuoted})`
+        );
+      }
+    }
+    if (cursorIso) {
+      next = next.lt('created_at', cursorIso);
     }
     if (unpaidOnly || paymentStatus === 'unpaid') {
-      q = q.eq('payment_status', 'unpaid');
+      next = next.eq('payment_status', 'unpaid');
     } else if (paymentStatus === 'paid') {
-      q = q.eq('payment_status', 'paid');
-    }
-    if (includeExactStaff && staffName) {
-      q = q.eq('staff_name_lower', staffName);
+      next = next.eq('payment_status', 'paid');
     }
     if (dateFrom) {
-      q = q.gte('date', dateFrom);
+      next = next.gte('date', dateFrom);
     }
     if (dateTo) {
-      q = q.lte('date', dateTo);
+      next = next.lte('date', dateTo);
     }
     if (!dateFrom && !dateTo && datePrefix) {
-      q = q.like('date', `${datePrefix}%`);
+      next = next.like('date', `${datePrefix}%`);
     }
     if (search) {
-      const safePattern = `%${search.replace(/[%_,()]/g, '')}%`;
-      q = q.or(
+      const safePattern = quoteOrVal(`%${search.replace(/[%_,()]/g, '')}%`);
+      next = next.or(
         `order_number.ilike.${safePattern},customer_name.ilike.${safePattern},customer_phone.ilike.${safePattern},store_name.ilike.${safePattern},staff_name.ilike.${safePattern}`
       );
     }
-    return q;
+    return next;
   };
 
-  const fetchLimit = operatorEmail
-    ? Math.min(2500, Math.max(limitNum * 3, 300))
-    : limitNum + 1;
-  let usedNormalizedFallback = false;
-  let { data, error } = await buildBaseQuery(Boolean(staffName))
-    .order('created_at', { ascending: false })
-    .limit(fetchLimit);
-  if (error) {
-    return { status: 500, body: { configured: true, ok: false, error: error.message } };
-  }
+  const staffTokens = staffName
+    ? staffName
+        .split(' ')
+        .map((t) => t.replace(/[%_,()"]/g, '').trim())
+        .filter(Boolean)
+    : [];
 
-  let rows = (data || []).map((r) => rowToOrder(r as Record<string, unknown>));
-
-  // Catch legacy rows whose staff_name_lower had extra spaces, zero-width chars, or NFD Khmer
-  if (
-    staffName &&
-    ((rawStaffLower && rawStaffLower !== staffName) || (!cursorCreatedAt && rows.length === 0))
-  ) {
-    const fallbackFetchLimit = Math.min(2500, Math.max(limitNum * 2, 1000));
-    const fbRes = await buildBaseQuery(false)
-      .order('created_at', { ascending: false })
-      .limit(fallbackFetchLimit);
-    if (!fbRes.error && Array.isArray(fbRes.data)) {
-      usedNormalizedFallback = true;
-      data = fbRes.data;
-      rows = fbRes.data
-        .map((r) => rowToOrder(r as Record<string, unknown>))
-        .filter((o) => normalizeStaffKey(o.staffName) === staffName);
+  const applyStaffFilter = (
+    q: ReturnType<ReturnType<typeof client.from>['select']>,
+    mode: 'exact_and_ilike' | 'exact_only' | 'none'
+  ) => {
+    if (!staffName || mode === 'none') return q;
+    if (mode === 'exact_and_ilike' && staffTokens.length > 0) {
+      const exactQuoted = quoteOrVal(staffName);
+      const wildcardQuoted = quoteOrVal(`%${staffTokens.join('%')}%`);
+      return q.or(`staff_name_lower.eq.${exactQuoted},staff_name.ilike.${wildcardQuoted}`);
     }
+    return q.eq('staff_name_lower', staffName);
+  };
+
+  // Never request > POSTGREST_MAX_ROWS (1000) because PostgREST silently truncates responses
+  const fetchLimit = Math.min(POSTGREST_MAX_ROWS, limitNum + 1);
+  const collectedMap = new Map<string, Order>();
+  let activeCursor = initialCursor;
+  let lastRawCursor = '';
+  let hasMore = false;
+  let useNoneStaffScanFallback = false;
+
+  const MAX_INTERNAL_SCANS = staffName || operatorEmail ? 5 : 1;
+  for (let scan = 0; scan < MAX_INTERNAL_SCANS; scan++) {
+    const mode: 'exact_and_ilike' | 'exact_only' | 'none' = useNoneStaffScanFallback
+      ? 'none'
+      : staffName
+      ? 'exact_and_ilike'
+      : 'exact_only';
+
+    let query = applyStaffFilter(
+      applyCommonFilters(client.from('drpos_orders').select('*'), activeCursor),
+      mode
+    )
+      .order('created_at', { ascending: false })
+      .limit(fetchLimit);
+
+    let { data, error } = await query;
+
+    // Fallback cleanly if PostgREST rejected complex `.or(...)` syntax (e.g. legacy Unicode / commas)
+    if (error && mode === 'exact_and_ilike') {
+      const retryExact = await applyStaffFilter(
+        applyCommonFilters(client.from('drpos_orders').select('*'), activeCursor),
+        'exact_only'
+      )
+        .order('created_at', { ascending: false })
+        .limit(fetchLimit);
+      data = retryExact.data;
+      error = retryExact.error;
+    }
+
+    if (error) {
+      // If SQL operator filter failed for any unexpected reason, fall back to owner_uid scan + JS filter
+      let safeQuery = client
+        .from('drpos_orders')
+        .select('*')
+        .eq('owner_uid', uid);
+      if (activeCursor) {
+        safeQuery = safeQuery.lt('created_at', activeCursor);
+      }
+      const safeFallback = await safeQuery
+        .order('created_at', { ascending: false })
+        .limit(fetchLimit);
+      if (safeFallback.error) {
+        return { status: 500, body: { configured: true, ok: false, error: error.message } };
+      }
+      data = safeFallback.data;
+      useNoneStaffScanFallback = true;
+    }
+
+    const rawRows = (data || []) as Array<Record<string, unknown>>;
+    const rawCount = rawRows.length;
+    const hitCap = rawCount >= fetchLimit || rawCount >= POSTGREST_MAX_ROWS;
+    const pageTailCursor =
+      rawCount > 0 ? String(rawRows[rawCount - 1].created_at || '').trim() : '';
+
+    for (const rawRow of rawRows) {
+      const ord = rowToOrder(rawRow);
+      if (!ord.id) continue;
+      if (
+        operatorEmail &&
+        !matchesOperatorScope(ord.operatorEmail, ord.createdByEmail, operatorEmail, scope.masterEmail)
+      ) {
+        continue;
+      }
+      if (staffName && normalizeStaffKey(ord.staffName) !== staffName) {
+        continue;
+      }
+      if (unpaidOnly || paymentStatus === 'unpaid') {
+        if (ord.paymentStatus !== 'unpaid') continue;
+      } else if (paymentStatus === 'paid') {
+        if (ord.paymentStatus !== 'paid') continue;
+      }
+      if (dateFrom && ord.date < dateFrom) continue;
+      if (dateTo && ord.date > dateTo) continue;
+      if (!dateFrom && !dateTo && datePrefix && !ord.date.startsWith(datePrefix)) continue;
+      if (!collectedMap.has(ord.id)) {
+        collectedMap.set(ord.id, ord);
+      }
+    }
+
+    if (pageTailCursor) {
+      lastRawCursor = pageTailCursor;
+    }
+
+    // If first page for a Sale found zero rows with exact/ilike, try one unfiltered scan for legacy NFD/zero-width names
+    if (
+      scan === 0 &&
+      staffName &&
+      !useNoneStaffScanFallback &&
+      collectedMap.size === 0 &&
+      !initialCursor &&
+      !hitCap
+    ) {
+      useNoneStaffScanFallback = true;
+      continue;
+    }
+
+    if (collectedMap.size > limitNum) {
+      hasMore = true;
+      break;
+    }
+    if (!hitCap || !pageTailCursor || pageTailCursor === activeCursor) {
+      hasMore = false;
+      break;
+    }
+    hasMore = true;
+    activeCursor = pageTailCursor;
   }
 
-  if (operatorEmail) {
-    rows = rows.filter((o) =>
-      matchesOperatorScope(o.operatorEmail, o.createdByEmail, operatorEmail, scope.masterEmail)
-    );
-  }
-
-  const rawRowCount = (data || []).length;
-  const hitFetchCap = operatorEmail
-    ? rawRowCount >= (usedNormalizedFallback ? Math.min(2500, Math.max(limitNum * 2, 1000)) : fetchLimit)
-    : false;
-  const hasMore = rows.length > limitNum || hitFetchCap;
-  const sliced = rows.slice(0, limitNum);
+  const allMatched = Array.from(collectedMap.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
+  const sliced = allMatched.slice(0, limitNum);
   const finalOrders = scope.isWarehouse ? sliced.map(zeroOutOrderPrices) : sliced;
   const nextCursor =
-    finalOrders.length > 0
+    allMatched.length > limitNum && finalOrders.length > 0
       ? finalOrders[finalOrders.length - 1].createdAt
-      : data && data.length > 0
-      ? String((data[data.length - 1] as Record<string, unknown>).created_at || '')
-      : '';
+      : lastRawCursor || (finalOrders.length > 0 ? finalOrders[finalOrders.length - 1].createdAt : '');
 
   return {
     status: 200,
