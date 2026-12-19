@@ -638,15 +638,22 @@ async function writeWorkspacePushDevices(
   ]);
 }
 
-function formatMoneySimple(amount: number, currency: CurrencyCode): string {
-  const n = Number.isFinite(amount) ? amount : 0;
+function formatMoneySimple(usdAmount: number, currency: CurrencyCode): string {
+  const safe = Number.isFinite(usdAmount) ? usdAmount : 0;
   if (currency === 'kh') {
-    return `${Math.round(n).toLocaleString('en-US')} ៛`;
+    const khr = Math.round(safe * 4100);
+    return `${new Intl.NumberFormat('en-US').format(khr)} ៛`;
   }
   if (currency === 'kr') {
-    return `₩${Math.round(n).toLocaleString('en-US')}`;
+    const krw = Math.round(safe * 1380);
+    return `₩${new Intl.NumberFormat('ko-KR').format(krw)}`;
   }
-  return `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(safe);
 }
 
 function buildOrderNotificationContent(
