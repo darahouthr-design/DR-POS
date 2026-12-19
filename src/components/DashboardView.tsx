@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { Icon3D } from './Icon3D';
 import { ActivityLogPanel } from './ActivityLogPanel';
+import { DatabaseProgressBar } from './DatabaseProgressBar';
 import { Button, Surface } from './ui';
 import {
   cleanSaleNameDisplay,
@@ -52,6 +53,7 @@ interface DashboardViewProps {
   onClearExpiredActivityLogs?: () => Promise<number>;
   autoClearedActivityCount?: number | null;
   readOnly?: boolean;
+  loadingSaleOrders?: boolean;
   onLoadDueOrders?: () => Promise<Order[]>;
   onUpdateOrder?: (id: string, payload: Partial<Order>) => Promise<boolean>;
   onNavigate: (page: PageId) => void;
@@ -171,6 +173,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onClearExpiredActivityLogs,
   autoClearedActivityCount = null,
   readOnly = false,
+  loadingSaleOrders = false,
   onLoadDueOrders,
   onUpdateOrder,
   onNavigate,
@@ -650,20 +653,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const activeMonthIdx = hoveredMonthIdx ?? defaultActiveMonthIdx;
 
-  // Recent Orders filtered & sorted newest-first
+  // Recent Orders filtered & sorted newest-first across all dates
+  const recentOrdersStatusMatches = useMemo(() => {
+    return recentStatusFilter === 'all'
+      ? orders
+      : orders.filter((o) => o.paymentStatus === recentStatusFilter);
+  }, [orders, recentStatusFilter]);
+
   const recentOrdersFiltered = useMemo(() => {
-    const list =
-      recentStatusFilter === 'all'
-        ? orders
-        : orders.filter((o) => o.paymentStatus === recentStatusFilter);
-    return [...list]
+    const cap = saleName ? 20 : 10;
+    return [...recentOrdersStatusMatches]
       .sort((a, b) => {
         const aKey = `${a.date || ''}T${a.time || '00:00'}|${a.createdAt || ''}`;
         const bKey = `${b.date || ''}T${b.time || '00:00'}|${b.createdAt || ''}`;
         return bKey.localeCompare(aKey);
       })
-      .slice(0, 10);
-  }, [orders, recentStatusFilter]);
+      .slice(0, cap);
+  }, [recentOrdersStatusMatches, saleName]);
 
   const linePlotLeft = 64;
   const linePlotRight = 736;
@@ -1139,14 +1145,38 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </p>
               </div>
             </div>
-            <Button
-              tone="primary"
-              onClick={() => onNavigate('pos')}
-              className="w-full sm:w-auto shrink-0 whitespace-nowrap"
-            >
-              <Icon3D name="pos" size={20} /> {t.dashboard.newSalePosBtn}
-            </Button>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full sm:w-auto shrink-0">
+              {saleName && (
+                <Button
+                  tone="quiet"
+                  onClick={() => onNavigate('orders')}
+                  className="w-full sm:w-auto shrink-0 whitespace-nowrap"
+                >
+                  <Icon3D name="orders" size={18} />
+                  <span>
+                    {t.dashboard.viewOrdersBtn} ({formatCompactCount(orders.length)})
+                  </span>
+                </Button>
+              )}
+              <Button
+                tone="primary"
+                onClick={() => onNavigate('pos')}
+                className="w-full sm:w-auto shrink-0 whitespace-nowrap"
+              >
+                <Icon3D name="pos" size={20} /> {t.dashboard.newSalePosBtn}
+              </Button>
+            </div>
           </div>
+          {saleName && loadingSaleOrders && (
+            <div className="mt-3">
+              <DatabaseProgressBar
+                active
+                variant="banner"
+                label="កំពុងទាញរបាយការណ៍លក់ទាំងអស់របស់អ្នក.."
+                resetKey={`sale-dash-${saleName}-${orders.length}`}
+              />
+            </div>
+          )}
 
           <div className="mt-4 sm:mt-5 grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4 lg:gap-0 lg:divide-x lg:divide-border/50">
             <div className="rounded-control border border-border/60 bg-background/50 p-3 lg:rounded-none lg:border-0 lg:bg-transparent lg:p-0 lg:pr-5 flex flex-col sm:flex-row items-start gap-2 sm:gap-3">
@@ -2427,13 +2457,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <Icon3D name="orders" size={34} />
               <div className="min-w-0">
                 <h2 className="text-sm sm:text-base font-semibold text-foreground">
-                  {t.dashboard.recentOrdersTitle}
+                  {saleName ? `${t.orders.saleTitlePrefix} ${saleName}` : t.dashboard.recentOrdersTitle}
                 </h2>
                 <p className="text-xs text-muted leading-snug">
                   {t.dashboard.recentOrdersSubtitle} ·{' '}
                   <span className="tabular-nums font-medium text-foreground">
-                    {formatCompactCount(recentOrdersFiltered.length)} {t.dashboard.invoicesUnit}
+                    {formatCompactCount(recentOrdersStatusMatches.length)} {t.dashboard.invoicesUnit}
                   </span>
+                  {saleName && recentOrdersStatusMatches.length > recentOrdersFiltered.length && (
+                    <span className="text-muted tabular-nums">
+                      {' '}
+                      ({recentOrdersFiltered.length}/{recentOrdersStatusMatches.length})
+                    </span>
+                  )}
                 </p>
               </div>
             </div>

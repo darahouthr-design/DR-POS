@@ -444,6 +444,7 @@ export function App() {
     hasMoreStockLogs: false,
   });
   const [loadingMoreOrders, setLoadingMoreOrders] = useState(false);
+  const [loadingSaleOrders, setLoadingSaleOrders] = useState(false);
   const [loadingMoreStockLogs, setLoadingMoreStockLogs] = useState(false);
   const [licenseClockTick, setLicenseClockTick] = useState(0);
   const [todayDateKey, setTodayDateKey] = useState(() => todayLocalISO());
@@ -1413,7 +1414,15 @@ export function App() {
     if (!wsSubRef.current || loadingMoreOrders) return;
     setLoadingMoreOrders(true);
     try {
-      await wsSubRef.current.loadMoreOrders();
+      const roleNow = activeRoleRef.current;
+      const scope =
+        roleNow?.role === 'sale' && roleNow.saleName
+          ? {
+              operatorEmail: activeAdminEmailRef.current || '',
+              staffName: roleNow.saleName.trim(),
+            }
+          : undefined;
+      await wsSubRef.current.loadMoreOrders(scope);
     } finally {
       setLoadingMoreOrders(false);
     }
@@ -1918,6 +1927,7 @@ export function App() {
       unpaidOnly?: boolean;
       staffName?: string;
       limit?: number;
+      fetchAll?: boolean;
     }) => {
       if (!wsSubRef.current || session?.role === 'warehouse') return [];
       return wsSubRef.current.loadPeriodOrders({
@@ -1937,12 +1947,61 @@ export function App() {
     [handleLoadPeriodOrders]
   );
 
+  // Automatically hydrate ALL historical orders (all dates) for the logged-in Sale name
+  // and re-sync whenever the Sale switches Admin accounts.
+  const preloadedSaleOrdersScopeRef = useRef('');
+  useEffect(() => {
+    if (
+      !firebaseUser?.uid ||
+      !hasWorkspace ||
+      session?.role !== 'sale' ||
+      !session.saleName?.trim() ||
+      !effectiveAdminEmail ||
+      operationalSyncHalted
+    ) {
+      return;
+    }
+    const cleanSaleName = session.saleName.trim();
+    const saleScopeSig = `${firebaseUser.uid}|${effectiveAdminEmail}|${normalizeSaleKey(cleanSaleName)}`;
+    if (preloadedSaleOrdersScopeRef.current === saleScopeSig) return;
+    preloadedSaleOrdersScopeRef.current = saleScopeSig;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || !wsSubRef.current) return;
+      setLoadingSaleOrders(true);
+      void wsSubRef.current
+        .loadPeriodOrders({
+          operatorEmail: effectiveAdminEmail,
+          staffName: cleanSaleName,
+          fetchAll: true,
+          limit: 1000,
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setLoadingSaleOrders(false);
+          }
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    firebaseUser?.uid,
+    hasWorkspace,
+    session?.role,
+    session?.saleName,
+    effectiveAdminEmail,
+    operationalSyncHalted,
+  ]);
+
   const preloadedDueScopeRef = useRef('');
   useEffect(() => {
     if (
       !firebaseUser?.uid ||
       !hasWorkspace ||
       session?.role === 'warehouse' ||
+      session?.role === 'sale' ||
       (!pagination.hasMoreOrders && !operationalSyncHalted)
     ) {
       return;
@@ -1956,7 +2015,6 @@ export function App() {
         limit: 500,
         mongoOnly: true,
         operatorEmail: effectiveAdminEmail || session?.operatorEmail || '',
-        staffName: session?.role === 'sale' && session?.saleName ? session.saleName.trim() : undefined,
       });
     }, 3200);
     return () => window.clearTimeout(timer);
@@ -3892,6 +3950,7 @@ export function App() {
                 }
                 autoClearedActivityCount={isMasterAdmin ? autoClearedActivityCount : null}
                 readOnly={isExpired}
+                loadingSaleOrders={isSaleRole ? loadingSaleOrders : false}
                 onLoadDueOrders={handleLoadDueOrders}
                 onUpdateOrder={async (id, payload) => {
                   const targetOrder = visibleOrders.find((o) => o.id === id);
@@ -4015,6 +4074,7 @@ export function App() {
                 readOnly={isWarehouseRole || isExpired}
                 hasMoreOrders={pagination.hasMoreOrders}
                 loadingMoreOrders={loadingMoreOrders}
+                loadingSaleOrders={isSaleRole ? loadingSaleOrders : false}
                 onLoadMoreOrders={handleLoadMoreOrders}
                 onSearchOrdersServer={
                   isWarehouseRole

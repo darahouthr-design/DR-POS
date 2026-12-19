@@ -461,6 +461,7 @@ interface OrdersViewProps {
   readOnly?: boolean;
   hasMoreOrders?: boolean;
   loadingMoreOrders?: boolean;
+  loadingSaleOrders?: boolean;
   onLoadMoreOrders?: () => Promise<void>;
   onSearchOrdersServer?: (query: string) => Promise<void>;
   onLoadPeriodOrders?: (params: {
@@ -470,6 +471,7 @@ interface OrdersViewProps {
     unpaidOnly?: boolean;
     staffName?: string;
     limit?: number;
+    fetchAll?: boolean;
   }) => Promise<Order[]>;
   onZoomImage?: (url: string, title: string) => void;
   onUpdateOrder: (id: string, payload: Partial<Order>) => Promise<boolean>;
@@ -495,6 +497,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   readOnly = false,
   hasMoreOrders = false,
   loadingMoreOrders = false,
+  loadingSaleOrders = false,
   onLoadMoreOrders,
   onSearchOrdersServer,
   onLoadPeriodOrders,
@@ -638,10 +641,12 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     [orders, deferredFilters, hideWarehouse]
   );
 
-  // Hydrate full matching historical orders whenever date range or unpaid filter is selected
+  // Hydrate full matching historical orders whenever Sale views their report,
+  // or when date range / unpaid filter is selected.
   useEffect(() => {
     if (!onLoadPeriodOrders) return;
-    if (!dateFrom && !dateTo && paymentStatusFilter !== 'unpaid') return;
+    const isSaleFullSync = Boolean(lockedSaleName && !dateFrom && !dateTo && paymentStatusFilter === 'ALL');
+    if (!isSaleFullSync && !dateFrom && !dateTo && paymentStatusFilter !== 'unpaid') return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void onLoadPeriodOrders({
@@ -650,11 +655,12 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         paymentStatus: paymentStatusFilter !== 'ALL' ? paymentStatusFilter : '',
         unpaidOnly: paymentStatusFilter === 'unpaid',
         staffName: lockedSaleName || (staffFilter !== 'ALL' ? staffFilter : undefined),
+        fetchAll: isSaleFullSync || Boolean(lockedSaleName),
         limit: 1000,
       }).then(() => {
         if (cancelled) return;
       });
-    }, 220);
+    }, isSaleFullSync ? 120 : 220);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -1172,7 +1178,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       </Surface>
 
       <DatabaseProgressBar
-        active={loadingMoreOrders || searchingServer}
+        active={loadingMoreOrders || searchingServer || loadingSaleOrders}
         variant="banner"
         label={
           searchingServer
@@ -2984,6 +2990,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             if (
                               onLoadPeriodOrders &&
                               (hasMoreOrders ||
+                                Boolean(lockedSaleName) ||
                                 Boolean(dateFrom) ||
                                 Boolean(dateTo) ||
                                 paymentStatusFilter !== 'ALL')
@@ -2997,6 +3004,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                                 staffName:
                                   lockedSaleName ||
                                   (staffFilter !== 'ALL' ? staffFilter : undefined),
+                                fetchAll: Boolean(lockedSaleName),
                                 limit: 1000,
                               }).catch(() => [] as Order[]);
 

@@ -87,6 +87,18 @@ function parseIsoMs(raw: unknown): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+function cleanStaffNameDisplay(raw: unknown): string {
+  return String(raw || '')
+    .normalize('NFC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeStaffKey(raw: unknown): string {
+  return cleanStaffNameDisplay(raw).toLowerCase();
+}
+
 interface WorkspaceSettingsBundle {
   source: 'ws' | 'cfg' | 'mongo';
   ownerEmail: string;
@@ -658,7 +670,8 @@ async function mirrorOrdersToMongoNonBlocking(
                 $set: {
                   ownerUid,
                   ...ord,
-                  staffNameLower: String(ord.staffName || '').trim().toLowerCase(),
+                  staffName: cleanStaffNameDisplay(ord.staffName),
+                  staffNameLower: normalizeStaffKey(ord.staffName),
                   createdByEmail: normalizeEmail(ord.createdByEmail || ''),
                   operatorEmail: normalizeEmail(ord.operatorEmail || ord.createdByEmail || ''),
                   syncedAt: nowIso,
@@ -1580,7 +1593,7 @@ export async function runSupabaseCreateOrder(
     p_customer_address: customerAddressClean,
     p_store_name: storeNameClean,
     p_group_name: groupNameClean,
-    p_staff_name: String(payload.staffName || '').trim().slice(0, 120),
+    p_staff_name: cleanStaffNameDisplay(payload.staffName).slice(0, 120),
     p_default_warehouse: String(payload.defaultWarehouse || '').trim().slice(0, 120),
     p_payment_status: payload.paymentStatus === 'unpaid' ? 'unpaid' : 'paid',
     p_due_date: String(payload.dueDate || '').trim().slice(0, 32),
@@ -2174,59 +2187,95 @@ export async function runSupabaseQueryOrders(
   const datePrefix = String(payload.datePrefix || '').trim();
   const unpaidOnly = Boolean(payload.unpaidOnly);
   const paymentStatus = String(payload.paymentStatus || '').trim();
-  const staffName = String(payload.staffName || '').trim().toLowerCase();
+  const rawStaffLower = String(payload.staffName || '').trim().toLowerCase();
+  const staffName = normalizeStaffKey(payload.staffName);
   const search = String(payload.search || '').trim();
   const operatorEmail = scope.isWarehouse
     ? scope.forcedOperatorEmail
     : normalizeEmail(payload.operatorEmail || '');
 
-  let q = client.from('drpos_orders').select('*').eq('owner_uid', uid);
+  const buildBaseQuery = (includeExactStaff: boolean) => {
+    let q = client.from('drpos_orders').select('*').eq('owner_uid', uid);
 
-  if (cursorCreatedAt) {
-    q = q.lt('created_at', cursorCreatedAt);
-  }
-  if (unpaidOnly || paymentStatus === 'unpaid') {
-    q = q.eq('payment_status', 'unpaid');
-  } else if (paymentStatus === 'paid') {
-    q = q.eq('payment_status', 'paid');
-  }
-  if (staffName) {
-    q = q.eq('staff_name_lower', staffName);
-  }
-  if (dateFrom) {
-    q = q.gte('date', dateFrom);
-  }
-  if (dateTo) {
-    q = q.lte('date', dateTo);
-  }
-  if (!dateFrom && !dateTo && datePrefix) {
-    q = q.like('date', `${datePrefix}%`);
-  }
-  if (search) {
-    const safePattern = `%${search.replace(/[%_,()]/g, '')}%`;
-    q = q.or(
-      `order_number.ilike.${safePattern},customer_name.ilike.${safePattern},customer_phone.ilike.${safePattern},store_name.ilike.${safePattern},staff_name.ilike.${safePattern}`
-    );
-  }
+    if (cursorCreatedAt) {
+      q = q.lt('created_at', cursorCreatedAt);
+    }
+    if (unpaidOnly || paymentStatus === 'unpaid') {
+      q = q.eq('payment_status', 'unpaid');
+    } else if (paymentStatus === 'paid') {
+      q = q.eq('payment_status', 'paid');
+    }
+    if (includeExactStaff && staffName) {
+      q = q.eq('staff_name_lower', staffName);
+    }
+    if (dateFrom) {
+      q = q.gte('date', dateFrom);
+    }
+    if (dateTo) {
+      q = q.lte('date', dateTo);
+    }
+    if (!dateFrom && !dateTo && datePrefix) {
+      q = q.like('date', `${datePrefix}%`);
+    }
+    if (search) {
+      const safePattern = `%${search.replace(/[%_,()]/g, '')}%`;
+      q = q.or(
+        `order_number.ilike.${safePattern},customer_name.ilike.${safePattern},customer_phone.ilike.${safePattern},store_name.ilike.${safePattern},staff_name.ilike.${safePattern}`
+      );
+    }
+    return q;
+  };
 
   const fetchLimit = operatorEmail
     ? Math.min(2500, Math.max(limitNum * 3, 300))
     : limitNum + 1;
-  const { data, error } = await q.order('created_at', { ascending: false }).limit(fetchLimit);
+  let usedNormalizedFallback = false;
+  let { data, error } = await buildBaseQuery(Boolean(staffName))
+    .order('created_at', { ascending: false })
+    .limit(fetchLimit);
   if (error) {
     return { status: 500, body: { configured: true, ok: false, error: error.message } };
   }
 
   let rows = (data || []).map((r) => rowToOrder(r as Record<string, unknown>));
+
+  // Catch legacy rows whose staff_name_lower had extra spaces, zero-width chars, or NFD Khmer
+  if (
+    staffName &&
+    ((rawStaffLower && rawStaffLower !== staffName) || (!cursorCreatedAt && rows.length === 0))
+  ) {
+    const fallbackFetchLimit = Math.min(2500, Math.max(limitNum * 2, 1000));
+    const fbRes = await buildBaseQuery(false)
+      .order('created_at', { ascending: false })
+      .limit(fallbackFetchLimit);
+    if (!fbRes.error && Array.isArray(fbRes.data)) {
+      usedNormalizedFallback = true;
+      data = fbRes.data;
+      rows = fbRes.data
+        .map((r) => rowToOrder(r as Record<string, unknown>))
+        .filter((o) => normalizeStaffKey(o.staffName) === staffName);
+    }
+  }
+
   if (operatorEmail) {
     rows = rows.filter((o) =>
       matchesOperatorScope(o.operatorEmail, o.createdByEmail, operatorEmail, scope.masterEmail)
     );
   }
 
-  const hasMore = rows.length > limitNum;
+  const rawRowCount = (data || []).length;
+  const hitFetchCap = operatorEmail
+    ? rawRowCount >= (usedNormalizedFallback ? Math.min(2500, Math.max(limitNum * 2, 1000)) : fetchLimit)
+    : false;
+  const hasMore = rows.length > limitNum || hitFetchCap;
   const sliced = rows.slice(0, limitNum);
   const finalOrders = scope.isWarehouse ? sliced.map(zeroOutOrderPrices) : sliced;
+  const nextCursor =
+    finalOrders.length > 0
+      ? finalOrders[finalOrders.length - 1].createdAt
+      : data && data.length > 0
+      ? String((data[data.length - 1] as Record<string, unknown>).created_at || '')
+      : '';
 
   return {
     status: 200,
@@ -2235,7 +2284,7 @@ export async function runSupabaseQueryOrders(
       ok: true,
       orders: finalOrders,
       hasMore,
-      nextCursor: finalOrders.length > 0 ? finalOrders[finalOrders.length - 1].createdAt : '',
+      nextCursor,
     },
   };
 }
@@ -2799,8 +2848,8 @@ export async function runSupabaseBackfill(
           customer_address: String(o.customerAddress || ''),
           store_name: String(o.storeName || ''),
           group_name: String(o.groupName || ''),
-          staff_name: String(o.staffName || ''),
-          staff_name_lower: String(o.staffName || '').trim().toLowerCase(),
+          staff_name: cleanStaffNameDisplay(o.staffName),
+          staff_name_lower: normalizeStaffKey(o.staffName),
           warehouse: String(o.warehouse || ''),
           payment_status: o.paymentStatus === 'unpaid' ? 'unpaid' : 'paid',
           due_date: String(o.dueDate || ''),

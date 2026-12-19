@@ -527,7 +527,11 @@ function sanitizeOrderForMongo(
   if (!id) return null;
   const createdBy = String(raw.createdByEmail || '').trim().toLowerCase();
   const opEmail = String(raw.operatorEmail || createdBy).trim().toLowerCase();
-  const staffName = String(raw.staffName || '').trim();
+  const staffName = String(raw.staffName || '')
+    .normalize('NFC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 
   return {
     ownerUid,
@@ -1253,7 +1257,12 @@ export async function runMongoQueryOrders(
   const operatorEmail = scope.isWarehouse
     ? scope.forcedOperatorEmail
     : String(payload.operatorEmail || '').trim().toLowerCase();
-  const staffName = String(payload.staffName || '').trim().toLowerCase();
+  const staffName = String(payload.staffName || '')
+    .normalize('NFC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
   const paymentStatus =
     payload.paymentStatus === 'paid' || payload.paymentStatus === 'unpaid'
       ? payload.paymentStatus
@@ -1267,7 +1276,7 @@ export async function runMongoQueryOrders(
   const excludeIds = Array.isArray(payload.excludeIds)
     ? (payload.excludeIds as unknown[]).map((x) => String(x || '')).filter(Boolean).slice(0, 300)
     : [];
-  const hasBoundedQuery = Boolean(datePrefix || dateFrom || dateTo || unpaidOnly);
+  const hasBoundedQuery = Boolean(datePrefix || dateFrom || dateTo || unpaidOnly || staffName);
   const maxLimit = hasBoundedQuery ? 1000 : 200;
   const limitNum = Math.min(maxLimit, Math.max(10, Math.floor(Number(payload.limit) || 60)));
 
@@ -1285,7 +1294,16 @@ export async function runMongoQueryOrders(
     andClauses.push(buildOperatorMongoFilter(operatorEmail, scope.masterEmail));
   }
   if (staffName) {
-    andClauses.push({ staffNameLower: staffName });
+    const staffTokens = staffName.split(' ').filter(Boolean).map(escapeRegex);
+    const staffRegex =
+      staffTokens.length > 0 ? new RegExp(`^\\s*${staffTokens.join('\\s+')}\\s*$`, 'i') : null;
+    if (staffTokens.length > 1 && staffRegex) {
+      andClauses.push({
+        $or: [{ staffNameLower: staffName }, { staffName: staffRegex }],
+      });
+    } else {
+      andClauses.push({ staffNameLower: staffName });
+    }
   }
   if (paymentStatus) {
     andClauses.push({ paymentStatus });
@@ -1468,7 +1486,12 @@ export async function runMongoAnalytics(
   }
 
   const operatorEmail = String(payload.operatorEmail || '').trim().toLowerCase();
-  const staffName = String(payload.staffName || '').trim().toLowerCase();
+  const staffName = String(payload.staffName || '')
+    .normalize('NFC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
   const rawToday = String(payload.todayDate || '').trim().slice(0, 10);
   const todayDate = /^\d{4}-\d{2}-\d{2}$/.test(rawToday)
     ? rawToday
@@ -1497,7 +1520,16 @@ export async function runMongoAnalytics(
     baseClauses.push(buildOperatorMongoFilter(operatorEmail, scope.masterEmail));
   }
   if (staffName) {
-    baseClauses.push({ staffNameLower: staffName });
+    const staffTokens = staffName.split(' ').filter(Boolean).map(escapeRegex);
+    const staffRegex =
+      staffTokens.length > 0 ? new RegExp(`^\\s*${staffTokens.join('\\s+')}\\s*$`, 'i') : null;
+    if (staffTokens.length > 1 && staffRegex) {
+      baseClauses.push({
+        $or: [{ staffNameLower: staffName }, { staffName: staffRegex }],
+      });
+    } else {
+      baseClauses.push({ staffNameLower: staffName });
+    }
   }
   if (combinedExcludeIds.length > 0) {
     baseClauses.push({ id: { $nin: combinedExcludeIds } });

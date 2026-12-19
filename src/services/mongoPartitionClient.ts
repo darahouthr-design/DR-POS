@@ -1200,11 +1200,13 @@ export async function queryOrdersByPeriodFromMongo(params: {
   dateTo?: string;
   paymentStatus?: 'paid' | 'unpaid' | '';
   unpaidOnly?: boolean;
+  cursorCreatedAt?: string;
   limit?: number;
 }): Promise<{
   usedMongo: boolean;
   orders: Order[];
   hasMore: boolean;
+  nextCursor: string;
 }> {
   await flushAllPendingMongoOps();
   const data = await postMongoAction<{
@@ -1212,8 +1214,9 @@ export async function queryOrdersByPeriodFromMongo(params: {
     ok?: boolean;
     orders?: Order[];
     hasMore?: boolean;
+    nextCursor?: string;
   }>('orders', {
-    cursorCreatedAt: '',
+    cursorCreatedAt: params.cursorCreatedAt || '',
     excludeIds: [],
     limit: params.limit || 1000,
     operatorEmail: params.operatorEmail || '',
@@ -1226,7 +1229,7 @@ export async function queryOrdersByPeriodFromMongo(params: {
   });
 
   if (!data || !data.configured || !data.ok) {
-    return { usedMongo: false, orders: [], hasMore: false };
+    return { usedMongo: false, orders: [], hasMore: false, nextCursor: '' };
   }
 
   return {
@@ -1235,6 +1238,7 @@ export async function queryOrdersByPeriodFromMongo(params: {
       (o) => o?.id && !isLocallyDeleted(recentDeletedOrderExpiry, PENDING_ORDERS_DEL_KEY, o.id)
     ),
     hasMore: Boolean(data.hasMore),
+    nextCursor: String(data.nextCursor || ''),
   };
 }
 
