@@ -24,6 +24,7 @@ interface LauncherTileConfig {
   id: PageId;
   gradientClass: string;
   shadowClass: string;
+  wide?: boolean;
   renderArtwork: () => React.ReactNode;
 }
 
@@ -595,6 +596,70 @@ const ArtworkAbout3D: React.FC = () => (
   </svg>
 );
 
+/**
+ * Price Record — 3D Glossy Emerald-Gold Price Tag & Coin Illustration
+ */
+const ArtworkPriceRecord3D: React.FC = () => (
+  <svg viewBox="0 0 124 112" fill="none" className="w-full h-full" aria-hidden="true">
+    <defs>
+      <linearGradient id="sm-pr-tag-back" x1="20" y1="18" x2="98" y2="98" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#8a3b00" />
+        <stop offset="100%" stopColor="#592200" />
+      </linearGradient>
+      <linearGradient id="sm-pr-tag-face" x1="18" y1="16" x2="96" y2="92" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#fff3b8" />
+        <stop offset="55%" stopColor="#ffd35a" />
+        <stop offset="100%" stopColor="#f59a16" />
+      </linearGradient>
+      <linearGradient id="sm-pr-card" x1="56" y1="22" x2="108" y2="86" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#ffffff" />
+        <stop offset="100%" stopColor="#e8f3ff" />
+      </linearGradient>
+    </defs>
+
+    {/* Ground shadow */}
+    <ellipse cx="62" cy="100" rx="44" ry="6" fill="#732d00" fillOpacity="0.28" />
+
+    {/* Back White Mini Ledger Card */}
+    <g transform="rotate(9 78 54)">
+      <rect x="46" y="18" width="58" height="68" rx="11" fill="#b7cde3" />
+      <rect x="44" y="15" width="58" height="68" rx="11" fill="url(#sm-pr-card)" />
+      <rect x="54" y="30" width="28" height="4.5" rx="2.2" fill="#4f6f8f" fillOpacity="0.65" />
+      <rect x="54" y="42" width="38" height="4.5" rx="2.2" fill="#0f766e" fillOpacity="0.7" />
+      <rect x="54" y="54" width="32" height="4.5" rx="2.2" fill="#4f6f8f" fillOpacity="0.5" />
+      <rect x="54" y="66" width="22" height="4.5" rx="2.2" fill="#e59710" fillOpacity="0.85" />
+    </g>
+
+    {/* Foreground 3D Golden Price Tag */}
+    <g transform="rotate(-14 48 60)">
+      <path
+        d="M22 36C22 30.5 26.5 26 32 26H58L82 54L56 86H32C26.5 86 22 81.5 22 76V36Z"
+        fill="url(#sm-pr-tag-back)"
+        transform="translate(2, 4)"
+      />
+      <path
+        d="M22 36C22 30.5 26.5 26 32 26H58L82 54L56 86H32C26.5 86 22 81.5 22 76V36Z"
+        fill="url(#sm-pr-tag-face)"
+        stroke="#fff8db"
+        strokeWidth="1.6"
+      />
+      <circle cx="38" cy="44" r="6" fill="#c96b04" />
+      <circle cx="38" cy="44" r="3.4" fill="#fffdf2" />
+      <text
+        x="50"
+        y="69"
+        textAnchor="middle"
+        fill="#7c3600"
+        fontSize="26"
+        fontWeight="900"
+        fontFamily="sans-serif"
+      >
+        $
+      </text>
+    </g>
+  </svg>
+);
+
 const LAUNCHER_TILES: LauncherTileConfig[] = [
   {
     id: 'dashboard',
@@ -613,6 +678,13 @@ const LAUNCHER_TILES: LauncherTileConfig[] = [
     gradientClass: 'bg-gradient-to-br from-[#2be06f] via-[#0ac742] to-[#00a61c]',
     shadowClass: 'shadow-[0_12px_26px_-8px_rgba(0,166,28,0.4)]',
     renderArtwork: () => <ArtworkProducts3D />,
+  },
+  {
+    id: 'price-record',
+    gradientClass: 'bg-gradient-to-br from-[#ff9f43] via-[#f7781c] to-[#dc5308]',
+    shadowClass: 'shadow-[0_12px_26px_-8px_rgba(220,83,8,0.4)]',
+    wide: true,
+    renderArtwork: () => <ArtworkPriceRecord3D />,
   },
   {
     id: 'due-payments',
@@ -758,7 +830,11 @@ export const SaleMobileHome: React.FC<SaleMobileHomeProps> = ({
                   ease: [0.16, 1, 0.3, 1],
                 }}
                 whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
-                className={`group relative isolate overflow-hidden rounded-[26px] sm:rounded-[30px] aspect-[1/1.08] min-h-[162px] p-4 sm:p-5 text-left flex flex-col justify-between cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${tile.gradientClass} ${tile.shadowClass}`}
+                className={`group relative isolate overflow-hidden rounded-[26px] sm:rounded-[30px] p-4 sm:p-5 text-left flex cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
+                  tile.wide
+                    ? 'col-span-2 min-h-[112px] sm:min-h-[124px] flex-row items-center justify-between gap-4'
+                    : 'aspect-[1/1.08] min-h-[162px] flex-col justify-between'
+                } ${tile.gradientClass} ${tile.shadowClass}`}
               >
                 {/* Soft top-left luminous sheen — pure radial gradient (zero CSS blur filter overflow on iOS WebKit) */}
                 <span
@@ -767,12 +843,29 @@ export const SaleMobileHome: React.FC<SaleMobileHomeProps> = ({
                 />
 
                 {/* Top-Left Crisp White Card Label */}
-                <span className="relative z-10 block text-[17px] sm:text-[19px] font-bold text-white leading-snug tracking-tight [text-shadow:0_1px_2px_rgba(0,0,0,0.16)] truncate">
-                  {label}
-                </span>
+                <div className={tile.wide ? 'relative z-10 min-w-0 flex-1 pl-1' : 'relative z-10'}>
+                  <span
+                    className={`block font-bold text-white leading-snug tracking-tight [text-shadow:0_1px_2px_rgba(0,0,0,0.16)] truncate ${
+                      tile.wide ? 'text-[19px] sm:text-[21px]' : 'text-[17px] sm:text-[19px]'
+                    }`}
+                  >
+                    {label}
+                  </span>
+                  {tile.wide && (
+                    <span className="mt-0.5 block text-xs sm:text-[13px] font-medium text-white/90 leading-snug line-clamp-1">
+                      {t.priceRecord.subtitle}
+                    </span>
+                  )}
+                </div>
 
-                {/* Bottom-Right Large 3D Illustration */}
-                <div className="relative z-10 mt-auto self-end w-[72%] max-w-[126px] aspect-square -mr-1 -mb-1.5 transition-transform duration-200 ease-out group-hover:scale-105 group-active:scale-95">
+                {/* Large 3D Illustration */}
+                <div
+                  className={`relative z-10 aspect-square shrink-0 transition-transform duration-200 ease-out group-hover:scale-105 group-active:scale-95 ${
+                    tile.wide
+                      ? 'h-[88px] w-[96px] sm:h-[98px] sm:w-[108px] -mr-1'
+                      : 'mt-auto self-end w-[72%] max-w-[126px] -mr-1 -mb-1.5'
+                  }`}
+                >
                   {tile.renderArtwork()}
                 </div>
               </motion.button>

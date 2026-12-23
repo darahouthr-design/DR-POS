@@ -371,6 +371,7 @@ const SALE_ALLOWED_PAGES: PageId[] = [
   'pos',
   'orders',
   'products',
+  'price-record',
   'due-payments',
   'settings',
   'privacy-policy',
@@ -4400,25 +4401,27 @@ export function App() {
               />
             )}
 
-            {!isSaleRole && !isWarehouseRole && activePage === 'price-record' && (
+            {!isWarehouseRole && activePage === 'price-record' && (
               <PriceRecordView
                 records={visiblePriceRecords}
                 currency={currency}
-                readOnly={isExpired}
+                readOnly={isExpired || isSaleRole}
                 onZoomImage={(url, title) => setZoomState({ url, title })}
                 onSaveRecord={async (payload: {
                   id?: string;
                   productName: string;
                   imageUrl: string;
                   prices: PriceTier[];
-                }) =>
-                  runFsMutation(() =>
+                }) => {
+                  if (isSaleRole || isWarehouseRole || isExpired) return false;
+                  return runFsMutation(() =>
                     savePriceRecordFs(firebaseUser.uid, payload, activeAdminEmail)
-                  )
-                }
-                onDeleteRecord={async (id) =>
-                  runFsMutation(() => deletePriceRecordFs(firebaseUser.uid, id))
-                }
+                  );
+                }}
+                onDeleteRecord={async (id) => {
+                  if (isSaleRole || isWarehouseRole || isExpired) return false;
+                  return runFsMutation(() => deletePriceRecordFs(firebaseUser.uid, id));
+                }}
               />
             )}
 
@@ -5014,7 +5017,7 @@ export function App() {
               isWarehouseRole
                 ? 'grid-cols-6 max-w-2xl mx-auto'
                 : isSaleRole
-                ? 'grid-cols-8 max-w-3xl mx-auto'
+                ? 'grid-cols-9 max-w-4xl mx-auto'
                 : 'grid-cols-5'
             } items-stretch h-12 sm:h-14 px-0.5 sm:px-1`}
           >

@@ -11,6 +11,12 @@ import {
   Clock3,
   Wifi,
   WifiOff,
+  Search,
+  LayoutGrid,
+  List,
+  Copy,
+  Check,
+  Pencil,
 } from 'lucide-react';
 import { Icon3D } from './Icon3D';
 import { Button, Field, ProductImage, Surface, inputClass } from './ui';
@@ -1279,8 +1285,26 @@ export const StaffInfoView: React.FC<{
 };
 
 /* =========================================================
-   9. PRICE RECORD VIEW (MULTI-PRICE TIERS + CLOUDINARY)
+   9. PRICE RECORD VIEW (STANDARD MULTI-TIER PRICE LEDGER)
    ========================================================= */
+type PriceSortMode = 'newest' | 'name' | 'lowest';
+type PriceViewMode = 'grid' | 'table';
+
+function formatPriceUpdatedDate(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '—';
+  const match = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : s.slice(0, 10);
+}
+
+function getLowestTierAmount(rec: PriceRecordItem): number {
+  const valid = (rec.prices || [])
+    .map((p) => Number(p.amount) || 0)
+    .filter((n) => n > 0);
+  if (valid.length === 0) return Number.MAX_SAFE_INTEGER;
+  return Math.min(...valid);
+}
+
 export const PriceRecordView: React.FC<{
   records: PriceRecordItem[];
   currency: CurrencyCode;
@@ -1305,21 +1329,38 @@ export const PriceRecordView: React.FC<{
   ]);
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [formError, setFormError] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortMode, setSortMode] = useState<PriceSortMode>('newest');
+  const [viewMode, setViewMode] = useState<PriceViewMode>('grid');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<PriceRecordItem | null>(null);
 
   const currencyMeta = getCurrencyMeta(currency);
   const prevCurrencyRef = useRef<CurrencyCode>(currency);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!formOpen) return;
+    return () => {
+      if (copyTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!formOpen && !deleteTarget) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setFormOpen(false);
+        if (deleteTarget && !deleting) setDeleteTarget(null);
+        else if (formOpen && !saving) setFormOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [formOpen]);
+  }, [formOpen, deleteTarget, deleting, saving]);
 
   useEffect(() => {
     const prevCurrency = prevCurrencyRef.current;
@@ -1333,10 +1374,34 @@ export const PriceRecordView: React.FC<{
     );
   }, [currency]);
 
+  const filteredRecords = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = q
+      ? records.filter((rec) => {
+          if (String(rec.productName || '').toLowerCase().includes(q)) return true;
+          return (rec.prices || []).some((pt) =>
+            String(pt.label || '').toLowerCase().includes(q)
+          );
+        })
+      : records;
+
+    return [...list].sort((a, b) => {
+      if (sortMode === 'name') {
+        return String(a.productName || '').localeCompare(String(b.productName || ''));
+      }
+      if (sortMode === 'lowest') {
+        const diff = getLowestTierAmount(a) - getLowestTierAmount(b);
+        if (diff !== 0) return diff;
+      }
+      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+    });
+  }, [records, searchQuery, sortMode]);
+
   const resetForm = () => {
     setEditingId(null);
     setProductName('');
     setImageUrl('');
+    setFormError('');
     setPrices([
       { id: 'tier-1', label: t.priceRecord.tierRetailDefault, amount: 0 },
       { id: 'tier-2', label: t.priceRecord.tierWholesaleDefault, amount: 0 },
@@ -1349,7 +1414,25 @@ export const PriceRecordView: React.FC<{
     setFormOpen(true);
   };
 
+  const openEditModal = (rec: PriceRecordItem) => {
+    setEditingId(rec.id);
+    setProductName(rec.productName);
+    setImageUrl(rec.imageUrl);
+    setFormError('');
+    setPrices(
+      rec.prices && rec.prices.length > 0
+        ? rec.prices.map((p) => ({
+            ...p,
+            amount: usdToInputAmount(p.amount, currency),
+          }))
+        : [{ id: `tier-${Date.now()}`, label: t.priceRecord.tierRetailDefault, amount: 0 }]
+    );
+    setFeedback('');
+    setFormOpen(true);
+  };
+
   const closeFormModal = () => {
+    if (saving) return;
     setFormOpen(false);
     resetForm();
   };
@@ -1358,26 +1441,70 @@ export const PriceRecordView: React.FC<{
     const file = e.target.files?.[0];
     if (!file) return;
     setUploading(true);
+    setFormError('');
     try {
       const url = await uploadImageToCloudinary(file);
       setImageUrl(url);
+    } catch {
+      setFormError(t.products.uploadFailed);
     } finally {
       setUploading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleCopyPrices = async (rec: PriceRecordItem) => {
+    const lines = [
+      rec.productName,
+      ...(rec.prices || []).map((pt) => `• ${pt.label}: ${formatMoney(pt.amount, currency)}`),
+    ];
+    const text = lines.join('\n');
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      }
+      setCopiedId(rec.id);
+      if (copyTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedId((prev) => (prev === rec.id ? null : prev));
+      }, 1600);
+    } catch {
+      // Ignore clipboard denials gracefully
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    try {
+      const ok = await onDeleteRecord(deleteTarget.id);
+      if (ok) setDeleteTarget(null);
+    } finally {
+      setDeleting(false);
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!productName.trim()) return;
+    if (!productName.trim()) {
+      setFormError(t.priceRecord.placeholderProductName);
+      return;
+    }
+    setFormError('');
     setSaving(true);
+    const cleanedPrices = prices
+      .map((p, idx) => ({
+        ...p,
+        label: p.label.trim() || `${t.priceRecord.tierDefaultPrefix} ${idx + 1}`,
+        amount: inputAmountToUsd(Math.max(0, Number(p.amount) || 0), currency),
+      }));
     const ok = await onSaveRecord({
       id: editingId || undefined,
       productName: productName.trim(),
       imageUrl,
-      prices: prices.map((p) => ({
-        ...p,
-        amount: inputAmountToUsd(Math.max(0, Number(p.amount) || 0), currency),
-      })),
+      prices: cleanedPrices,
     });
     setSaving(false);
     if (ok) {
@@ -1387,18 +1514,33 @@ export const PriceRecordView: React.FC<{
     }
   };
 
+  const hasSearch = Boolean(searchQuery.trim());
+
   return (
-    <div className="space-y-4 sm:space-y-6">
-      {/* Header Bar with Trigger Button */}
-      <Surface className="p-4 sm:p-6 space-y-4">
+    <div className="space-y-4 sm:space-y-5">
+      {/* Header & Integrated Toolbar */}
+      <Surface className="p-4 sm:p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <Icon3D name="price-record" size={36} />
+            <Icon3D name="price-record" size={38} className="shrink-0" />
             <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-semibold text-foreground">
-                {t.priceRecord.title}
-              </h2>
-              <p className="text-xs text-muted leading-snug">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="text-base sm:text-lg font-semibold tracking-tight text-foreground">
+                  {t.priceRecord.title}
+                </h2>
+                <span className="text-xs text-muted tabular-nums">
+                  · {filteredRecords.length} {t.priceRecord.itemsCountSuffix}
+                </span>
+                {readOnly && (
+                  <>
+                    <span className="text-xs text-muted" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-xs text-muted">{t.priceRecord.readOnlyNote}</span>
+                  </>
+                )}
+              </div>
+              <p className="text-xs sm:text-[13px] text-muted leading-snug mt-0.5">
                 {t.priceRecord.subtitle}
               </p>
             </div>
@@ -1414,6 +1556,80 @@ export const PriceRecordView: React.FC<{
               <span>{t.priceRecord.addNewBtn}</span>
             </Button>
           )}
+        </div>
+
+        {/* Search, Sort & View Mode Toolbar */}
+        <div className="flex flex-col md:flex-row md:items-center gap-2.5 border-t border-border/60 pt-3.5">
+          <div className="relative flex-1 min-w-0">
+            <Search
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t.priceRecord.searchPlaceholder}
+              aria-label={t.priceRecord.searchPlaceholder}
+              className={`${inputClass} pl-9 pr-9 min-h-10 text-sm`}
+            />
+            {hasSearch && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label={t.priceRecord.clearSearch}
+                className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex h-7 w-7 items-center justify-center rounded-md text-muted hover:text-foreground hover:bg-background cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <select
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as PriceSortMode)}
+              aria-label={t.priceRecord.sortNewest}
+              className={`${inputClass} min-h-10 w-auto flex-1 md:flex-none md:min-w-[148px] py-1.5 text-xs sm:text-sm cursor-pointer`}
+            >
+              <option value="newest">{t.priceRecord.sortNewest}</option>
+              <option value="name">{t.priceRecord.sortName}</option>
+              <option value="lowest">{t.priceRecord.sortLowest}</option>
+            </select>
+
+            <div
+              role="group"
+              aria-label={t.priceRecord.title}
+              className="inline-flex items-center gap-1 rounded-lg bg-background p-1 shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => setViewMode('grid')}
+                aria-pressed={viewMode === 'grid'}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  viewMode === 'grid'
+                    ? 'bg-surface text-foreground shadow-sm'
+                    : 'text-muted hover:text-foreground'
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">{t.priceRecord.viewGrid}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('table')}
+                aria-pressed={viewMode === 'table'}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  viewMode === 'table'
+                    ? 'bg-surface text-foreground shadow-sm'
+                    : 'text-muted hover:text-foreground'
+                }`}
+              >
+                <List className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">{t.priceRecord.viewList}</span>
+              </button>
+            </div>
+          </div>
         </div>
 
         {feedback && (
@@ -1437,77 +1653,244 @@ export const PriceRecordView: React.FC<{
         )}
       </Surface>
 
-      {/* Saved Price Records */}
+      {/* Content Area: Empty / No Search Match / Grid / Table */}
       {records.length === 0 ? (
-        <Surface className="p-8 text-center space-y-3">
-          <p className="text-sm text-muted">{t.priceRecord.emptyList}</p>
+        <Surface className="px-6 py-12 text-center space-y-3">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-background">
+            <Icon3D name="price-record" size={32} />
+          </div>
+          <div className="space-y-1 max-w-sm mx-auto">
+            <p className="text-sm font-medium text-foreground">{t.priceRecord.emptyList}</p>
+            {readOnly && (
+              <p className="text-xs text-muted">{t.priceRecord.emptyReadOnlyHint}</p>
+            )}
+          </div>
           {!readOnly && (
-            <Button tone="primary" onClick={openAddModal} className="whitespace-nowrap">
+            <Button tone="primary" onClick={openAddModal} className="mt-1 whitespace-nowrap">
               <Plus className="h-4 w-4 shrink-0" />
               <span>{t.priceRecord.addNewBtn}</span>
             </Button>
           )}
         </Surface>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
-          {records.map((rec) => (
-            <Surface key={rec.id} className="p-4 space-y-3 flex flex-col justify-between">
-              <div className="space-y-3">
-                <ProductImage
-                  src={rec.imageUrl}
-                  alt={rec.productName}
-                  className="h-36 w-full"
-                  onZoom={onZoomImage}
-                />
-                <h3 className="font-semibold text-sm text-foreground">{rec.productName}</h3>
-                <div className="divide-y divide-border/40 border-t border-border/40">
-                  {rec.prices.map((pt) => (
-                    <div key={pt.id} className="py-1.5 flex justify-between text-xs">
-                      <span className="text-muted">{pt.label}</span>
-                      <strong className="text-primary tabular-nums">
-                        {formatMoney(pt.amount, currency)}
-                      </strong>
-                    </div>
-                  ))}
+      ) : filteredRecords.length === 0 ? (
+        <Surface className="px-6 py-10 text-center space-y-3">
+          <p className="text-sm text-muted">{t.priceRecord.noMatches}</p>
+          <Button
+            tone="quiet"
+            onClick={() => setSearchQuery('')}
+            className="min-h-10 px-4 text-xs whitespace-nowrap"
+          >
+            <X className="h-3.5 w-3.5 shrink-0" />
+            <span>{t.priceRecord.clearSearch}</span>
+          </Button>
+        </Surface>
+      ) : viewMode === 'grid' ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5 sm:gap-4">
+          {filteredRecords.map((rec) => {
+            const isCopied = copiedId === rec.id;
+            const tierList = rec.prices || [];
+            return (
+              <Surface
+                key={rec.id}
+                className="flex flex-col overflow-hidden transition-shadow duration-150 hover:shadow-md"
+              >
+                <div className="p-3.5 pb-0">
+                  <ProductImage
+                    src={rec.imageUrl}
+                    alt={rec.productName}
+                    className="aspect-[4/3] w-full"
+                    onZoom={onZoomImage}
+                  />
                 </div>
-              </div>
 
-              {!readOnly && (
-                <div className="grid grid-cols-2 sm:flex sm:justify-end gap-2 border-t border-border/40 pt-3">
-                  <Button
-                    tone="quiet"
-                    onClick={() => {
-                      setEditingId(rec.id);
-                      setProductName(rec.productName);
-                      setImageUrl(rec.imageUrl);
-                      setPrices(
-                        rec.prices.map((p) => ({
-                          ...p,
-                          amount: usdToInputAmount(p.amount, currency),
-                        }))
-                      );
-                      setFeedback('');
-                      setFormOpen(true);
-                    }}
-                    className="min-h-11 sm:min-h-9 px-3 text-xs"
-                  >
-                    <Icon3D name="edit" size={16} /> {t.common.edit}
-                  </Button>
-                  <Button
-                    tone="danger"
-                    onClick={() => onDeleteRecord(rec.id)}
-                    className="min-h-11 sm:min-h-9 px-3 text-xs"
-                  >
-                    <Icon3D name="trash" size={16} /> {t.common.delete}
-                  </Button>
+                <div className="flex flex-1 flex-col p-3.5 gap-3">
+                  <div className="space-y-1 min-w-0">
+                    <h3 className="font-semibold text-[15px] leading-snug text-foreground line-clamp-2">
+                      {rec.productName}
+                    </h3>
+                    <div className="flex items-center gap-1.5 text-xs text-muted tabular-nums">
+                      <span>
+                        {tierList.length} {t.priceRecord.tiersCountSuffix}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{formatPriceUpdatedDate(rec.updatedAt)}</span>
+                    </div>
+                  </div>
+
+                  {/* Clean Hairline Price Ledger (Tabular Numerals, Zero Pills) */}
+                  <div className="flex-1 divide-y divide-border/50 border-t border-b border-border/50">
+                    {tierList.map((pt) => (
+                      <div
+                        key={pt.id}
+                        className="flex items-baseline justify-between gap-2 py-2 text-[13px]"
+                      >
+                        <span className="text-muted truncate min-w-0">{pt.label}</span>
+                        <strong className="font-semibold text-foreground tabular-nums shrink-0">
+                          {formatMoney(pt.amount, currency)}
+                        </strong>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Actions Row */}
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <Button
+                      tone="quiet"
+                      onClick={() => void handleCopyPrices(rec)}
+                      className="flex-1 min-h-10 px-3 text-xs whitespace-nowrap"
+                    >
+                      {isCopied ? (
+                        <Check className="h-3.5 w-3.5 text-primary shrink-0" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>{isCopied ? t.priceRecord.copied : t.priceRecord.copyPrices}</span>
+                    </Button>
+
+                    {!readOnly && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(rec)}
+                          aria-label={t.common.edit}
+                          title={t.common.edit}
+                          className="inline-flex h-10 w-10 items-center justify-center rounded-control border border-border bg-surface text-foreground hover:bg-background transition-colors cursor-pointer shrink-0"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(rec)}
+                          aria-label={t.common.delete}
+                          title={t.common.delete}
+                          className="inline-flex h-10 w-10 items-center justify-center rounded-control border border-danger/30 bg-surface text-danger hover:bg-danger/10 transition-colors cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
-              )}
-            </Surface>
-          ))}
+              </Surface>
+            );
+          })}
         </div>
+      ) : (
+        <Surface className="overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left">
+              <thead>
+                <tr className="border-b border-border/70 bg-background/60 text-xs font-medium text-muted">
+                  <th className="py-3 pl-4 pr-3 whitespace-nowrap">{t.priceRecord.colProduct}</th>
+                  <th className="py-3 px-3 whitespace-nowrap">{t.priceRecord.colPrices}</th>
+                  <th className="py-3 px-3 whitespace-nowrap hidden sm:table-cell">
+                    {t.priceRecord.colUpdated}
+                  </th>
+                  <th className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
+                    {t.priceRecord.colActions}
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/50 text-sm">
+                {filteredRecords.map((rec) => {
+                  const isCopied = copiedId === rec.id;
+                  return (
+                    <tr
+                      key={rec.id}
+                      className="align-middle transition-colors hover:bg-background/50"
+                    >
+                      <td className="py-3 pl-4 pr-3">
+                        <div className="flex items-center gap-3 min-w-[160px] max-w-[280px]">
+                          <ProductImage
+                            src={rec.imageUrl}
+                            alt={rec.productName}
+                            className="h-11 w-11 shrink-0"
+                            onZoom={onZoomImage}
+                          />
+                          <div className="min-w-0">
+                            <p className="font-semibold text-foreground text-[13px] sm:text-sm line-clamp-2 leading-snug">
+                              {rec.productName}
+                            </p>
+                            <p className="text-[11px] text-muted tabular-nums sm:hidden mt-0.5">
+                              {formatPriceUpdatedDate(rec.updatedAt)}
+                            </p>
+                          </div>
+                        </div>
+                      </td>
+
+                      <td className="py-3 px-3 min-w-[210px]">
+                        <div className="space-y-1">
+                          {(rec.prices || []).map((pt) => (
+                            <div
+                              key={pt.id}
+                              className="flex items-baseline justify-between gap-4 text-xs sm:text-[13px]"
+                            >
+                              <span className="text-muted truncate">{pt.label}</span>
+                              <span className="font-semibold text-foreground tabular-nums shrink-0">
+                                {formatMoney(pt.amount, currency)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </td>
+
+                      <td className="py-3 px-3 text-xs text-muted tabular-nums whitespace-nowrap hidden sm:table-cell">
+                        {formatPriceUpdatedDate(rec.updatedAt)}
+                      </td>
+
+                      <td className="py-3 pl-3 pr-4">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyPrices(rec)}
+                            aria-label={isCopied ? t.priceRecord.copied : t.priceRecord.copyPrices}
+                            title={isCopied ? t.priceRecord.copied : t.priceRecord.copyPrices}
+                            className="inline-flex h-9 items-center gap-1.5 rounded-control border border-border bg-surface px-2.5 text-xs font-medium text-foreground hover:bg-background transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            {isCopied ? (
+                              <Check className="h-3.5 w-3.5 text-primary shrink-0" />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5 shrink-0" />
+                            )}
+                            <span className="hidden md:inline">
+                              {isCopied ? t.priceRecord.copied : t.priceRecord.copyPrices}
+                            </span>
+                          </button>
+
+                          {!readOnly && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(rec)}
+                                aria-label={t.common.edit}
+                                title={t.common.edit}
+                                className="inline-flex h-9 w-9 items-center justify-center rounded-control border border-border bg-surface text-foreground hover:bg-background transition-colors cursor-pointer shrink-0"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteTarget(rec)}
+                                aria-label={t.common.delete}
+                                title={t.common.delete}
+                                className="inline-flex h-9 w-9 items-center justify-center rounded-control border border-danger/30 bg-surface text-danger hover:bg-danger/10 transition-colors cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </Surface>
       )}
 
-      {/* Animated Pop-Up Modal for Add / Edit Price Record Form Cart */}
+      {/* Animated Pop-Up Modal for Add / Edit Price Record */}
       <AnimatePresence>
         {!readOnly && formOpen && (
           <motion.div
@@ -1518,16 +1901,16 @@ export const PriceRecordView: React.FC<{
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.18, ease: 'easeOut' }}
+            transition={{ duration: 0.16, ease: 'easeOut' }}
             onClick={closeFormModal}
             className="fixed inset-0 z-40 flex items-end sm:items-center justify-center bg-foreground/60 backdrop-blur-[2px] p-0 sm:p-4"
           >
             <motion.div
               key="price-record-card"
-              initial={{ opacity: 0, y: 28, scale: 0.95 }}
+              initial={{ opacity: 0, y: 24, scale: 0.96 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 20, scale: 0.96 }}
-              transition={{ type: 'spring', stiffness: 380, damping: 28, mass: 0.8 }}
+              exit={{ opacity: 0, y: 18, scale: 0.97 }}
+              transition={{ type: 'spring', stiffness: 400, damping: 30, mass: 0.8 }}
               onClick={(e) => e.stopPropagation()}
               className="w-full max-w-2xl"
             >
@@ -1538,7 +1921,7 @@ export const PriceRecordView: React.FC<{
 
                 <div className="flex items-center justify-between gap-3 border-b border-border/60 px-4 sm:px-6 py-3.5 sm:py-4 shrink-0">
                   <div className="flex items-center gap-3 min-w-0">
-                    <Icon3D name="price-record" size={36} />
+                    <Icon3D name="price-record" size={34} className="shrink-0" />
                     <div className="min-w-0">
                       <h2 className="text-sm sm:text-base font-semibold text-foreground truncate">
                         {editingId ? t.priceRecord.editTitle : t.priceRecord.addNewBtn}
@@ -1553,7 +1936,7 @@ export const PriceRecordView: React.FC<{
                     type="button"
                     onClick={closeFormModal}
                     aria-label={t.common.close}
-                    className="inline-flex min-h-10 min-w-10 items-center justify-center rounded-control border border-border/70 bg-background text-muted hover:text-foreground hover:bg-background/80 transition-colors cursor-pointer shrink-0"
+                    className="inline-flex h-10 w-10 items-center justify-center rounded-control border border-border/70 bg-background text-muted hover:text-foreground hover:bg-background/80 transition-colors cursor-pointer shrink-0"
                   >
                     <X className="h-4 w-4" />
                   </button>
@@ -1561,16 +1944,28 @@ export const PriceRecordView: React.FC<{
 
                 <form
                   onSubmit={handleSubmit}
-                  className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 sm:py-5 space-y-4 pb-safe"
+                  className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 sm:py-5 space-y-5 pb-safe"
                 >
+                  {formError && (
+                    <div
+                      role="alert"
+                      className="rounded-control border border-danger/40 bg-danger/10 px-3.5 py-2.5 text-xs font-medium text-danger"
+                    >
+                      {formError}
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <Field label={t.priceRecord.fieldProductName}>
+                    <Field label={t.priceRecord.fieldProductName} required>
                       <input
                         type="text"
                         required
                         autoFocus
                         value={productName}
-                        onChange={(e) => setProductName(e.target.value)}
+                        onChange={(e) => {
+                          setProductName(e.target.value);
+                          if (formError) setFormError('');
+                        }}
                         placeholder={t.priceRecord.placeholderProductName}
                         className={inputClass}
                       />
@@ -1579,66 +1974,96 @@ export const PriceRecordView: React.FC<{
                     <Field label={t.priceRecord.fieldUploadPhoto}>
                       <div className="flex items-center gap-2">
                         <label className="inline-flex min-h-11 flex-1 cursor-pointer items-center justify-center gap-2 rounded-control border border-dashed border-primary/50 bg-background px-3 py-2 text-xs font-medium hover:bg-primary/5 transition-colors">
-                          <Upload className="h-4 w-4 text-primary shrink-0" />
+                          {uploading ? (
+                            <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />
+                          ) : (
+                            <Upload className="h-4 w-4 text-primary shrink-0" />
+                          )}
                           <span className="truncate">
                             {uploading ? t.priceRecord.uploadingUrl : t.priceRecord.uploadPhotoBtn}
                           </span>
-                          <input type="file" accept="image/*" onChange={handleUpload} className="hidden" />
+                          <input
+                            type="file"
+                            accept="image/*"
+                            disabled={uploading}
+                            onChange={handleUpload}
+                            className="hidden"
+                          />
                         </label>
                         {imageUrl && (
-                          <ProductImage
-                            src={imageUrl}
-                            alt={productName || 'Preview'}
-                            className="h-11 w-11 shrink-0"
-                            onZoom={onZoomImage}
-                          />
+                          <div className="relative shrink-0">
+                            <ProductImage
+                              src={imageUrl}
+                              alt={productName || 'Preview'}
+                              className="h-11 w-11"
+                              onZoom={onZoomImage}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setImageUrl('')}
+                              aria-label={t.priceRecord.removePhoto}
+                              title={t.priceRecord.removePhoto}
+                              className="absolute -top-1.5 -right-1.5 inline-flex h-5 w-5 items-center justify-center rounded-full bg-foreground text-surface shadow cursor-pointer"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </div>
                         )}
                       </div>
                     </Field>
                   </div>
 
-                  <div className="space-y-2.5 border-t border-border/50 pt-4">
+                  <div className="space-y-3 border-t border-border/60 pt-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-sm font-semibold">{t.priceRecord.tiersLabel}</span>
+                      <span className="text-sm font-semibold text-foreground">
+                        {t.priceRecord.tiersLabel}
+                      </span>
                       <Button
                         tone="quiet"
                         onClick={() =>
                           setPrices((prev) => [
                             ...prev,
                             {
-                              id: `tier-${Date.now()}`,
+                              id: `tier-${Date.now()}-${prev.length}`,
                               label: `${t.priceRecord.tierDefaultPrefix} ${prev.length + 1}`,
                               amount: 0,
                             },
                           ])
                         }
-                        className="min-h-11 sm:min-h-9 px-3 text-xs whitespace-nowrap"
+                        className="min-h-10 sm:min-h-9 px-3 text-xs whitespace-nowrap"
                       >
-                        <Plus className="h-4 w-4 shrink-0" />
+                        <Plus className="h-3.5 w-3.5 shrink-0" />
                         <span>{t.priceRecord.addTierBtn}</span>
                       </Button>
                     </div>
 
-                    <div className="space-y-2.5">
+                    <div className="divide-y divide-border/50 border-t border-b border-border/50">
                       {prices.map((tier, idx) => (
                         <div
                           key={tier.id}
-                          className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-control border border-border/50 p-2 sm:border-0 sm:p-0"
+                          className="flex flex-col sm:flex-row sm:items-center gap-2 py-2.5"
                         >
-                          <input
-                            type="text"
-                            value={tier.label}
-                            onChange={(e) =>
-                              setPrices((prev) =>
-                                prev.map((p, i) => (i === idx ? { ...p, label: e.target.value } : p))
-                              )
-                            }
-                            placeholder={t.priceRecord.placeholderTierName}
-                            className={`${inputClass} flex-1 min-w-0`}
-                          />
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-1 min-w-0">
+                            <span className="w-6 text-center text-xs font-medium text-muted tabular-nums shrink-0">
+                              {String(idx + 1).padStart(2, '0')}
+                            </span>
+                            <input
+                              type="text"
+                              value={tier.label}
+                              onChange={(e) =>
+                                setPrices((prev) =>
+                                  prev.map((p, i) =>
+                                    i === idx ? { ...p, label: e.target.value } : p
+                                  )
+                                )
+                              }
+                              placeholder={t.priceRecord.placeholderTierName}
+                              className={`${inputClass} flex-1 min-w-0`}
+                            />
+                          </div>
+                          <div className="flex items-center gap-2 pl-8 sm:pl-0">
                             <div className="relative flex-1 sm:w-40">
-                              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-muted">
+                              <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-muted">
                                 {currencyMeta.symbol}
                               </span>
                               <input
@@ -1654,18 +2079,18 @@ export const PriceRecordView: React.FC<{
                                   )
                                 }
                                 placeholder={`${t.priceRecord.placeholderTierPrice} (${currencyMeta.inputLabel})`}
-                                className={`${inputClass} w-full pl-8 tabular-nums`}
+                                className={`${inputClass} w-full pl-8 text-right tabular-nums`}
                               />
                             </div>
                             {prices.length > 1 && (
-                              <Button
-                                tone="danger"
+                              <button
+                                type="button"
                                 onClick={() => setPrices((prev) => prev.filter((_, i) => i !== idx))}
-                                className="min-h-11 px-3 shrink-0"
                                 aria-label={t.common.delete}
+                                className="inline-flex h-11 w-11 items-center justify-center rounded-control border border-danger/30 bg-surface text-danger hover:bg-danger/10 transition-colors cursor-pointer shrink-0"
                               >
                                 <Trash2 className="h-4 w-4" />
-                              </Button>
+                              </button>
                             )}
                           </div>
                         </div>
@@ -1673,10 +2098,11 @@ export const PriceRecordView: React.FC<{
                     </div>
                   </div>
 
-                  <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5 border-t border-border/50 pt-4">
+                  <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5 pt-1">
                     <Button
                       tone="quiet"
                       onClick={closeFormModal}
+                      disabled={saving}
                       className="w-full sm:w-auto whitespace-nowrap"
                     >
                       {t.common.cancel}
@@ -1687,11 +2113,77 @@ export const PriceRecordView: React.FC<{
                       disabled={saving || uploading}
                       className="w-full sm:w-auto whitespace-nowrap"
                     >
-                      <Icon3D name="check" size={20} />
-                      <span>{t.priceRecord.saveRecordBtn}</span>
+                      {saving ? (
+                        <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                      ) : (
+                        <Check className="h-4 w-4 shrink-0" />
+                      )}
+                      <span>{saving ? t.common.saving : t.priceRecord.saveRecordBtn}</span>
                     </Button>
                   </div>
                 </form>
+              </Surface>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Delete Confirmation Modal */}
+      <AnimatePresence>
+        {!readOnly && deleteTarget && (
+          <motion.div
+            key="price-delete-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t.priceRecord.confirmDeleteTitle}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.14 }}
+            onClick={() => !deleting && setDeleteTarget(null)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/60 backdrop-blur-[2px] p-4"
+          >
+            <motion.div
+              key="price-delete-card"
+              initial={{ opacity: 0, scale: 0.95, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md"
+            >
+              <Surface className="p-5 sm:p-6 space-y-4 shadow-float">
+                <div className="space-y-1.5">
+                  <h3 className="text-base font-semibold text-foreground">
+                    {t.priceRecord.confirmDeleteTitle}
+                  </h3>
+                  <p className="text-sm text-muted leading-relaxed">
+                    {t.priceRecord.confirmDeleteDesc.replace('{name}', deleteTarget.productName)}
+                  </p>
+                </div>
+                <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                  <Button
+                    tone="quiet"
+                    disabled={deleting}
+                    onClick={() => setDeleteTarget(null)}
+                    className="w-full sm:w-auto whitespace-nowrap"
+                  >
+                    {t.common.cancel}
+                  </Button>
+                  <Button
+                    tone="danger"
+                    disabled={deleting}
+                    onClick={() => void handleConfirmDelete()}
+                    className="w-full sm:w-auto whitespace-nowrap"
+                  >
+                    {deleting ? (
+                      <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                    ) : (
+                      <Trash2 className="h-4 w-4 shrink-0" />
+                    )}
+                    <span>{t.common.delete}</span>
+                  </Button>
+                </div>
               </Surface>
             </motion.div>
           </motion.div>

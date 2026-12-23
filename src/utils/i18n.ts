@@ -7,6 +7,7 @@ export interface TranslationDict {
     pos: string;
     orders: string;
     products: string;
+    'price-record': string;
     'due-payments': string;
     settings: string;
     'privacy-policy': string;
@@ -632,6 +633,28 @@ export interface TranslationDict {
     saveRecordBtn: string;
     saveSuccess: string;
     emptyList: string;
+    emptyReadOnlyHint: string;
+    searchPlaceholder: string;
+    noMatches: string;
+    clearSearch: string;
+    sortNewest: string;
+    sortName: string;
+    sortLowest: string;
+    viewGrid: string;
+    viewList: string;
+    itemsCountSuffix: string;
+    tiersCountSuffix: string;
+    updatedLabel: string;
+    copyPrices: string;
+    copied: string;
+    readOnlyNote: string;
+    confirmDeleteTitle: string;
+    confirmDeleteDesc: string;
+    colProduct: string;
+    colPrices: string;
+    colUpdated: string;
+    colActions: string;
+    removePhoto: string;
   };
   stockLog: {
     title: string;
@@ -871,6 +894,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       pos: 'លក់ទំនិញ',
       orders: 'បញ្ជាទិញ',
       products: 'ទំនិញ',
+      'price-record': 'តម្លៃ',
       'due-payments': 'ណាត់ទូទាត់',
       settings: 'ការកំណត់',
       'privacy-policy': 'ឯកជនភាព',
@@ -1487,13 +1511,12 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       title: 'កំណត់ត្រាតម្លៃទំនិញ',
       addNewBtn: 'បន្ថែមកំណត់ត្រាតម្លៃទំនិញថ្មី',
       editTitle: 'កែប្រែកំណត់ត្រាតម្លៃទំនិញ',
-      subtitle:
-        'បង្ហោះរូបភាពតាម Cloudinary (bn5s5spm / PConly) និងកត់ត្រាតម្លៃលក់ច្រើនជម្រើសសម្រាប់ទំនិញនីមួយៗ',
+      subtitle: 'កត់ត្រា និងពិនិត្យតម្លៃលក់ច្រើនជម្រើសសម្រាប់ទំនិញនីមួយៗបានរហ័ស',
       fieldProductName: 'ឈ្មោះទំនិញ',
       placeholderProductName: 'បញ្ចូលឈ្មោះទំនិញ...',
-      fieldUploadPhoto: 'Uploads រូបភាពទំនិញ (Cloudinary URL)',
-      uploadingUrl: 'កំពុងបំលែង URL...',
-      uploadPhotoBtn: 'Upload រូបភាពទំនិញ',
+      fieldUploadPhoto: 'រូបភាពទំនិញ',
+      uploadingUrl: 'កំពុងបង្ហោះរូបភាព...',
+      uploadPhotoBtn: 'ជ្រើសរើសរូបភាព',
       tiersLabel: 'តម្លៃលក់ (អាចកំណត់បានច្រើន)',
       addTierBtn: 'បន្ថែមតម្លៃលក់ថ្មី',
       tierDefaultPrefix: 'តម្លៃទី',
@@ -1504,6 +1527,28 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       saveRecordBtn: 'រក្សាទុកកំណត់ត្រាតម្លៃ',
       saveSuccess: 'បានរក្សាទុកកំណត់ត្រាតម្លៃជោគជ័យ!',
       emptyList: 'មិនទាន់មានកំណត់ត្រាតម្លៃទំនិញនៅឡើយទេ។',
+      emptyReadOnlyHint: 'សូមរង់ចាំ Admin បន្ថែមតារាងតម្លៃទំនិញជាមុន។',
+      searchPlaceholder: 'ស្វែងរកតាមឈ្មោះទំនិញ ឬប្រភេទតម្លៃ...',
+      noMatches: 'រកមិនឃើញកំណត់ត្រាតម្លៃត្រូវនឹងការស្វែងរកទេ។',
+      clearSearch: 'សម្អាតការស្វែងរក',
+      sortNewest: 'ថ្មីបំផុត',
+      sortName: 'ឈ្មោះ ក–អ',
+      sortLowest: 'តម្លៃទាបបំផុត',
+      viewGrid: 'កាត',
+      viewList: 'តារាង',
+      itemsCountSuffix: 'មុខ',
+      tiersCountSuffix: 'តម្លៃ',
+      updatedLabel: 'កែប្រែចុងក្រោយ',
+      copyPrices: 'ចម្លងតម្លៃ',
+      copied: 'បានចម្លង',
+      readOnlyNote: 'មើលបានតែប៉ុណ្ណោះ',
+      confirmDeleteTitle: 'បញ្ជាក់ការលុបកំណត់ត្រាតម្លៃ',
+      confirmDeleteDesc: 'តើអ្នកប្រាកដជាចង់លុបកំណត់ត្រាតម្លៃសម្រាប់ "{name}" មែនទេ?',
+      colProduct: 'ទំនិញ',
+      colPrices: 'តារាងតម្លៃ',
+      colUpdated: 'កាលបរិច្ឆេទ',
+      colActions: 'សកម្មភាព',
+      removePhoto: 'លុបរូបភាព',
     },
     stockLog: {
       title: 'ប្រវត្តិស្តុកទំនិញ',
@@ -1766,6 +1811,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       pos: 'POS',
       orders: 'Orders',
       products: 'Products',
+      'price-record': 'Prices',
       'due-payments': 'Due Pay',
       settings: 'Settings',
       'privacy-policy': 'Privacy',
@@ -2381,12 +2427,12 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       title: 'Price Record',
       addNewBtn: 'Add New Price Record',
       editTitle: 'Edit Price Record',
-      subtitle: 'Upload images via Cloudinary (bn5s5spm / PConly) and record multiple price tiers per item',
+      subtitle: 'Record and reference multiple selling price tiers for each item',
       fieldProductName: 'Product Name',
       placeholderProductName: 'Enter product name...',
-      fieldUploadPhoto: 'Upload Product Image (Cloudinary URL)',
-      uploadingUrl: 'Uploading URL...',
-      uploadPhotoBtn: 'Upload Product Image',
+      fieldUploadPhoto: 'Product Image',
+      uploadingUrl: 'Uploading image...',
+      uploadPhotoBtn: 'Choose Image',
       tiersLabel: 'Selling Price Tiers (Multiple allowed)',
       addTierBtn: 'Add Price Tier',
       tierDefaultPrefix: 'Tier',
@@ -2397,6 +2443,28 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       saveRecordBtn: 'Save Price Record',
       saveSuccess: 'Price record saved successfully!',
       emptyList: 'No price records yet.',
+      emptyReadOnlyHint: 'Your Admin has not added any price records yet.',
+      searchPlaceholder: 'Search by product name or price tier...',
+      noMatches: 'No price records match your search.',
+      clearSearch: 'Clear Search',
+      sortNewest: 'Newest',
+      sortName: 'Name A–Z',
+      sortLowest: 'Lowest Price',
+      viewGrid: 'Grid',
+      viewList: 'Table',
+      itemsCountSuffix: 'items',
+      tiersCountSuffix: 'tiers',
+      updatedLabel: 'Updated',
+      copyPrices: 'Copy Prices',
+      copied: 'Copied',
+      readOnlyNote: 'View only',
+      confirmDeleteTitle: 'Delete Price Record',
+      confirmDeleteDesc: 'Are you sure you want to delete the price record for "{name}"?',
+      colProduct: 'Product',
+      colPrices: 'Price Tiers',
+      colUpdated: 'Updated',
+      colActions: 'Actions',
+      removePhoto: 'Remove image',
     },
     stockLog: {
       title: 'Add Stock & Stock History (Stock Log)',
@@ -2664,6 +2732,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       pos: '판매',
       orders: '주문',
       products: '상품',
+      'price-record': '가격',
       'due-payments': '미수금',
       settings: '설정',
       'privacy-policy': '개인정보',
@@ -3279,12 +3348,12 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       title: '상품 가격 기록',
       addNewBtn: '새 가격 기록 추가',
       editTitle: '가격 기록 수정',
-      subtitle: 'Cloudinary 이미지 업로드 및 상품별 여러 판매 가격대 기록 관리',
+      subtitle: '상품별 여러 판매 가격대를 빠르고 정확하게 기록하고 조회합니다',
       fieldProductName: '상품명',
       placeholderProductName: '상품명 입력...',
-      fieldUploadPhoto: '상품 이미지 업로드 (Cloudinary URL)',
-      uploadingUrl: 'URL 변환 중...',
-      uploadPhotoBtn: '이미지 업로드',
+      fieldUploadPhoto: '상품 이미지',
+      uploadingUrl: '이미지 업로드 중...',
+      uploadPhotoBtn: '이미지 선택',
       tiersLabel: '판매 가격대 (여러 개 추가 가능)',
       addTierBtn: '새 가격대 추가',
       tierDefaultPrefix: '가격',
@@ -3295,6 +3364,28 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
       saveRecordBtn: '가격 기록 저장',
       saveSuccess: '가격 기록이 저장되었습니다!',
       emptyList: '등록된 가격 기록이 아직 없습니다.',
+      emptyReadOnlyHint: '관리자가 아직 가격 기록을 등록하지 않았습니다.',
+      searchPlaceholder: '상품명 또는 가격 유형으로 검색...',
+      noMatches: '검색 결과와 일치하는 가격 기록이 없습니다.',
+      clearSearch: '검색 초기화',
+      sortNewest: '최신순',
+      sortName: '이름순',
+      sortLowest: '낮은 가격순',
+      viewGrid: '카드',
+      viewList: '표',
+      itemsCountSuffix: '개',
+      tiersCountSuffix: '개 가격대',
+      updatedLabel: '수정일',
+      copyPrices: '가격 복사',
+      copied: '복사됨',
+      readOnlyNote: '읽기 전용',
+      confirmDeleteTitle: '가격 기록 삭제',
+      confirmDeleteDesc: '"{name}" 가격 기록을 삭제하시겠습니까?',
+      colProduct: '상품',
+      colPrices: '가격대',
+      colUpdated: '수정일',
+      colActions: '작업',
+      removePhoto: '이미지 제거',
     },
     stockLog: {
       title: '재고 입고 및 재고 이력 (Stock Log)',
