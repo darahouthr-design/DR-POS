@@ -14,6 +14,7 @@ import {
   EyeOff,
   ExternalLink,
   KeyRound,
+  Loader2,
   Lock,
   Mail,
   RefreshCw,
@@ -158,10 +159,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 }) => {
   const isDesktop = useIsDesktopDevice();
 
-  // Desktop tabs: Create Master Admin (first right under Google Popup), Admin Sign In, Sale Sign In
-  // Phone & Tablet: ONLY Sale Sign In is permitted
+  // Desktop tabs: Create Master Admin (first), Admin Sign In, Sale Sign In
+  // Phone & Tablet: Sale Sign In and Master Admin Sign In (new Master Admin creation stays Desktop-only)
   const [desktopTab, setDesktopTab] = useState<DesktopAuthTab>('create-admin');
-  const activeMode: DesktopAuthTab = isDesktop ? desktopTab : 'sale-signin';
+  const [mobileTab, setMobileTab] = useState<'sale-signin' | 'admin-signin'>('sale-signin');
+  const activeMode: DesktopAuthTab = isDesktop ? desktopTab : mobileTab;
 
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -782,9 +784,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       return;
     }
 
-    // 2. Desktop-ONLY: Master Admin Sign In
+    // 2. Master Admin Sign In (Available on Desktop, Tablet & Mobile)
     if (activeMode === 'admin-signin') {
-      if (!isDesktop) return;
       setBusy(true);
       const adminRolePref: StoredRolePref = { role: 'admin' };
       setPendingRolePref(adminRolePref);
@@ -1444,12 +1445,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               <h1 className="text-lg sm:text-xl font-semibold text-foreground leading-snug">
                 {isDesktop
                   ? 'ប្រព័ន្ធគ្រប់គ្រង Admin & Sale តាម Gmail'
-                  : 'ច្រកចូលប្រើប្រាស់សម្រាប់បុគ្គលិក Sale'}
+                  : 'ច្រកចូលប្រើប្រាស់ Master Admin & Sale'}
               </h1>
               <p className="text-xs sm:text-sm text-muted leading-relaxed">
                 {isDesktop
                   ? 'នៅលើកុំព្យូទ័រ លោកអ្នកអាចបង្កើតគណនី Admin បានច្រើន និងកំណត់ឈ្មោះ Sale ដើម្បីគ្រប់គ្រងការលក់នៅលើទូរស័ព្ទ និងថេបលេត។'
-                  : 'សម្រាប់ទូរស័ព្ទ និងថេបលេត៖ សូមចូលប្រើប្រាស់ដោយប្រើគណនី Gmail របស់ Admin និងឈ្មោះ Sale ដែល Admin បានកំណត់។'}
+                  : 'សម្រាប់ទូរស័ព្ទ និងថេបលេត៖ លោកអ្នកអាចចូលគណនី Master Admin ដើម្បីគ្រប់គ្រងហាង ឬចូលគណនី Sale ដោយប្រើ Gmail របស់ Admin និងឈ្មោះ Sale។'}
               </p>
             </div>
 
@@ -1460,12 +1461,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   <p className="font-medium text-foreground text-[13px] sm:text-sm">
                     {isDesktop
                       ? 'Admin មើលឃើញ Orders ទាំងអស់'
-                      : 'បំពេញឈ្មោះ Sale ដែល Admin កំណត់'}
+                      : 'Master Admin គ្រប់គ្រងបានពេញលេញ'}
                   </p>
                   <p className="text-xs text-muted">
                     {isDesktop
                       ? 'Admin អាចគ្រប់គ្រង និងមើលរបាយការណ៍លក់របស់ Sale គ្រប់រូបតាម Realtime។'
-                      : 'ប្រសិនបើមិនមានឈ្មោះ Sale ក្នុងការកំណត់របស់ Admin ទេ មិនអាចចូលប្រើបានឡើយ។'}
+                      : 'ពិនិត្យរបាយការណ៍លក់ កំណត់ទំនិញ កំណត់ត្រាតម្លៃ និងតាមដានការបញ្ជាទិញបានគ្រប់ទីកន្លែង។'}
                   </p>
                 </div>
               </div>
@@ -1499,7 +1500,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             <span>
               {isDesktop
                 ? 'មុខងារបង្កើត Admin ដំណើរការតែលើកុំព្យូទ័រប៉ុណ្ណោះ'
-                : 'សិទ្ធិចូលប្រើលើទូរស័ព្ទ/ថេបលេត៖ Sale Sign In ប៉ុណ្ណោះ'}
+                : 'សិទ្ធិចូលប្រើលើទូរស័ព្ទ/ថេបលេត៖ Master Admin & Sale Sign In'}
             </span>
           </div>
         </div>
@@ -1557,18 +1558,29 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   <span className="text-xs font-semibold text-primary">Realtime</span>
                 </div>
                 <p className="text-[11px] sm:text-xs text-muted truncate mt-0.5">
-                  {isDesktop ? 'Device POS Systems' : 'POS Sale'}
+                  {isDesktop
+                    ? 'Device POS Systems'
+                    : activeMode === 'admin-signin'
+                    ? 'POS Master Admin'
+                    : 'POS Sale'}
                 </p>
               </div>
             </motion.div>
 
             {!isDesktop && (
-              <span className="text-xs font-semibold text-primary shrink-0">Sale Sign In</span>
+              <span className="inline-flex items-center gap-1 text-xs font-semibold text-primary shrink-0 whitespace-nowrap">
+                {activeMode === 'admin-signin' ? (
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Users className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>{activeMode === 'admin-signin' ? 'Master Admin' : 'Sale'}</span>
+              </span>
             )}
           </div>
 
-          {/* DESKTOP ONLY: Clean Segmented Mode Tabs */}
-          {isDesktop && (
+          {/* Mode Tabs: 3 tabs on Desktop, 2 touch-friendly tabs on Mobile & Tablet */}
+          {isDesktop ? (
             <div className="grid grid-cols-3 gap-1.5 p-1.5 mb-5 rounded-control border border-border/75 bg-background/85">
               {([
                 { id: 'create-admin' as const, label: 'បង្កើត Admin', icon: UserPlus },
@@ -1600,6 +1612,50 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                     {isActive && (
                       <motion.span
                         layoutId="auth-desktop-tab-pill"
+                        transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                        className="absolute inset-0 rounded-control bg-primary shadow-xs"
+                      />
+                    )}
+                    <Icon className="h-4 w-4 shrink-0 relative z-10" />
+                    <span className="relative z-10 truncate">{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div
+              role="tablist"
+              aria-label="ជ្រើសរើសប្រភេទគណនី"
+              className="grid grid-cols-2 gap-1.5 p-1.5 mb-4 rounded-control border border-border/75 bg-background/85"
+            >
+              {([
+                { id: 'sale-signin' as const, label: 'ចូល Sale', icon: Users },
+                { id: 'admin-signin' as const, label: 'Master Admin', icon: ShieldCheck },
+              ]).map((tab) => {
+                const Icon = tab.icon;
+                const isActive = mobileTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    disabled={anyBusy}
+                    onClick={() => {
+                      setMobileTab(tab.id);
+                      setError('');
+                      setSuccessMsg('');
+                      setOperationNotAllowed(false);
+                    }}
+                    className={`relative min-h-11 px-3 py-2 rounded-control text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                      isActive
+                        ? 'text-primary-foreground'
+                        : 'text-muted hover:text-foreground'
+                    }`}
+                  >
+                    {isActive && (
+                      <motion.span
+                        layoutId="auth-mobile-tab-pill"
                         transition={{ type: 'spring', stiffness: 420, damping: 32 }}
                         className="absolute inset-0 rounded-control bg-primary shadow-xs"
                       />
@@ -2052,39 +2108,55 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                     label={
                       activeMode === 'sale-signin'
                         ? 'Gmail របស់ Admin ឬ អ្នកគ្រប់គ្រងឃ្លាំង'
-                        : 'Gmail របស់ Admin'
+                        : 'Gmail របស់ Master Admin'
                     }
                   >
-                    <input
-                      type="email"
-                      required
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                     
-                      autoComplete="email"
-                      className={inputClass}
-                    />
+                    <div className="relative flex items-center">
+                      <Mail
+                        className="pointer-events-none absolute left-3.5 h-4 w-4 text-muted"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="email"
+                        inputMode="email"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        required
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="example@gmail.com"
+                        autoComplete="email"
+                        className={`${inputClass} pl-10`}
+                      />
+                    </div>
                   </Field>
 
                   {activeMode === 'sale-signin' && (
-                    <Field
-                      label="ឈ្មោះ Sale ឬ អ្នកគ្រប់គ្រងឃ្លាំង"
-                     
-                    >
-                      <input
-                        type="text"
-                        required
-                        value={saleName}
-                        onChange={(e) => setSaleName(e.target.value)}
-                    
-                        autoComplete="username"
-                        className={inputClass}
-                      />
+                    <Field label="ឈ្មោះ Sale ឬ អ្នកគ្រប់គ្រងឃ្លាំង">
+                      <div className="relative flex items-center">
+                        <Users
+                          className="pointer-events-none absolute left-3.5 h-4 w-4 text-muted"
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="text"
+                          required
+                          value={saleName}
+                          onChange={(e) => setSaleName(e.target.value)}
+                          autoComplete="username"
+                          className={`${inputClass} pl-10`}
+                        />
+                      </div>
                     </Field>
                   )}
 
                   <Field label="លេខសម្ងាត់ (Password)" hint="ត្រូវមានយ៉ាងតិច 6 តួអក្សរ">
                     <div className="relative flex items-center">
+                      <Lock
+                        className="pointer-events-none absolute left-3.5 h-4 w-4 text-muted"
+                        aria-hidden="true"
+                      />
                       <input
                         type={showPassword ? 'text' : 'password'}
                         required
@@ -2093,7 +2165,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="••••••••"
                         autoComplete="current-password"
-                        className={`${inputClass} pr-12`}
+                        className={`${inputClass} pl-10 pr-12`}
                       />
                       <button
                         type="button"
@@ -2105,6 +2177,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                       </button>
                     </div>
                   </Field>
+
+                  {!isDesktop && activeMode === 'admin-signin' && (
+                    <p className="text-[11px] text-muted leading-relaxed pt-0.5">
+                      ចំណាំ៖ ការបង្កើតគណនី Master Admin ថ្មីដំណើរការតែលើកុំព្យូទ័រប៉ុណ្ណោះ។
+                    </p>
+                  )}
                 </>
               )}
 
@@ -2244,15 +2322,21 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                     type="submit"
                     tone="primary"
                     disabled={anyBusy}
-                    className="w-full py-3 whitespace-normal text-center text-sm sm:text-base"
+                    className="w-full min-h-12 py-3 whitespace-normal text-center text-sm sm:text-base"
                   >
-                    <Lock className="h-4 w-4 shrink-0" />
+                    {busy ? (
+                      <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                    ) : activeMode === 'admin-signin' ? (
+                      <ShieldCheck className="h-4 w-4 shrink-0" />
+                    ) : (
+                      <Lock className="h-4 w-4 shrink-0" />
+                    )}
                     <span>
                       {busy
                         ? 'កំពុងភ្ជាប់គណនី...'
                         : activeMode === 'admin-signin'
-                        ? 'ចូលគណនី Admin (Admin Sign In)'
-                        : 'ចូលប្រើប្រាស់គណនី Sale (Sign In)'}
+                        ? 'ចូលគណនី Master Admin'
+                        : 'ចូលប្រើប្រាស់គណនី Sale'}
                     </span>
                   </Button>
                 )}

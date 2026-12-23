@@ -3833,11 +3833,7 @@ export function App() {
                   />
                 </button>
               )}
-              <div
-                className={
-                  isSaleRole || isWarehouseRole ? 'min-w-0 flex-1' : 'hidden md:block min-w-0 flex-1'
-                }
-              >
+              <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2.5 lg:gap-3 min-w-0 flex-wrap">
                   <h1 className="text-sm sm:text-base md:text-lg font-semibold text-foreground truncate leading-tight">
                     {t.nav[activePage]}
