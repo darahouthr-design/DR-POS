@@ -24,7 +24,6 @@ interface LauncherTileConfig {
   id: PageId;
   gradientClass: string;
   shadowClass: string;
-  wide?: boolean;
   renderArtwork: () => React.ReactNode;
 }
 
@@ -683,7 +682,6 @@ const LAUNCHER_TILES: LauncherTileConfig[] = [
     id: 'price-record',
     gradientClass: 'bg-gradient-to-br from-[#ff9f43] via-[#f7781c] to-[#dc5308]',
     shadowClass: 'shadow-[0_12px_26px_-8px_rgba(220,83,8,0.4)]',
-    wide: true,
     renderArtwork: () => <ArtworkPriceRecord3D />,
   },
   {
@@ -830,11 +828,7 @@ export const SaleMobileHome: React.FC<SaleMobileHomeProps> = ({
                   ease: [0.16, 1, 0.3, 1],
                 }}
                 whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
-                className={`group relative isolate overflow-hidden rounded-[26px] sm:rounded-[30px] p-4 sm:p-5 text-left flex cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
-                  tile.wide
-                    ? 'col-span-2 min-h-[112px] sm:min-h-[124px] flex-row items-center justify-between gap-4'
-                    : 'aspect-[1/1.08] min-h-[162px] flex-col justify-between'
-                } ${tile.gradientClass} ${tile.shadowClass}`}
+                className={`group relative isolate overflow-hidden rounded-[26px] sm:rounded-[30px] p-4 sm:p-5 text-left aspect-[1/1.08] min-h-[162px] flex flex-col justify-between cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${tile.gradientClass} ${tile.shadowClass}`}
               >
                 {/* Soft top-left luminous sheen — pure radial gradient (zero CSS blur filter overflow on iOS WebKit) */}
                 <span
@@ -843,29 +837,14 @@ export const SaleMobileHome: React.FC<SaleMobileHomeProps> = ({
                 />
 
                 {/* Top-Left Crisp White Card Label */}
-                <div className={tile.wide ? 'relative z-10 min-w-0 flex-1 pl-1' : 'relative z-10'}>
-                  <span
-                    className={`block font-bold text-white leading-snug tracking-tight [text-shadow:0_1px_2px_rgba(0,0,0,0.16)] truncate ${
-                      tile.wide ? 'text-[19px] sm:text-[21px]' : 'text-[17px] sm:text-[19px]'
-                    }`}
-                  >
+                <div className="relative z-10">
+                  <span className="block font-bold text-white text-[17px] sm:text-[19px] leading-snug tracking-tight [text-shadow:0_1px_2px_rgba(0,0,0,0.16)] truncate">
                     {label}
                   </span>
-                  {tile.wide && (
-                    <span className="mt-0.5 block text-xs sm:text-[13px] font-medium text-white/90 leading-snug line-clamp-1">
-                      {t.priceRecord.subtitle}
-                    </span>
-                  )}
                 </div>
 
                 {/* Large 3D Illustration */}
-                <div
-                  className={`relative z-10 aspect-square shrink-0 transition-transform duration-200 ease-out group-hover:scale-105 group-active:scale-95 ${
-                    tile.wide
-                      ? 'h-[88px] w-[96px] sm:h-[98px] sm:w-[108px] -mr-1'
-                      : 'mt-auto self-end w-[72%] max-w-[126px] -mr-1 -mb-1.5'
-                  }`}
-                >
+                <div className="relative z-10 mt-auto self-end w-[72%] max-w-[126px] aspect-square shrink-0 -mr-1 -mb-1.5 transition-transform duration-200 ease-out group-hover:scale-105 group-active:scale-95">
                   {tile.renderArtwork()}
                 </div>
               </motion.button>
