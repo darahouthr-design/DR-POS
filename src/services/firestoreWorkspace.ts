@@ -2531,6 +2531,7 @@ export function subscribeToWorkspace(
       if (delta.orders.length > 0) {
         const liveMap = new Map(liveOrders.map((o, i) => [o.id, i]));
         const olderMap = new Map(olderOrders.map((o, i) => [o.id, i]));
+        const unshifted: Order[] = [];
         for (const o of delta.orders) {
           if (!o?.id || deletedOrderIds.has(o.id)) continue;
           if (!knownOrderIds.has(o.id)) {
@@ -2545,12 +2546,16 @@ export function subscribeToWorkspace(
             if (oi !== undefined) {
               olderOrders[oi] = o;
             } else {
-              liveOrders = [o, ...liveOrders];
-              liveMap.set(o.id, 0);
+              const ui = unshifted.findIndex((x) => x.id === o.id);
+              if (ui >= 0) unshifted[ui] = o;
+              else unshifted.push(o);
             }
           }
           ordersDirty = true;
           mutated = true;
+        }
+        if (unshifted.length > 0) {
+          liveOrders = [...unshifted, ...liveOrders];
         }
       }
 
@@ -2767,7 +2772,7 @@ export function subscribeToWorkspace(
       }
 
       const boot = await bootstrapSupabaseWorkspace({
-        ordersLimit: ORDERS_PAGE_SIZE,
+        ordersLimit: 80,
         stockLogsLimit: STOCK_LOGS_PAGE_SIZE,
         includeMonitoring: false,
       });
@@ -3423,11 +3428,13 @@ export function subscribeToWorkspace(
 
   const loadPeriodOrders = async (params: LoadPeriodOrdersParams): Promise<Order[]> => {
     if (disposed || isWarehouseViewer) return [];
-    // Wait for Supabase bootstrap if it is still initializing so early calls never return []
+    // Wait for Supabase bootstrap if it is still initializing (or retry once if configured but inactive)
     if (!supabaseModeActive && !params.mongoOnly && !disposed) {
       const waitPromise =
         activeInitOperationalPromise ||
-        (!supabaseStatusChecked ? initOperationalBackend(false) : null);
+        (!supabaseStatusChecked || isSupabaseConfiguredOnServer()
+          ? initOperationalBackend(false)
+          : null);
       if (waitPromise) {
         await Promise.race([
           waitPromise.catch(() => {}),

@@ -299,7 +299,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     [todayOrders]
   );
 
-  const useMongoToday = Boolean(mongoReport?.usedMongo && mongoReport.todaySummary);
+  const useMongoToday = Boolean(
+    mongoReport?.usedMongo &&
+      mongoReport.todaySummary &&
+      mongoReport.todaySummary.count >= todayOrders.length
+  );
   const todayOrdersCount = useMongoToday ? mongoReport!.todaySummary!.count : todayOrders.length;
   const todayRevenue = useMongoToday ? mongoReport!.todaySummary!.revenue : localTodayRevenue;
   const todayProfit = useMongoToday ? mongoReport!.todaySummary!.profit : localTodayProfit;
@@ -307,12 +311,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   // Monthly & Yearly metrics
   const monthlyStats = useMemo(() => {
-    if (mongoReport?.usedMongo && mongoReport.monthlySummary) {
+    const list = orders.filter((o) => String(o.date || '').startsWith(selectedYearMonth));
+    if (
+      mongoReport?.usedMongo &&
+      mongoReport.monthlySummary &&
+      mongoReport.monthlySummary.count >= list.length
+    ) {
       const { count, revenue, profit, itemsSold } = mongoReport.monthlySummary;
       const marginPct = revenue > 0 ? Math.round((profit / revenue) * 1000) / 10 : 0;
       return { count, revenue, profit, itemsSold, marginPct };
     }
-    const list = orders.filter((o) => String(o.date || '').startsWith(selectedYearMonth));
     const revenue = list.reduce((s, o) => s + o.totalAmount, 0);
     const profit = list.reduce((s, o) => s + (o.totalAmount - o.totalCost), 0);
     const itemsSold = list.reduce(
@@ -324,13 +332,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, [orders, selectedYearMonth, mongoReport]);
 
   const yearlyStats = useMemo(() => {
-    if (mongoReport?.usedMongo && mongoReport.yearlySummary) {
+    const prefix = `${effectiveYear}-`;
+    const list = orders.filter((o) => String(o.date || '').startsWith(prefix));
+    if (
+      mongoReport?.usedMongo &&
+      mongoReport.yearlySummary &&
+      mongoReport.yearlySummary.count >= list.length
+    ) {
       const { count, revenue, profit, itemsSold } = mongoReport.yearlySummary;
       const marginPct = revenue > 0 ? Math.round((profit / revenue) * 1000) / 10 : 0;
       return { count, revenue, profit, itemsSold, marginPct };
     }
-    const prefix = `${effectiveYear}-`;
-    const list = orders.filter((o) => String(o.date || '').startsWith(prefix));
     const revenue = list.reduce((s, o) => s + o.totalAmount, 0);
     const profit = list.reduce((s, o) => s + (o.totalAmount - o.totalCost), 0);
     const itemsSold = list.reduce(

@@ -655,8 +655,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         paymentStatus: paymentStatusFilter !== 'ALL' ? paymentStatusFilter : '',
         unpaidOnly: paymentStatusFilter === 'unpaid',
         staffName: lockedSaleName || (staffFilter !== 'ALL' ? staffFilter : undefined),
-        fetchAll: isSaleFullSync || Boolean(lockedSaleName),
-        limit: 1000,
+        fetchAll: isSaleFullSync || Boolean(lockedSaleName) || Boolean(dateFrom && dateTo),
+        limit: 999,
       }).then(() => {
         if (cancelled) return;
       });
@@ -1192,26 +1192,47 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       {filteredOrders.length === 0 ? (
         <Surface className="p-10 text-center space-y-3">
           <p className="text-sm text-muted">{t.orders.noMatchingOrders}</p>
-          {(searchQuery.trim() || activeFilterCount > 0) && (
-            <Button
-              tone="quiet"
-              onClick={() => {
-                setSearchQuery('');
-                setDateFrom('');
-                setDateTo('');
-                setTimeFrom('');
-                setTimeTo('');
-                setStaffFilter('ALL');
-                setStoreFilter('ALL');
-                setGroupFilter('ALL');
-                setWarehouseFilter('ALL');
-                setPaymentStatusFilter('ALL');
-              }}
-              className="min-h-10 px-4 text-xs"
-            >
-              {t.orders.clearFilters}
-            </Button>
-          )}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {(searchQuery.trim() || activeFilterCount > 0) && (
+              <Button
+                tone="quiet"
+                onClick={() => {
+                  setSearchQuery('');
+                  setDateFrom('');
+                  setDateTo('');
+                  setTimeFrom('');
+                  setTimeTo('');
+                  setStaffFilter('ALL');
+                  setStoreFilter('ALL');
+                  setGroupFilter('ALL');
+                  setWarehouseFilter('ALL');
+                  setPaymentStatusFilter('ALL');
+                }}
+                className="min-h-10 px-4 text-xs"
+              >
+                {t.orders.clearFilters}
+              </Button>
+            )}
+            {hasMoreOrders && onLoadMoreOrders && (
+              <Button
+                tone="primary"
+                disabled={loadingMoreOrders || loadingSaleOrders || searchingServer}
+                onClick={onLoadMoreOrders}
+                className="min-h-10 px-4 text-xs"
+              >
+                {loadingMoreOrders || loadingSaleOrders || searchingServer ? (
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 shrink-0" />
+                )}
+                <span>
+                  {loadingMoreOrders || loadingSaleOrders || searchingServer
+                    ? t.orders.loadingMoreBtn
+                    : t.orders.loadMoreBtn}
+                </span>
+              </Button>
+            )}
+          </div>
         </Surface>
       ) : (
         <div className="space-y-4">

@@ -915,7 +915,7 @@ export async function runSupabaseBootstrap(
   }
 
   const uid = scope.targetUid;
-  const ordersLimit = Math.min(100, Math.max(20, Number(payload.ordersLimit) || 40));
+  const ordersLimit = Math.min(200, Math.max(20, Number(payload.ordersLimit) || 40));
   const stockLogsLimit = Math.min(80, Math.max(15, Number(payload.stockLogsLimit) || 30));
   const includeMonitoring = Boolean(payload.includeMonitoring) && !scope.isWarehouse;
   const serverNow = new Date().toISOString();
@@ -2198,27 +2198,22 @@ export async function runSupabaseQueryOrders(
     ? scope.forcedOperatorEmail
     : normalizeEmail(payload.operatorEmail || '');
 
-  // Quote values safely for PostgREST `.or(...)` filter syntax
-  const quoteOrVal = (val: string) => `"${val.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  // Format values safely for PostgREST `.or(...)` filter syntax:
+  // - Empty string MUST be unquoted (`col.eq.`)
+  // - Plain ASCII emails/tokens stay unquoted to avoid PostgREST quoting quirks
+  // - Quote only when containing reserved PostgREST delimiters or whitespace
+  const formatOrVal = (val: string): string => {
+    const clean = val.replace(/\0/g, '');
+    if (!clean) return '';
+    if (/^[a-zA-Z0-9@._+-]+$/.test(clean)) return clean;
+    return `"${clean.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  };
 
-  const applyCommonFilters = (
+  const applyNonOrFilters = (
     q: ReturnType<ReturnType<typeof client.from>['select']>,
     cursorIso: string
   ) => {
     let next = q.eq('owner_uid', uid);
-
-    if (operatorEmail) {
-      const opQuoted = quoteOrVal(operatorEmail);
-      if (operatorEmail === scope.masterEmail) {
-        next = next.or(
-          `operator_email.eq.${opQuoted},and(operator_email.eq."",created_by_email.eq.${opQuoted}),and(operator_email.eq."",created_by_email.eq."")`
-        );
-      } else {
-        next = next.or(
-          `operator_email.eq.${opQuoted},and(operator_email.eq."",created_by_email.eq.${opQuoted})`
-        );
-      }
-    }
     if (cursorIso) {
       next = next.lt('created_at', cursorIso);
     }
@@ -2236,33 +2231,53 @@ export async function runSupabaseQueryOrders(
     if (!dateFrom && !dateTo && datePrefix) {
       next = next.like('date', `${datePrefix}%`);
     }
-    if (search) {
-      const safePattern = quoteOrVal(`%${search.replace(/[%_,()]/g, '')}%`);
-      next = next.or(
-        `order_number.ilike.${safePattern},customer_name.ilike.${safePattern},customer_phone.ilike.${safePattern},store_name.ilike.${safePattern},staff_name.ilike.${safePattern}`
-      );
-    }
     return next;
   };
 
-  const staffTokens = staffName
-    ? staffName
-        .split(' ')
-        .map((t) => t.replace(/[%_,()"]/g, '').trim())
-        .filter(Boolean)
-    : [];
-
-  const applyStaffFilter = (
-    q: ReturnType<ReturnType<typeof client.from>['select']>,
-    mode: 'exact_and_ilike' | 'exact_only' | 'none'
-  ) => {
-    if (!staffName || mode === 'none') return q;
-    if (mode === 'exact_and_ilike' && staffTokens.length > 0) {
-      const exactQuoted = quoteOrVal(staffName);
-      const wildcardQuoted = quoteOrVal(`%${staffTokens.join('%')}%`);
-      return q.or(`staff_name_lower.eq.${exactQuoted},staff_name.ilike.${wildcardQuoted}`);
+  const applyOperatorFilter = (q: ReturnType<ReturnType<typeof client.from>['select']>) => {
+    if (!operatorEmail) return q;
+    const opVal = formatOrVal(operatorEmail);
+    if (operatorEmail === scope.masterEmail) {
+      return q.or(
+        `operator_email.eq.${opVal},and(operator_email.eq.,created_by_email.eq.${opVal}),and(operator_email.eq.,created_by_email.eq.)`
+      );
     }
-    return q.eq('staff_name_lower', staffName);
+    return q.or(
+      `operator_email.eq.${opVal},and(operator_email.eq.,created_by_email.eq.${opVal})`
+    );
+  };
+
+  const applySearchFilter = (q: ReturnType<ReturnType<typeof client.from>['select']>) => {
+    if (!search) return q;
+    const safeToken = search.replace(/[%*_,()"'\\]/g, '').trim();
+    if (!safeToken) return q;
+    // PostgREST URL `.or()` uses `*` wildcard for ilike
+    const pat = formatOrVal(`*${safeToken}*`);
+    return q.or(
+      `order_number.ilike.${pat},customer_name.ilike.${pat},customer_phone.ilike.${pat},store_name.ilike.${pat},staff_name.ilike.${pat}`
+    );
+  };
+
+  const matchesSearchJs = (ord: Order): boolean => {
+    if (!search) return true;
+    const needle = search.toLowerCase();
+    const digits = needle.replace(/[^0-9]/g, '');
+    const haystack = [
+      ord.orderNumber,
+      ord.customerName,
+      ord.customerPhone,
+      ord.storeName,
+      ord.groupName,
+      ord.staffName,
+    ]
+      .map((s) => String(s || '').toLowerCase())
+      .join(' ');
+    if (haystack.includes(needle)) return true;
+    if (digits.length >= 2) {
+      const phoneDigits = String(ord.customerPhone || '').replace(/[^0-9]/g, '');
+      if (phoneDigits.includes(digits)) return true;
+    }
+    return false;
   };
 
   // Never request > POSTGREST_MAX_ROWS (1000) because PostgREST silently truncates responses
@@ -2271,59 +2286,58 @@ export async function runSupabaseQueryOrders(
   let activeCursor = initialCursor;
   let lastRawCursor = '';
   let hasMore = false;
-  let useNoneStaffScanFallback = false;
+  let useBroadScanFallback = false;
+  let dropOrFilters = false;
 
-  const MAX_INTERNAL_SCANS = staffName || operatorEmail ? 5 : 1;
+  const isScoped = Boolean(staffName || operatorEmail || search);
+  const MAX_INTERNAL_SCANS = isScoped ? 10 : 1;
+
   for (let scan = 0; scan < MAX_INTERNAL_SCANS; scan++) {
-    const mode: 'exact_and_ilike' | 'exact_only' | 'none' = useNoneStaffScanFallback
-      ? 'none'
-      : staffName
-      ? 'exact_and_ilike'
-      : 'exact_only';
+    const scanLimit =
+      dropOrFilters || useBroadScanFallback
+        ? Math.min(POSTGREST_MAX_ROWS, Math.max(fetchLimit, 500))
+        : fetchLimit;
 
-    let query = applyStaffFilter(
-      applyCommonFilters(client.from('drpos_orders').select('*'), activeCursor),
-      mode
-    )
-      .order('created_at', { ascending: false })
-      .limit(fetchLimit);
+    let data: Array<Record<string, unknown>> | null = null;
+    let error: { message: string } | null = null;
 
-    let { data, error } = await query;
+    if (!dropOrFilters) {
+      let query = applyNonOrFilters(client.from('drpos_orders').select('*'), activeCursor);
+      query = applyOperatorFilter(query);
+      if (staffName && !useBroadScanFallback) {
+        // Use simple `.eq` instead of stacking an extra `.or(...)` with operator/search filters
+        query = query.eq('staff_name_lower', staffName);
+      }
+      query = applySearchFilter(query);
+      const res = await query.order('created_at', { ascending: false }).limit(scanLimit);
+      data = (res.data as Array<Record<string, unknown>> | null) || null;
+      error = res.error;
+    }
 
-    // Fallback cleanly if PostgREST rejected complex `.or(...)` syntax (e.g. legacy Unicode / commas)
-    if (error && mode === 'exact_and_ilike') {
-      const retryExact = await applyStaffFilter(
-        applyCommonFilters(client.from('drpos_orders').select('*'), activeCursor),
-        'exact_only'
+    if (error || dropOrFilters) {
+      // Preserve ALL non-OR column filters (`date`, `payment_status`, `created_at`) and scan a wide batch
+      // while applying operatorEmail, staffName, and search accurately in JS.
+      dropOrFilters = true;
+      useBroadScanFallback = true;
+      const fallbackRes = await applyNonOrFilters(
+        client.from('drpos_orders').select('*'),
+        activeCursor
       )
         .order('created_at', { ascending: false })
-        .limit(fetchLimit);
-      data = retryExact.data;
-      error = retryExact.error;
+        .limit(POSTGREST_MAX_ROWS);
+      if (fallbackRes.error) {
+        return {
+          status: 500,
+          body: { configured: true, ok: false, error: fallbackRes.error.message || error?.message },
+        };
+      }
+      data = (fallbackRes.data as Array<Record<string, unknown>> | null) || null;
     }
 
-    if (error) {
-      // If SQL operator filter failed for any unexpected reason, fall back to owner_uid scan + JS filter
-      let safeQuery = client
-        .from('drpos_orders')
-        .select('*')
-        .eq('owner_uid', uid);
-      if (activeCursor) {
-        safeQuery = safeQuery.lt('created_at', activeCursor);
-      }
-      const safeFallback = await safeQuery
-        .order('created_at', { ascending: false })
-        .limit(fetchLimit);
-      if (safeFallback.error) {
-        return { status: 500, body: { configured: true, ok: false, error: error.message } };
-      }
-      data = safeFallback.data;
-      useNoneStaffScanFallback = true;
-    }
-
-    const rawRows = (data || []) as Array<Record<string, unknown>>;
+    const rawRows = data || [];
     const rawCount = rawRows.length;
-    const hitCap = rawCount >= fetchLimit || rawCount >= POSTGREST_MAX_ROWS;
+    const effectiveLimit = dropOrFilters ? POSTGREST_MAX_ROWS : scanLimit;
+    const hitCap = rawCount >= effectiveLimit || rawCount >= POSTGREST_MAX_ROWS;
     const pageTailCursor =
       rawCount > 0 ? String(rawRows[rawCount - 1].created_at || '').trim() : '';
 
@@ -2347,6 +2361,7 @@ export async function runSupabaseQueryOrders(
       if (dateFrom && ord.date < dateFrom) continue;
       if (dateTo && ord.date > dateTo) continue;
       if (!dateFrom && !dateTo && datePrefix && !ord.date.startsWith(datePrefix)) continue;
+      if (search && !matchesSearchJs(ord)) continue;
       if (!collectedMap.has(ord.id)) {
         collectedMap.set(ord.id, ord);
       }
@@ -2356,16 +2371,17 @@ export async function runSupabaseQueryOrders(
       lastRawCursor = pageTailCursor;
     }
 
-    // If first page for a Sale found zero rows with exact/ilike, try one unfiltered scan for legacy NFD/zero-width names
+    // If first page for a Sale returned 0 rows via exact `staff_name_lower`,
+    // retry once with broad scan to catch legacy NFD/zero-width/unnormalized names.
     if (
       scan === 0 &&
       staffName &&
-      !useNoneStaffScanFallback &&
+      !useBroadScanFallback &&
       collectedMap.size === 0 &&
       !initialCursor &&
       !hitCap
     ) {
-      useNoneStaffScanFallback = true;
+      useBroadScanFallback = true;
       continue;
     }
 

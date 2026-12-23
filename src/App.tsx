@@ -1969,10 +1969,10 @@ export function App() {
     const cleanSaleName = session.saleName.trim();
     const saleScopeSig = `${firebaseUser.uid}|${effectiveAdminEmail}|${normalizeSaleKey(cleanSaleName)}`;
     if (preloadedSaleOrdersScopeRef.current === saleScopeSig) return;
-    preloadedSaleOrdersScopeRef.current = saleScopeSig;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       if (cancelled || !wsSubRef.current) return;
+      preloadedSaleOrdersScopeRef.current = saleScopeSig;
       setLoadingSaleOrders(true);
       void wsSubRef.current
         .loadPeriodOrders({
@@ -2013,16 +2013,21 @@ export function App() {
     }
     const scopeSig = `${firebaseUser.uid}|${effectiveAdminEmail}|${session?.role || ''}|${session?.saleName || ''}`;
     if (preloadedDueScopeRef.current === scopeSig) return;
-    preloadedDueScopeRef.current = scopeSig;
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      void wsSubRef.current?.loadPeriodOrders({
+      if (cancelled || !wsSubRef.current) return;
+      preloadedDueScopeRef.current = scopeSig;
+      void wsSubRef.current.loadPeriodOrders({
         unpaidOnly: true,
         limit: 500,
         mongoOnly: true,
         operatorEmail: effectiveAdminEmail || session?.operatorEmail || '',
       });
     }, 3200);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [
     firebaseUser?.uid,
     hasWorkspace,
@@ -2433,8 +2438,8 @@ export function App() {
     );
   }, [workspace, session, effectiveAdminEmail]);
 
-  // Ensure Admin/Sub-Admin accounts whose orders are older than the initial global 40-order window
-  // immediately hydrate their own recent sales reports instead of appearing empty.
+  // Ensure Admin/Sub-Admin accounts whose orders fall behind other accounts in the initial global window
+  // immediately hydrate their own recent sales reports instead of appearing empty or incomplete.
   const preloadedAdminEmptyScopeRef = useRef('');
   useEffect(() => {
     if (
@@ -2442,7 +2447,7 @@ export function App() {
       !hasWorkspace ||
       session?.role !== 'admin' ||
       !effectiveAdminEmail ||
-      visibleOrders.length > 0 ||
+      visibleOrders.length >= 20 ||
       !pagination.hasMoreOrders ||
       operationalSyncHalted
     ) {
@@ -2450,14 +2455,21 @@ export function App() {
     }
     const adminScopeSig = `${firebaseUser.uid}|${effectiveAdminEmail}`;
     if (preloadedAdminEmptyScopeRef.current === adminScopeSig) return;
-    preloadedAdminEmptyScopeRef.current = adminScopeSig;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       if (cancelled || !wsSubRef.current) return;
-      void wsSubRef.current.loadPeriodOrders({
-        operatorEmail: effectiveAdminEmail,
-        limit: 200,
-      });
+      preloadedAdminEmptyScopeRef.current = adminScopeSig;
+      setLoadingSaleOrders(true);
+      void wsSubRef.current
+        .loadPeriodOrders({
+          operatorEmail: effectiveAdminEmail,
+          limit: 200,
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setLoadingSaleOrders(false);
+          }
+        });
     }, 180);
     return () => {
       cancelled = true;
@@ -4119,7 +4131,7 @@ export function App() {
                 readOnly={isWarehouseRole || isExpired}
                 hasMoreOrders={pagination.hasMoreOrders}
                 loadingMoreOrders={loadingMoreOrders}
-                loadingSaleOrders={isSaleRole ? loadingSaleOrders : false}
+                loadingSaleOrders={loadingSaleOrders}
                 onLoadMoreOrders={handleLoadMoreOrders}
                 onSearchOrdersServer={
                   isWarehouseRole
