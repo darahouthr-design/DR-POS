@@ -1129,6 +1129,9 @@ export function subscribeToWorkspace(
   let loadingStockLogsPage = false;
   let stockLogsOrderedQuerySupported = true;
   let mongoOrdersCursor = '';
+  let globalContiguousCursor = '';
+  let globalHasMoreOrders = false;
+  const scopedOrdersPagination = new Map<string, { cursor: string; hasMore: boolean }>();
   let mongoStockLogsCursor = '';
   let didTriggerMongoBackfill = false;
   let lastMongoDeltaCursor = '';
@@ -2732,6 +2735,13 @@ export function subscribeToWorkspace(
             let hydratedMongoAnything = false;
             if (mongoOrd.usedMongo && mongoOrd.orders.length > 0 && liveOrders.length === 0) {
               liveOrders = mongoOrd.orders;
+              globalContiguousCursor =
+                mongoOrd.nextCursor ||
+                mongoOrd.orders[mongoOrd.orders.length - 1]?.createdAt ||
+                '';
+              globalHasMoreOrders = mongoOrd.hasMore;
+              mongoOrdersCursor = globalContiguousCursor;
+              scopedOrdersPagination.clear();
               hasMoreOrders = mongoOrd.hasMore;
               for (const o of liveOrders) if (o?.id) knownOrderIds.add(o.id);
               initialOrdersLoaded = true;
@@ -2772,7 +2782,7 @@ export function subscribeToWorkspace(
       }
 
       const boot = await bootstrapSupabaseWorkspace({
-        ordersLimit: 80,
+        ordersLimit: 200,
         stockLogsLimit: STOCK_LOGS_PAGE_SIZE,
         includeMonitoring: false,
       });
@@ -2832,6 +2842,11 @@ export function subscribeToWorkspace(
       priceRecords = boot.priceRecords;
       liveStockLogs = boot.stockLogs;
       problemCustomers = boot.problemCustomers;
+      globalContiguousCursor =
+        boot.orders.length > 0 ? boot.orders[boot.orders.length - 1].createdAt : '';
+      globalHasMoreOrders = boot.hasMoreOrders;
+      mongoOrdersCursor = globalContiguousCursor;
+      scopedOrdersPagination.clear();
       hasMoreOrders = boot.hasMoreOrders;
       hasMoreStockLogs = boot.hasMoreStockLogs;
 
@@ -2925,6 +2940,13 @@ export function subscribeToWorkspace(
         if (!disposed && mongoOrd.usedMongo) {
           if (mongoOrd.orders.length > 0) {
             liveOrders = mongoOrd.orders;
+            globalContiguousCursor =
+              mongoOrd.nextCursor ||
+              mongoOrd.orders[mongoOrd.orders.length - 1]?.createdAt ||
+              '';
+            globalHasMoreOrders = mongoOrd.hasMore;
+            mongoOrdersCursor = globalContiguousCursor;
+            scopedOrdersPagination.clear();
             hasMoreOrders = mongoOrd.hasMore;
           }
           if (mongoStk.usedMongo && mongoStk.stockLogs.length > 0 && liveStockLogs.length === 0) {
@@ -3098,35 +3120,46 @@ export function subscribeToWorkspace(
     operatorEmail?: string;
     staffName?: string;
   }): Promise<boolean> => {
-    if (disposed || loadingOrdersPage || !hasMoreOrders) return false;
+    if (disposed || loadingOrdersPage) return false;
 
+    const targetStaff = String(scope?.staffName || '').trim();
+    const targetOpEmail = String(scope?.operatorEmail || '').trim().toLowerCase();
+    const targetStaffKey = targetStaff ? normalizeSaleKey(targetStaff) : '';
+    const isScoped = Boolean(targetStaffKey || targetOpEmail);
+    const scopeKey = targetStaffKey
+      ? `staff:${targetOpEmail}|${targetStaffKey}`
+      : targetOpEmail
+      ? `op:${targetOpEmail}`
+      : 'global';
+
+    // Read the dedicated contiguous cursor for this scope.
+    // NEVER compute the cursor from MIN(olderOrders.createdAt) because sparse fetches
+    // (unpaid preload, date filter, server search) store old orders inside `olderOrders`,
+    // which would jump the cursor over months of paid orders!
+    const existingState = scopedOrdersPagination.get(scopeKey);
+    const canContinue = existingState
+      ? existingState.hasMore
+      : supabaseModeActive || Boolean(globalContiguousCursor || mongoOrdersCursor)
+      ? globalHasMoreOrders || hasMoreOrders
+      : hasMoreOrders;
+    if (!canContinue) {
+      if (hasMoreOrders) {
+        hasMoreOrders = false;
+        emit();
+      }
+      return false;
+    }
+
+    const baseCursor =
+      existingState?.cursor ||
+      globalContiguousCursor ||
+      mongoOrdersCursor ||
+      (liveOrders.length > 0 ? liveOrders[liveOrders.length - 1].createdAt : '');
+
+    const LOAD_MORE_LIMIT = 80;
     loadingOrdersPage = true;
     try {
-      const targetStaff = String(scope?.staffName || '').trim();
-      const targetOpEmail = String(scope?.operatorEmail || '').trim().toLowerCase();
-      const targetStaffKey = targetStaff ? normalizeSaleKey(targetStaff) : '';
-      const isScoped = Boolean(targetStaffKey || targetOpEmail);
-
-      let oldestLoadedCreatedAt = '';
-      if (isScoped) {
-        const combined = [...liveOrders, ...olderOrders].filter((o) => {
-          if (targetStaffKey && normalizeSaleKey(o.staffName) !== targetStaffKey) return false;
-          if (!targetOpEmail) return true;
-          const op = (o.operatorEmail || o.createdByEmail || currentEmail).trim().toLowerCase();
-          return op === targetOpEmail;
-        });
-        for (const o of combined) {
-          if (o.createdAt && (!oldestLoadedCreatedAt || o.createdAt < oldestLoadedCreatedAt)) {
-            oldestLoadedCreatedAt = o.createdAt;
-          }
-        }
-      }
-      if (!oldestLoadedCreatedAt) {
-        oldestLoadedCreatedAt =
-          mongoOrdersCursor ||
-          (olderOrders.length > 0 ? olderOrders[olderOrders.length - 1].createdAt : '') ||
-          (liveOrders.length > 0 ? liveOrders[liveOrders.length - 1].createdAt : '');
-      }
+      const oldestLoadedCreatedAt = baseCursor;
 
       if (supabaseModeActive) {
         let supaCursor = oldestLoadedCreatedAt;
@@ -3137,14 +3170,14 @@ export function subscribeToWorkspace(
         let collectedFresh: Order[] = [];
         let supaUsedAny = false;
         let lastHasMore = false;
-        let lastNextCursor = '';
+        let lastNextCursor = oldestLoadedCreatedAt;
 
-        for (let attempt = 0; attempt < 4 && !disposed; attempt++) {
+        for (let attempt = 0; attempt < 8 && !disposed; attempt++) {
           const supaRes = await queryOrdersSupabase({
             cursorCreatedAt: supaCursor,
             ...(targetOpEmail ? { operatorEmail: targetOpEmail } : {}),
             ...(targetStaff ? { staffName: targetStaff } : {}),
-            limit: ORDERS_PAGE_SIZE,
+            limit: LOAD_MORE_LIMIT,
           });
           if (disposed) return false;
           if (!supaRes.usedSupabase) break;
@@ -3153,7 +3186,9 @@ export function subscribeToWorkspace(
           lastHasMore = supaRes.hasMore;
           lastNextCursor =
             supaRes.nextCursor ||
-            (supaRes.orders.length > 0 ? supaRes.orders[supaRes.orders.length - 1].createdAt : '');
+            (supaRes.orders.length > 0
+              ? supaRes.orders[supaRes.orders.length - 1].createdAt
+              : supaCursor);
           const fresh = supaRes.orders.filter(
             (o) => o?.id && !existingSet.has(o.id) && !deletedOrderIds.has(o.id)
           );
@@ -3162,33 +3197,40 @@ export function subscribeToWorkspace(
             knownOrderIds.add(o.id);
           }
           collectedFresh = [...collectedFresh, ...fresh];
-          if (collectedFresh.length > 0 || !supaRes.hasMore || !lastNextCursor || lastNextCursor === supaCursor) {
+          if (
+            collectedFresh.length > 0 ||
+            !supaRes.hasMore ||
+            !lastNextCursor ||
+            lastNextCursor === supaCursor
+          ) {
             break;
           }
           supaCursor = lastNextCursor;
         }
 
         if (supaUsedAny) {
+          scopedOrdersPagination.set(scopeKey, {
+            cursor: lastNextCursor,
+            hasMore: lastHasMore,
+          });
+          if (!isScoped) {
+            globalContiguousCursor = lastNextCursor;
+            globalHasMoreOrders = lastHasMore;
+            mongoOrdersCursor = lastNextCursor;
+          }
           if (collectedFresh.length > 0) {
             olderOrders = [...olderOrders, ...collectedFresh];
             ordersDirty = true;
-            if (!isScoped) {
-              mongoOrdersCursor = lastNextCursor || collectedFresh[collectedFresh.length - 1].createdAt;
-              hasMoreOrders = lastHasMore;
-            } else if (targetStaffKey) {
-              hasMoreOrders = lastHasMore;
-            }
+            hasMoreOrders = lastHasMore;
             emit();
             return true;
           }
-          if (!lastHasMore && !isScoped) {
+          if (!lastHasMore) {
             hasMoreOrders = false;
             emit();
             return false;
           }
-          if (!lastHasMore && targetStaffKey) {
-            return false;
-          }
+          return false;
         }
       }
 
@@ -3202,31 +3244,49 @@ export function subscribeToWorkspace(
           excludeIds,
           ...(targetOpEmail ? { operatorEmail: targetOpEmail } : {}),
           ...(targetStaff ? { staffName: targetStaff } : {}),
-          limit: ORDERS_PAGE_SIZE,
+          limit: LOAD_MORE_LIMIT,
         });
         if (disposed) return false;
 
-        if (mongoRes.usedMongo && mongoRes.orders.length > 0) {
+        if (mongoRes.usedMongo) {
           hasPaginatedOrders = true;
-          const existingSet = new Set([
-            ...liveOrders.map((o) => o.id),
-            ...olderOrders.map((o) => o.id),
-          ]);
-          const fresh = mongoRes.orders.filter((o) => !existingSet.has(o.id) && !deletedOrderIds.has(o.id));
-          for (const o of fresh) {
-            knownOrderIds.add(o.id);
+          const nextCur =
+            mongoRes.nextCursor ||
+            (mongoRes.orders.length > 0
+              ? mongoRes.orders[mongoRes.orders.length - 1].createdAt
+              : oldestLoadedCreatedAt);
+          scopedOrdersPagination.set(scopeKey, {
+            cursor: nextCur,
+            hasMore: mongoRes.hasMore,
+          });
+          if (!isScoped) {
+            globalContiguousCursor = nextCur;
+            globalHasMoreOrders = mongoRes.hasMore;
+            mongoOrdersCursor = nextCur;
           }
-          if (fresh.length > 0) {
-            olderOrders = [...olderOrders, ...fresh];
-            ordersDirty = true;
-            if (!isScoped) {
-              mongoOrdersCursor = mongoRes.nextCursor || fresh[fresh.length - 1].createdAt;
-              hasMoreOrders = mongoRes.hasMore;
-            } else if (targetStaffKey) {
-              hasMoreOrders = mongoRes.hasMore;
+          if (mongoRes.orders.length > 0) {
+            const existingSet = new Set([
+              ...liveOrders.map((o) => o.id),
+              ...olderOrders.map((o) => o.id),
+            ]);
+            const fresh = mongoRes.orders.filter(
+              (o) => !existingSet.has(o.id) && !deletedOrderIds.has(o.id)
+            );
+            for (const o of fresh) {
+              knownOrderIds.add(o.id);
             }
+            if (fresh.length > 0) {
+              olderOrders = [...olderOrders, ...fresh];
+              ordersDirty = true;
+              hasMoreOrders = mongoRes.hasMore;
+              emit();
+              return true;
+            }
+          }
+          if (!mongoRes.hasMore) {
+            hasMoreOrders = false;
             emit();
-            return true;
+            return false;
           }
         }
       }
